@@ -2,7 +2,7 @@
   "name": "wicker",
   "displayName": "Wicker: Symfony & Twig Tooling",
   "description": "Symfony and Twig navigation, variables, filters, functions and components.",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -482,14 +482,14 @@
     "vsix": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {
-    "@wicker/core": "0.12.1"
+    "@wicker/core": "0.12.2"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",
     "@types/vscode": "1.95.0",
     "@vscode/test-cli": "^0.0.15",
     "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "^4.1.0",
+    "@vscode/vsce": "^4.1.1",
     "mocha": "^12.0.3",
     "vscode-oniguruma": "^2.0.1",
     "vscode-textmate": "^9.3.2"

@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.12.2
 
 ### Fixed
 
 - A Twig tag whose only content is a whitespace modifier, such as `{%-%}` or an
   unterminated `{%-`, reported content that ended before it started. Its
   content is now empty.
+- Updated the development tools' cross-spawn, glob and minimatch to resolve
+  the reported dependency vulnerabilities. None of them ships in the
+  extension.
 
 ### Added
 

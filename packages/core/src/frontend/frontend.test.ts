@@ -713,13 +713,15 @@ describe('consumer index', () => {
   });
 
   it('extracts JS self-emitted Stimulus target/class/outlet bindings and PHP FormType data-* bindings', () => {
-    const js = `export default class extends Controller {
-      add() {
-        const html = \`<div data-datum-list-target="element" data-datum-list-loading-class="busy" data-datum-list-modal-outlet="#m">\${x}</div>\`;
-        el.setAttribute('data-datum-list-target', 'extra');
-        const escaped = "<span data-datum-list-target=\\"escaped\\"></span>";
-      }
-    }`;
+    const js = [
+      'export default class extends Controller {',
+      '  add() {',
+      '    const html = `<div data-datum-list-target="element" data-datum-list-loading-class="busy" data-datum-list-modal-outlet="#m">${x}</div>`;',
+      "    el.setAttribute('data-datum-list-target', 'extra');",
+      '    const escaped = "<span data-datum-list-target=\\"escaped\\"></span>";',
+      '  }',
+      '}',
+    ].join('\n');
     const jsScan = scanFrontend(js, false);
     expect(jsScan.references.filter((r) => r.kind === 'target').map((r) => `${r.controller}#${r.name}`)).toEqual([
       'datum-list#element',

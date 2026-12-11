@@ -253,12 +253,13 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
       recordDataAttribute(attrName, attrStart, start, stop, html, source, match[1]!.toLowerCase(), references, bindings);
     }
     tag.lastIndex = end + 1;
-    if (['script', 'style'].includes(match[1]!.toLowerCase())) {
-      const closing = new RegExp(`</${match[1]}\\s*>`, 'gi');
+    const rawTag = match[1]!.toLowerCase();
+    if (rawTag === 'script' || rawTag === 'style') {
+      const closing = rawTag === 'script' ? /<\/script\s*>/gi : /<\/style\s*>/gi;
       closing.lastIndex = tag.lastIndex;
       const finish = closing.exec(html);
       const stop = finish?.index ?? html.length;
-      if (match[1]!.toLowerCase() === 'script') {
+      if (rawTag === 'script') {
         scripts.push({ start: tag.lastIndex, end: stop });
         const calls = fetchReferences(source, tag.lastIndex, stop, references);
         requests.push(...calls);

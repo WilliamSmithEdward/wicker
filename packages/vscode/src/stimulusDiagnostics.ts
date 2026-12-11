@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 
-import { controllerForReference, resolveOutletReference, stimulusHtmlName, stimulusSource,
+import { controllerForReference, resolveOutletReference, stimulusHtmlName, stimulusOutletStem, stimulusSource,
   type FrontendReference, type StimulusController, type StimulusMember, type StimulusSource } from '@wicker/core';
 
 import { frontendIndex, scanOf, stimulusMemberName } from './frontendProject.js';
@@ -69,8 +69,11 @@ export function stimulusMemberDiagnostics(sessions: SessionManager, session: Pro
     // Only direct members are read, so a controller on a base class of the
     // project's own is left alone rather than called wrong.
     if (declared === undefined || declared.bodyRange === undefined || declared.superClass !== STIMULUS_BASE) { continue; }
-    if (membersOf(declared, member.kind).some((entry) =>
-      (split.html ? stimulusHtmlName(entry.name) : entry.name) === split.name)) { continue; }
+    if (membersOf(declared, member.kind).some((entry) => {
+      if ((split.html ? stimulusHtmlName(entry.name) : entry.name) === split.name) { return true; }
+      return (member.kind === 'value' || member.kind === 'class') &&
+        stimulusHtmlName(entry.name).replaceAll('_', '-') === stimulusHtmlName(split.name).replaceAll('_', '-');
+    })) { continue; }
 
     // The same sentence the hover gives, so the squiggle and the explanation
     // behind it do not describe the binding in two different ways.
@@ -111,12 +114,19 @@ export function unusedStimulusMemberDiagnostics(sessions: SessionManager, sessio
   if (!bound.has(controller.name)) { return []; }
 
   const result: vscode.Diagnostic[] = [];
+  const controllerBindings = bound.get(controller.name);
   for (const kind of ['target', 'class', 'outlet'] as const) {
     for (const member of membersOf(declared, kind)) {
-      if (bound.get(controller.name)?.has(`${kind}\u0000${member.name}`) === true) { continue; }
-      const diagnostic = new vscode.Diagnostic(rangeOf(document, member.range),
-        `No page binds the ${NOUNS[kind]} "${member.name}". Reading it throws where nothing provides it.`,
-        severity);
+      if (
+        controllerBindings?.has(`${kind}\u0000${member.name}`) === true ||
+        controllerBindings?.has(`${kind}\u0000${stimulusHtmlName(member.name)}`) === true ||
+        controllerBindings?.has(`${kind}\u0000${stimulusHtmlName(member.name).replaceAll('_', '-')}`) === true
+      ) { continue; }
+      const guarded = hasGuardAccess(declared, kind, member.name);
+      const message = guarded
+        ? `No page binds the ${NOUNS[kind]} "${member.name}".`
+        : `No page binds the ${NOUNS[kind]} "${member.name}". Reading it throws where nothing provides it.`;
+      const diagnostic = new vscode.Diagnostic(rangeOf(document, member.range), message, severity);
       diagnostic.source = 'wicker';
       diagnostic.code = 'unused-stimulus-member';
       diagnostic.tags = [vscode.DiagnosticTag.Unnecessary];
@@ -124,6 +134,13 @@ export function unusedStimulusMemberDiagnostics(sessions: SessionManager, sessio
     }
   }
   return sessions.sessionFor(document) === session ? result : [];
+}
+
+function hasGuardAccess(source: StimulusSource, kind: 'target' | 'class' | 'outlet', name: string): boolean {
+  const stem = kind === 'outlet' ? stimulusOutletStem(name) : name;
+  const suffix = kind === 'target' ? 'Target' : kind === 'class' ? 'Class' : 'Outlet';
+  const guard = `has${stem.charAt(0).toUpperCase()}${stem.slice(1)}${suffix}`;
+  return source.accesses.some((access) => access.receiver === undefined && access.name === guard);
 }
 
 function membersOf(source: StimulusSource, kind: FrontendReference['kind']): readonly StimulusMember[] {
@@ -137,12 +154,14 @@ function membersOf(source: StimulusSource, kind: FrontendReference['kind']): rea
  * Scripts count as well as templates: a controller that writes markup of its
  * own binds from there, and a target filled that way is filled all the same.
  */
-const memo = new WeakMap<object, { controllers: readonly StimulusController[]; bound: ReadonlyMap<string, ReadonlySet<string>> }>();
+const memo = new WeakMap<object, { version: number; controllers: readonly StimulusController[]; bound: ReadonlyMap<string, ReadonlySet<string>> }>();
 
 function boundMembers(sessions: SessionManager, session: ProjectSession): ReadonlyMap<string, ReadonlySet<string>> {
   const index = frontendIndex(sessions, session);
   const found = memo.get(index);
-  if (found !== undefined && found.controllers === session.frontend.controllers) { return found.bound; }
+  if (found !== undefined && found.version === index.frontendVersion && found.controllers === session.frontend.controllers) {
+    return found.bound;
+  }
 
   const bound = new Map<string, Set<string>>();
   for (const file of index.all()) {
@@ -154,10 +173,20 @@ function boundMembers(sessions: SessionManager, session: ProjectSession): Readon
       const members = bound.get(controller.name) ?? new Set<string>();
       // A controller named anywhere gets an entry, so a mounted controller is
       // told apart from one no page has ever bound.
-      if (member.kind !== 'controller') { members.add(`${member.kind}\u0000${member.name}`); }
+      if (member.kind !== 'controller') {
+        const split = member.kind === 'outlet'
+          ? { name: member.name, html: false }
+          : stimulusMemberName(member, session.frontend.controllers);
+        if (split.name.length > 0) {
+          members.add(`${member.kind}\u0000${split.name}`);
+          if (!split.html) {
+            members.add(`${member.kind}\u0000${stimulusHtmlName(split.name).replaceAll('_', '-')}`);
+          }
+        }
+      }
       bound.set(controller.name, members);
     }
   }
-  memo.set(index, { controllers: session.frontend.controllers, bound });
+  memo.set(index, { version: index.frontendVersion, controllers: session.frontend.controllers, bound });
   return bound;
 }

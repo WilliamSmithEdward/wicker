@@ -31,15 +31,26 @@ export function enginePathOf(uri: vscode.Uri): string {
  * the loader paths and the console, rather than by walking the tree.
  */
 const IGNORED_DIRECTORIES = ['vendor', 'var', 'node_modules', '.git'] as const;
+/** Compiled frontend output trees that should not be scanned as authored sources. */
+const IGNORED_TREES = ['public/build', 'public/bundles', 'public/assets'] as const;
 
 /** The exclude pattern for `findFiles`. */
-export const IGNORED_GLOB = `{${IGNORED_DIRECTORIES.map((name) => `**/${name}/**`).join(',')}}`;
+export const IGNORED_GLOB = `{${[
+  ...IGNORED_DIRECTORIES.map((name) => `**/${name}/**`),
+  ...IGNORED_TREES.map((tree) => `**/${tree}/**`),
+].join(',')}}`;
 
 const IGNORED = new Set<string>(IGNORED_DIRECTORIES);
 
-/** Whether a project-relative path passes through one of them. */
+/** Whether a project-relative path passes through an ignored directory or compiled tree. */
 export function inIgnoredDirectory(projectPath: string): boolean {
-  return projectPath.split('/').some((segment) => IGNORED.has(segment));
+  if (projectPath.split('/').some((segment) => IGNORED.has(segment))) { return true; }
+  for (const tree of IGNORED_TREES) {
+    if (projectPath === tree || projectPath.startsWith(`${tree}/`) || projectPath.includes(`/${tree}/`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** The last segment of a posix path: the file or folder it names. */

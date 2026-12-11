@@ -92,4 +92,77 @@ suite('Twig blocks', () => {
       await replace(child, childSource);
     }
   });
+
+  test('allows optional parent block() queries, self-referenced blocks, form_theme _self, and PHP renderBlock targets', async () => {
+    const layoutUri = uri('templates', 'task', 'optional_layout_test.html.twig');
+    const phpUri = uri('src', 'Controller', 'BlockStreamTestController.php');
+    let layoutDoc: vscode.TextDocument | undefined;
+    let phpDoc: vscode.TextDocument | undefined;
+    try {
+      await vscode.workspace.fs.writeFile(layoutUri, Buffer.from(
+        "{% if block('demo_title') is defined %}{{ block('demo_title') }}{% endif %}\n{% block body %}{% endblock %}\n",
+      ));
+      layoutDoc = await vscode.workspace.openTextDocument(layoutUri);
+      await vscode.workspace.fs.writeFile(phpUri, Buffer.from(
+        "<?php\nnamespace App\\Controller;\nclass BlockStreamTestController {\n" +
+        "  public function stream() { return $this->renderBlock('task/blocks_test.html.twig', 'stream_success'); }\n" +
+        "}\n",
+      ));
+      phpDoc = await vscode.workspace.openTextDocument(phpUri);
+      // Force the template index to pick up the new layout file.
+      await vscode.commands.executeCommand('wicker.reindex');
+
+      await replace(child,
+        "{% extends 'task/optional_layout_test.html.twig' %}\n" +
+        "{% block demo_title %}Title{% endblock %}\n" +
+        "{% block helper %}H{% endblock %}\n" +
+        "{% block stream_success %}OK{% endblock %}\n" +
+        "{% block body %}{% set h = block('helper') %}{{ h }}{% endblock %}\n");
+      await until(() => unknownBlocks(child).length === 0,
+        'parent block() queries, self block() calls, and PHP renderBlock targets should not be flagged');
+      assert.match(await hoverText(child, at(child, 'demo_title')),
+        /Provides optional \{% block demo_title %\}, queried via block\('demo_title'\) in an ancestor\./);
+
+      // A template declaring `{% form_theme ... _self %}` defines form widget blocks at top level.
+      await replace(child, "{% extends 'base.html.twig' %}\n{% form_theme form _self %}\n{% block custom_widget %}{% endblock %}\n");
+      await until(() => unknownBlocks(child).length === 0, 'form_theme _self blocks should not be flagged');
+
+      // Dynamic `block(expr)` calls in the same template suppress unknown-block warnings and hover warnings.
+      await replace(child, "{% extends 'base.html.twig' %}\n{% block body %}{{ block('item_' ~ item) }}{% endblock %}\n{% block item_parts %}Parts{% endblock %}\n");
+      await until(() => unknownBlocks(child).length === 0, 'dynamic block() dispatch should suppress unknown-block diagnostics');
+      assert.doesNotMatch(await hoverText(child, at(child, 'item_parts')), /Twig never renders it/);
+
+      // `{% use ... with orig as alias %}` makes aliased trait blocks known.
+      const traitUri = uri('templates', 'task', 'trait_test.html.twig');
+      let traitDoc: vscode.TextDocument | undefined;
+      try {
+        await vscode.workspace.fs.writeFile(traitUri, Buffer.from("{% block trait_block %}Default{% endblock %}\n"));
+        traitDoc = await vscode.workspace.openTextDocument(traitUri);
+        await vscode.commands.executeCommand('wicker.reindex');
+        await replace(child,
+          "{% extends 'base.html.twig' %}\n" +
+          "{% use 'task/trait_test.html.twig' with trait_block as aliased_block %}\n" +
+          "{% block aliased_block %}Custom{% endblock %}\n");
+        await until(() => unknownBlocks(child).length === 0, 'aliased {% use %} block should not be flagged');
+      } finally {
+        if (traitDoc !== undefined) {
+          await vscode.window.showTextDocument(traitDoc);
+          await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+        }
+        try { await vscode.workspace.fs.delete(traitUri); } catch { /* Already absent. */ }
+      }
+    } finally {
+      await replace(child, childSource);
+      for (const doc of [layoutDoc, phpDoc]) {
+        if (doc !== undefined) {
+          await vscode.window.showTextDocument(doc);
+          await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+        }
+      }
+      for (const file of [layoutUri, phpUri]) {
+        try { await vscode.workspace.fs.delete(file); } catch { /* Already absent. */ }
+      }
+      await vscode.commands.executeCommand('wicker.reindex');
+    }
+  });
 });

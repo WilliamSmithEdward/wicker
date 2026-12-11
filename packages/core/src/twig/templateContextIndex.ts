@@ -2,7 +2,7 @@ import type { RenderSiteIndex } from '../php/renderSiteIndex.js';
 import type { OffsetRange } from '../php/templateReferences.js';
 import { normalizeProjectPath } from '../util/paths.js';
 
-import { templateContextVariables, twigScopeAt } from './contextVariables.js';
+import { templateContextVariables, twigScopeAt, type TwigScope } from './contextVariables.js';
 import { isTwigVariableName, literalTwigString, splitTwigTokens, twigContextMap, type ContextKey } from './contextSyntax.js';
 import { tokenizeTwigExpression, type TwigExpressionToken as Token } from './expressionLexer.js';
 import type { TwigTemplateIndex } from './templateIndex.js';
@@ -17,7 +17,7 @@ export interface TwigContextStep {
 export interface TwigVariableOrigin {
   readonly projectPath: string;
   readonly range: OffsetRange;
-  readonly kind: 'controller' | 'set' | 'loop' | 'macro' | 'with' | 'import' | 'include';
+  readonly kind: 'controller' | 'set' | 'loop' | 'macro' | 'with' | 'import' | 'include' | 'props' | 'types';
   readonly label: string;
   readonly via: readonly TwigContextStep[];
 }
@@ -38,6 +38,8 @@ interface TemplateRecord {
   readonly source: string;
   readonly edges: readonly ContextEdge[];
   readonly blocks: ReadonlyMap<string, number>;
+  /** Lazily cached end-of-file scope so `extends` callers do not re-lex per query. */
+  endScope?: TwigScope;
 }
 
 interface Query {
@@ -100,7 +102,7 @@ export class TemplateContextIndex {
       return new Map();
     }
     const next = new Set([...visited, path]);
-    const scope = twigScopeAt(record.source, offset);
+    const scope = scopeOf(record, offset);
     const variables: Variables = new Map();
     if (!scope.isolated) {
       const sites = query.renders.forTemplate(path, query.templates).filter((site) => query.owns(site.projectPath));
@@ -132,7 +134,7 @@ export class TemplateContextIndex {
         // Child top-level assignments run before its blocks are rendered by the
         // parent, including assignments written after a block declaration.
         if (record.edges.some((edge) => edge.kind === 'extends')) {
-          this.applyLocals(variables, path, record.source.length);
+          this.applyLocals(variables, path, scopeOf(record, record.source.length));
           this.parentBindings(variables, record, scope.blockName, query, new Set([path]));
         }
       }
@@ -148,18 +150,22 @@ export class TemplateContextIndex {
       }
     }
     for (const name of scope.localNames) { if (!inheritedOverrides.has(name)) { variables.delete(name); } }
-    this.applyLocals(variables, path, offset, inheritedOverrides);
+    this.applyLocals(variables, path, scope, inheritedOverrides);
     return variables;
   }
 
-  private applyLocals(variables: Variables, path: string, offset: number, skip: ReadonlySet<string> = new Set()): void {
-    const record = this.records.get(path);
-    if (record === undefined) { return; }
-    for (const binding of twigScopeAt(record.source, offset).bindings) {
+  private applyLocals(variables: Variables, path: string, scope: TwigScope, skip: ReadonlySet<string> = new Set()): void {
+    for (const binding of scope.bindings) {
       if (!isTwigVariableName(binding.name) || binding.kind === 'import' || skip.has(binding.name)) { continue; }
-      variables.set(binding.name, { name: binding.name, origins: [{ ...binding,
-        projectPath: path, label: `Twig ${binding.kind}`, via: [],
-      }] });
+      const label = binding.kind === 'types' && binding.declaredType !== undefined
+        ? `Twig types (${binding.declaredType})`
+        : `Twig ${binding.kind}`;
+      const entry: TwigContextVariable = {
+        name: binding.name,
+        origins: [{ kind: binding.kind, range: binding.range, projectPath: path, label, via: [] }],
+      };
+      if (binding.kind === 'types') { merge(variables, entry); }
+      else { variables.set(binding.name, entry); }
     }
   }
 
@@ -176,12 +182,22 @@ export class TemplateContextIndex {
     const offset = parentExtends ? parent.source.length : parent.blocks.get(block);
     if (offset === undefined) { return; }
     const inherited: Variables = new Map();
-    this.applyLocals(inherited, parentPath, offset);
+    this.applyLocals(inherited, parentPath, scopeOf(parent, offset));
     for (const [name, variable] of inherited) {
-      variables.set(name, { name, origins: variable.origins.map((origin) => ({ ...origin, via: [edge] })) });
+      const shifted: TwigContextVariable = { name, origins: variable.origins.map((origin) => ({ ...origin, via: [edge] })) };
+      if (variable.origins.every((origin) => origin.kind === 'types')) { merge(variables, shifted); }
+      else { variables.set(name, shifted); }
     }
     this.parentBindings(variables, parent, block, query, visited);
   }
+}
+
+function scopeOf(record: TemplateRecord, offset: number): TwigScope {
+  if (offset === record.source.length) {
+    record.endScope ??= twigScopeAt(record.source, record.source.length);
+    return record.endScope;
+  }
+  return twigScopeAt(record.source, offset);
 }
 
 function merge(variables: Variables, variable: TwigContextVariable): void {

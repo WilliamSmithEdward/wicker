@@ -1,4 +1,5 @@
 import type { TwigTemplateIndex } from '../twig/templateIndex.js';
+import { contentFingerprint } from '../util/fingerprint.js';
 import { normalizeProjectPath } from '../util/paths.js';
 
 import { scanTemplateReferences, type TemplateReference } from './templateReferences.js';
@@ -20,6 +21,7 @@ export interface RenderingController {
  * overrides cannot leave links pointing at the wrong template.
  */
 export class RenderSiteIndex {
+  private readonly fingerprints = new Map<string, string>();
   private readonly bySource = new Map<string, readonly RenderSite[]>();
   private readonly byTemplateName = new Map<string, Set<RenderSite>>();
   /** Bumped whenever the sites change, so a derived list can tell it is stale. */
@@ -29,18 +31,37 @@ export class RenderSiteIndex {
   /** What the index is on now, for a caller holding something derived from it. */
   get version(): number { return this.revision; }
 
-  update(projectPath: string, source: string): void {
+  /**
+   * Indexes one PHP source, returning true when render sites changed.
+   *
+   * Pass `preScanned` and `sourceFingerprint` when the caller already scanned
+   * the same source for another index (such as `FrontendIndex`), avoiding both
+   * a second full PHP lex and retaining raw PHP source strings in memory.
+   */
+  update(
+    projectPath: string,
+    source: string,
+    preScanned?: readonly TemplateReference[],
+    sourceFingerprint?: string,
+  ): boolean {
     const path = normalizeProjectPath(projectPath);
     if (path === undefined) {
-      return;
+      return false;
     }
+    const fp = sourceFingerprint ?? contentFingerprint(source);
+    if (this.fingerprints.get(path) === fp) {
+      return false;
+    }
+    const before = this.revision;
     this.remove(path);
-    const sites = scanTemplateReferences(source).references.map((reference) => ({
+    this.fingerprints.set(path, fp);
+    const references = preScanned ?? scanTemplateReferences(source).references;
+    const sites = references.map((reference) => ({
       ...reference,
       projectPath: path,
     }));
     if (sites.length === 0) {
-      return;
+      return this.revision !== before;
     }
     this.revision++;
     this.bySource.set(path, sites);
@@ -52,14 +73,18 @@ export class RenderSiteIndex {
       }
       entries.add(site);
     }
+    return true;
   }
 
-  remove(projectPath: string): void {
+  /** Removes one source, returning true when it held render sites. */
+  remove(projectPath: string): boolean {
     const path = normalizeProjectPath(projectPath);
     if (path === undefined) {
-      return;
+      return false;
     }
-    if (this.bySource.has(path)) {
+    this.fingerprints.delete(path);
+    const hadSites = this.bySource.has(path);
+    if (hadSites) {
       this.revision++;
     }
     for (const site of this.bySource.get(path) ?? []) {
@@ -70,6 +95,7 @@ export class RenderSiteIndex {
       }
     }
     this.bySource.delete(path);
+    return hadSites;
   }
 
   sourcePaths(): readonly string[] {

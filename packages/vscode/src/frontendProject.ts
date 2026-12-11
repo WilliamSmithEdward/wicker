@@ -1,5 +1,4 @@
 import { controllerForReference, fetchValueReferences, resolveRelativeImport, scanFrontend, type FrontendIndex, type FrontendReference, type FrontendScan, type EndpointAction, type EndpointUse, type OffsetRange, type StimulusController, type SymfonyRoute, type PhpTypeDeclaration, type PhpDependency } from '@wicker/core';
-import { IMPORTMAP_READER } from './assetDiscovery.js';
 import { isEnabled, type ProjectSession, type SessionManager } from './session.js';
 
 /**
@@ -13,14 +12,14 @@ import { isEnabled, type ProjectSession, type SessionManager } from './session.j
  */
 export function scanOf(session: ProjectSession, path: string, source: string, twig: boolean): FrontendScan {
   const indexed = session.frontendSources.index.get(path);
-  return indexed?.source === source ? indexed.scan : scanFrontend(source, twig);
+  return indexed?.sourceRetained && indexed.source === source ? indexed.scan : scanFrontend(source, twig);
 }
 
 /** The `fetch(this.xValue)` sites for this text, reusing the indexed parse. */
 export function fetchValuesOf(session: ProjectSession, path: string, source: string,
   scan: FrontendScan): readonly { name: string; range: OffsetRange }[] {
   const indexed = session.frontendSources.index.get(path);
-  return indexed?.source === source ? indexed.fetchValues : fetchValueReferences(source, scan.scripts);
+  return indexed?.sourceRetained && indexed.source === source ? indexed.fetchValues : fetchValueReferences(source, scan.scripts);
 }
 
 export function isStylesheet(projectPath: string): boolean {
@@ -48,9 +47,6 @@ export function resolveSpecifier(sessions: SessionManager, session: ProjectSessi
       ?? generatedAliasPath(sessions, session, specifier));
 }
 
-/** Kept per filtered index, which is replaced whenever a source changes. */
-const namedInPhp = new WeakMap<FrontendIndex, { readonly path: string | undefined }>();
-
 /**
  * The file in which the project names the service that reads `importmap.php`,
  * if it does anywhere.
@@ -59,19 +55,11 @@ const namedInPhp = new WeakMap<FrontendIndex, { readonly path: string | undefine
  * A project that replaces or decorates the reader can generate entries it
  * never writes down, and then what the file lacks says nothing about what the
  * browser is given. Configuration is one place a service is replaced, found
- * when the assets are discovered; the other is PHP, where a class decorates it
- * by attribute, and the project's PHP is already held, so that is a search of
- * text in memory.
+ * when the assets are discovered; the other is PHP, tracked incrementally as
+ * each PHP file is indexed.
  */
 export function importMapReaderSource(sessions: SessionManager, session: ProjectSession): string | undefined {
-  if (session.assets.importMapReader !== undefined) { return session.assets.importMapReader; }
-  const index = frontendIndex(sessions, session);
-  let found = namedInPhp.get(index);
-  if (found === undefined) {
-    found = { path: index.all().find((file) => file.projectPath.endsWith('.php') && file.source.includes(IMPORTMAP_READER))?.projectPath };
-    namedInPhp.set(index, found);
-  }
-  return found.path;
+  return session.assets.importMapReader ?? frontendIndex(sessions, session).importMapReaderPath();
 }
 
 /**
@@ -112,6 +100,13 @@ const scoped = new WeakMap<ProjectSession, { version: number; layout: number; en
 export function frontendIndex(sessions: SessionManager, session: ProjectSession): FrontendIndex {
   const source = session.frontendSources.index;
   const enabled = isEnabled();
+  // In a single-project workspace every file in this session's index belongs
+  // to it, so returning the index directly avoids copying thousands of entries
+  // and wiping its internal per-language memos on every edit.
+  if (enabled) {
+    const all = sessions.all();
+    if (all.length === 1 && all[0] === session) { return source; }
+  }
   const found = scoped.get(session);
   if (found !== undefined && found.version === source.version &&
     found.layout === sessions.layoutVersion && found.enabled === enabled) {
@@ -134,17 +129,15 @@ export function frontendIndex(sessions: SessionManager, session: ProjectSession)
  * read every template once per controller.
  */
 const bindings = new WeakMap<FrontendIndex,
-  { controllers: readonly StimulusController[]; byController: ReadonlyMap<string, readonly string[]> }>();
+  { version: number; controllers: readonly StimulusController[]; byController: ReadonlyMap<string, readonly string[]> }>();
 
 export function templatesBinding(sessions: SessionManager, session: ProjectSession, name: string): readonly string[] {
-  // Keyed on the scoped index itself: it is rebuilt whenever a file that
-  // could change the answer changes, and holding it by identity means the
-  // derived map is dropped with it rather than outliving what it describes.
-  // The controller list is the other input, and a rediscovery can replace it
-  // without touching a file, so it is checked by identity as well.
+  // Keyed on the index plus its Twig revision so PHP or JS edits do not
+  // rebuild template bindings, and checked against the controller list by
+  // identity because rediscovery replaces it wholesale.
   const index = frontendIndex(sessions, session);
   const found = bindings.get(index);
-  if (found !== undefined && found.controllers === session.frontend.controllers) {
+  if (found !== undefined && found.version === index.twigVersion && found.controllers === session.frontend.controllers) {
     return found.byController.get(name) ?? [];
   }
   const byController = new Map<string, string[]>();
@@ -159,7 +152,7 @@ export function templatesBinding(sessions: SessionManager, session: ProjectSessi
     }
   }
   for (const paths of byController.values()) { paths.sort((left, right) => left.localeCompare(right)); }
-  bindings.set(index, { controllers: session.frontend.controllers, byController });
+  bindings.set(index, { version: index.twigVersion, controllers: session.frontend.controllers, byController });
   return byController.get(name) ?? [];
 }
 

@@ -36,8 +36,10 @@ In the editor today:
   runtime
 - A quick fix that creates the missing file, which declines when the namespace
   is unregistered and there is nowhere correct to put it
-- Template names that resolve coloured as their own semantic token, so the
-  references the extension actually understands are visible in the code
+- Template names that resolve coloured, so the references the extension
+  actually understands are visible in the code: in Twig as their own semantic
+  token, `wickerTemplate`, and in PHP with the `wicker.templateName` colour,
+  which leaves PHP's semantic colouring to the PHP extension
 - Twig syntax highlighting, with HTML, JavaScript and CSS embedded
 - "Rendered by" links above a Twig template, opening each PHP render call or
   `#[Template]` attribute that resolves to it, including unsaved PHP edits, and

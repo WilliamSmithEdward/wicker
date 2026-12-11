@@ -177,4 +177,30 @@ describe('Twig rendering context', () => {
     expect(f.contexts.variablesFor('templates/part.twig', 3, overridden, f.renders)).toEqual([]);
     expect(names(f.contexts.variablesFor('override/part.twig', 3, overridden, f.renders))).toEqual(['fromTwig']);
   });
+
+  it('surfaces {% props %} declarations and keeps end-of-file scope caches consistent across edits', async () => {
+    const f = await fixture({
+      'base.twig': '{% block body %}{{ § }}{% endblock %}',
+      'child.twig': '{% extends "base.twig" %}{% set fromChild = 1 %}',
+      'button.twig': '{%- props\n  variant = "primary",\n  as = "button"\n-%}<{{ § }}>',
+    });
+    expect(names(f.query('button.twig'))).toEqual(['as', 'variant']);
+    expect(names(f.query('base.twig'))).toEqual(['fromChild']);
+    // Second call uses the cached end-of-file scope, then an edit invalidates it.
+    expect(names(f.query('base.twig'))).toEqual(['fromChild']);
+    f.contexts.update('templates/child.twig', '{% extends "base.twig" %}{% set renamed = 1 %}');
+    expect(names(f.query('base.twig'))).toEqual(['renamed']);
+  });
+
+  it('exposes {% types %} variables and merges them with controller origins rather than hiding them', async () => {
+    const f = await fixture({
+      'page.twig': "{% types { heading: 'string', extra?: '\\\\App\\\\Dto\\\\Extra' } %}{{ § }}",
+    });
+    const vars = f.query('page.twig');
+    expect(names(vars)).toEqual(['extra', 'heading', 'tasks']);
+    const heading = vars.find((v) => v.name === 'heading')!;
+    expect(heading.origins.map((o) => o.kind).sort()).toEqual(['controller', 'types']);
+    const extra = vars.find((v) => v.name === 'extra')!;
+    expect(extra.origins[0]?.label).toBe('Twig types (\\App\\Dto\\Extra)');
+  });
 });

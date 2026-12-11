@@ -93,6 +93,30 @@ describe('render method forms', () => {
     });
   });
 
+  it('recognises property-chained and call-chained render receivers', () => {
+    const references = scan(php(
+      `    public function a() { return $this->twig->render('mail/a.html.twig', ['x' => 1]); }\n` +
+      `    public function b() { return $this->templatingEngine->render('admin/b.html.twig'); }\n` +
+      `    public function c() { return $this->getTwig()->render('mail/c.html.twig'); }`,
+    ));
+    expect(references.map((r) => [r.templateName, r.receiver, r.contextKeys])).toEqual([
+      ['mail/a.html.twig', 'twig', ['x']],
+      ['admin/b.html.twig', 'templatingEngine', []],
+      ['mail/c.html.twig', undefined, []],
+    ]);
+  });
+
+  it('reads renderBlock block name from arg 1 and context keys from arg 2', () => {
+    const references = scan(php(
+      `    public function a() { return $this->renderBlock('stream.html.twig', 'stream_success', ['page' => 2]); }\n` +
+      `    public function b() { return $this->renderBlockView(view: 'stream.html.twig', parameters: ['ok' => true], block: 'part'); }`,
+    ));
+    expect(references.map((r) => [r.kind, r.templateName, r.blockName, r.contextKeys, r.contextIsDynamic])).toEqual([
+      ['renderBlock', 'stream.html.twig', 'stream_success', ['page'], false],
+      ['renderBlockView', 'stream.html.twig', 'part', ['ok'], false],
+    ]);
+  });
+
   it('recognises a nullsafe call', () => {
     const references = scan(php(`    public function a() { return $this?->render('a.html.twig'); }`));
     expect(references).toHaveLength(1);
@@ -131,6 +155,31 @@ describe('the #[Template] attribute', () => {
     expect(scan(php(`    #[Route('/about', name: 'app_about')]\n    public function a() {}`))).toEqual(
       [],
     );
+  });
+
+  it('reads #[Template] inside a multi-attribute group and component attribute templates', () => {
+    const source = `<?php
+namespace App\\Twig\\Components;
+
+#[AsTwigComponent('Alert', template: 'components/alert.html.twig')]
+final class Alert {}
+
+#[AsLiveComponent('Search', 'components/search.html.twig')]
+final class Search {}
+
+#[AsTwigComponent('ImplicitNameOnly')]
+final class Implicit {}
+
+final class PageController {
+    #[Route('/about'), Template('home/about.html.twig')]
+    public function about(): array { return []; }
+}`;
+    const references = scan(source);
+    expect(references.map((r) => [r.kind, r.templateName, r.className, r.methodName])).toEqual([
+      ['component-attribute', 'components/alert.html.twig', 'App\\Twig\\Components\\Alert', undefined],
+      ['component-attribute', 'components/search.html.twig', 'App\\Twig\\Components\\Search', undefined],
+      ['template-attribute', 'home/about.html.twig', 'App\\Twig\\Components\\PageController', 'about'],
+    ]);
   });
 });
 

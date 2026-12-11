@@ -2,7 +2,7 @@
   "name": "wicker",
   "displayName": "Wicker: Symfony & Twig Tooling",
   "description": "Symfony and Twig navigation, variables, filters, functions and components.",
-  "version": "0.12.2",
+  "version": "0.12.3",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -237,6 +237,16 @@
       {
         "id": "wicker.stimulusMember",
         "description": "Stimulus members a controller declares: value, target and outlet names.",
+        "defaults": {
+          "dark": "#4EC9B0",
+          "light": "#267F99",
+          "highContrast": "#4EC9B0",
+          "highContrastLight": "#267F99"
+        }
+      },
+      {
+        "id": "wicker.templateName",
+        "description": "Template names in PHP that resolve to a file. In Twig they are the wickerTemplate semantic token.",
         "defaults": {
           "dark": "#4EC9B0",
           "light": "#267F99",
@@ -482,7 +492,7 @@
     "vsix": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {
-    "@wicker/core": "0.12.2"
+    "@wicker/core": "0.12.3"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

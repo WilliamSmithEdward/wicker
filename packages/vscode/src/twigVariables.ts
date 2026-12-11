@@ -83,7 +83,7 @@ function variableDocumentation(variable: TemplateContextVariable): vscode.Markdo
     const owner = site.className?.split('\\').at(-1) ?? site.projectPath;
     const label = site.methodName === undefined ? owner : `${owner}::${site.methodName}`;
     content.appendMarkdown('\n\n- ');
-    content.appendText(`${label} — ${site.kind === 'template-attribute' ? '#[Template]' : `${site.kind}()`}`);
+    content.appendText(`${label} — ${site.kind === 'template-attribute' ? '#[Template]' : site.kind === 'component-attribute' ? 'component attribute' : `${site.kind}()`}`);
     content.appendMarkdown('  \n  ');
     content.appendText(site.projectPath);
   }

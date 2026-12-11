@@ -96,6 +96,10 @@ function memberAfter(tokens: readonly PhpToken[], from: number):
       const close = paired(tokens, at);
       if (close === undefined) { return undefined; }
       at = close;
+    } else if (token.kind === 'identifier' && ['public', 'protected', 'private'].includes(token.text.toLowerCase()) &&
+      tokens[at + 1]?.text === '(' && tokens[at + 2]?.text.toLowerCase() === 'set' && tokens[at + 3]?.text === ')') {
+      // PHP 8.4 asymmetric visibility modifier, e.g. `public private(set) string $title`.
+      at += 3;
     } else if (token.kind === 'variable') {
       return { kind: 'property', name: token.text.slice(1), range: { start: token.start + 1, end: token.end } };
     } else if (token.kind === 'identifier' && token.text.toLowerCase() === 'function') {

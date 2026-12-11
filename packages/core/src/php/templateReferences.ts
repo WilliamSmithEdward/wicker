@@ -30,7 +30,8 @@ export type TemplateReferenceKind =
   | 'renderBlockView'
   | 'renderForm'
   | 'stream'
-  | 'template-attribute';
+  | 'template-attribute'
+  | 'component-attribute';
 
 /** Method names that take a template name as their first argument. */
 const RENDER_METHODS: ReadonlyMap<string, TemplateReferenceKind> = new Map([
@@ -45,7 +46,17 @@ const RENDER_METHODS: ReadonlyMap<string, TemplateReferenceKind> = new Map([
 /** Matched on the trailing segment, so a fully qualified attribute also counts. */
 const TEMPLATE_ATTRIBUTES: ReadonlySet<string> = new Set(['template']);
 
+/** Symfony UX component attributes whose second parameter (`template:`) names a template. */
+const COMPONENT_ATTRIBUTES: ReadonlySet<string> = new Set(['astwigcomponent', 'aslivecomponent']);
+
 const TEMPLATE_ARGUMENT_NAMES: ReadonlySet<string> = new Set(['view', 'template', 'name']);
+
+const BLOCK_ARGUMENT_NAMES: ReadonlySet<string> = new Set(['block']);
+
+const COMPONENT_TEMPLATE_ARGUMENT_NAMES: ReadonlySet<string> = new Set(['template']);
+
+/** Quick pre-check: skip tokenizing PHP files that mention no render method or template attribute. */
+const POSSIBLE_TEMPLATE_REFERENCE = /render|stream|template|astwigcomponent|aslivecomponent/i;
 
 const CONTEXT_ARGUMENT_NAMES: ReadonlySet<string> = new Set([
   'parameters',
@@ -69,10 +80,12 @@ export interface TemplateReference {
    * key list is known to be incomplete and must not drive a diagnostic.
    */
   readonly contextIsDynamic: boolean;
-  /** Receiver variable for a method call, e.g. `this` or `twig`. */
+  /** Receiver variable or property for a method call, e.g. `this` or `twig`. */
   readonly receiver: string | undefined;
   readonly className: string | undefined;
   readonly methodName: string | undefined;
+  /** Literal block name passed to `renderBlock()` or `renderBlockView()`. */
+  readonly blockName?: string;
 }
 
 export interface TemplateReferenceScan {
@@ -94,6 +107,9 @@ interface Scope {
 }
 
 export function scanTemplateReferences(source: string): TemplateReferenceScan {
+  if (!POSSIBLE_TEMPLATE_REFERENCE.test(source)) {
+    return { references: [], parseFailed: false };
+  }
   let tokens: readonly PhpToken[];
   try {
     tokens = significantTokens(source);
@@ -179,25 +195,21 @@ export function scanTemplateReferences(source: string): TemplateReferenceScan {
       }
     }
 
-    // `$receiver->method(` or `$receiver?->method(`
-    if (token.kind === 'variable') {
-      const arrow = tokens[index + 1];
-      const method = tokens[index + 2];
-      const open = tokens[index + 3];
+    // `$receiver->method(`, `$this->twig->method(`, `$this->getTwig()->method(`, or nullsafe `?->`
+    if (token.kind === 'operator' && (token.text === '->' || token.text === '?->')) {
+      const method = tokens[index + 1];
+      const open = tokens[index + 2];
 
-      if (
-        (arrow?.text === '->' || arrow?.text === '?->') &&
-        method?.kind === 'identifier' &&
-        open?.text === '('
-      ) {
+      if (method?.kind === 'identifier' && open?.text === '(') {
         const kind = RENDER_METHODS.get(method.text.toLowerCase());
         if (kind !== undefined) {
-          const reference = readCall(tokens, index + 3, {
+          const { receiver, rangeStart } = readReceiver(tokens, index);
+          const reference = readCall(tokens, index + 2, {
             kind,
-            receiver: token.text.slice(1),
+            receiver,
             className: currentClass(),
             methodName: currentMethod(),
-            rangeStart: token.start,
+            rangeStart,
           });
           if (reference !== undefined) {
             references.push(reference);
@@ -208,10 +220,7 @@ export function scanTemplateReferences(source: string): TemplateReferenceScan {
     }
 
     if (token.kind === 'attribute-open') {
-      const reference = readAttribute(tokens, index, currentClass(), currentMethod());
-      if (reference !== undefined) {
-        references.push(reference);
-      }
+      references.push(...readAttributes(tokens, index, namespaceName, currentClass(), currentMethod()));
       continue;
     }
   }
@@ -227,6 +236,68 @@ interface CallContext {
   readonly rangeStart: number;
 }
 
+/**
+ * Reads the receiver and start offset of a `->` / `?->` render call.
+ *
+ * Supports direct calls (`$this->render`), property chains (`$this->twig->render`),
+ * and call chains (`$this->getTwig()->render`).
+ */
+function readReceiver(
+  tokens: readonly PhpToken[],
+  arrowIndex: number,
+): { receiver: string | undefined; rangeStart: number } {
+  const prev = tokens[arrowIndex - 1];
+  if (prev === undefined) {
+    return { receiver: undefined, rangeStart: tokens[arrowIndex]?.start ?? 0 };
+  }
+  const receiver =
+    prev.kind === 'variable' ? prev.text.slice(1)
+    : prev.kind === 'identifier' ? prev.text
+    : undefined;
+
+  let cursor = arrowIndex - 1;
+  while (cursor > 0) {
+    const current = tokens[cursor];
+    if (current?.text === ')') {
+      const open = findMatchingBackward(tokens, cursor, '(', ')');
+      if (open <= 0) { break; }
+      cursor = open - 1;
+      continue;
+    }
+    const op = tokens[cursor - 1];
+    const lhs = tokens[cursor - 2];
+    if ((op?.text === '->' || op?.text === '?->' || op?.text === '::') &&
+      (lhs?.kind === 'variable' || lhs?.kind === 'identifier' || lhs?.text === ')')) {
+      cursor -= 2;
+      continue;
+    }
+    break;
+  }
+
+  return { receiver, rangeStart: tokens[cursor]?.start ?? prev.start };
+}
+
+function findMatchingBackward(
+  tokens: readonly PhpToken[],
+  closeIndex: number,
+  open: string,
+  close: string,
+): number {
+  let depth = 0;
+  for (let index = closeIndex; index >= 0; index -= 1) {
+    const text = tokens[index]?.text ?? '';
+    if (text === close) {
+      depth += 1;
+    } else if (text === open) {
+      depth -= 1;
+      if (depth === 0) {
+        return index;
+      }
+    }
+  }
+  return -1;
+}
+
 /** Reads a call's arguments, starting at the index of its opening paren. */
 function readCall(
   tokens: readonly PhpToken[],
@@ -239,11 +310,12 @@ function readCall(
   }
 
   const args = splitArguments(tokens, openIndex + 1, closeIndex);
-  const read = readTemplateArguments(tokens, args);
+  const takesBlock = context.kind === 'renderBlock' || context.kind === 'renderBlockView';
+  const read = readTemplateArguments(tokens, args, takesBlock);
   if (read === undefined) {
     return undefined;
   }
-  const { literal, contextInfo } = read;
+  const { literal, contextInfo, blockName } = read;
 
   const closeToken = tokens[closeIndex];
 
@@ -257,6 +329,7 @@ function readCall(
     receiver: context.receiver,
     className: context.className,
     methodName: context.methodName,
+    ...(blockName === undefined ? {} : { blockName }),
   };
 }
 
@@ -265,12 +338,15 @@ function readCall(
  *
  * A render call and a `#[Template]` attribute take the same two arguments,
  * by position or by name, so both readers share this and differ only in
- * where the call's own range starts and ends.
+ * where the call's own range starts and ends. `renderBlock()` and
+ * `renderBlockView()` insert the block name in slot 1, shifting the context
+ * array to slot 2.
  */
 function readTemplateArguments(
   tokens: readonly PhpToken[],
   args: readonly Argument[],
-): { literal: PhpToken; contextInfo: ContextInfo } | undefined {
+  takesBlock: boolean,
+): { literal: PhpToken; contextInfo: ContextInfo; blockName?: string } | undefined {
   const templateArg = selectArgument(args, 0, TEMPLATE_ARGUMENT_NAMES);
   if (templateArg === undefined) {
     return undefined;
@@ -281,64 +357,145 @@ function readTemplateArguments(
     return undefined;
   }
 
-  const contextArg = selectArgument(args, 1, CONTEXT_ARGUMENT_NAMES);
+  let blockName: string | undefined;
+  if (takesBlock) {
+    const blockArg = selectArgument(args, 1, BLOCK_ARGUMENT_NAMES);
+    const blockLiteral = blockArg === undefined ? undefined : readSoleString(tokens, blockArg.start, blockArg.end);
+    blockName = blockLiteral?.value;
+  }
+
+  const contextArg = selectArgument(args, takesBlock ? 2 : 1, CONTEXT_ARGUMENT_NAMES);
   const contextInfo =
     contextArg === undefined
       ? { keys: [], dynamic: false }
       : readContextKeys(tokens, contextArg.start, contextArg.end);
-  return { literal, contextInfo };
+  return { literal, contextInfo, ...(blockName === undefined ? {} : { blockName }) };
 }
 
-/** Reads `#[Template('...')]`, starting at the index of the `#[`. */
-function readAttribute(
+/**
+ * Reads `#[Template('...')]`, `#[AsTwigComponent(..., template: '...')]`, and
+ * `#[AsLiveComponent(..., template: '...')]`, including multi-attribute groups
+ * such as `#[Route('/x'), Template('a.html.twig')]`.
+ */
+function readAttributes(
   tokens: readonly PhpToken[],
   openIndex: number,
+  namespaceName: string | undefined,
   className: string | undefined,
   methodName: string | undefined,
-): TemplateReference | undefined {
+): TemplateReference[] {
   const closeIndex = findMatching(tokens, openIndex, '[', ']');
   if (closeIndex === -1) {
-    return undefined;
+    return [];
   }
 
-  const name = readQualifiedName(tokens, openIndex + 1);
-  if (name.text.length === 0) {
-    return undefined;
-  }
-  const lastSegment = name.text.split('\\').pop() ?? name.text;
-  if (!TEMPLATE_ATTRIBUTES.has(lastSegment.toLowerCase())) {
-    return undefined;
+  const segments = splitArguments(tokens, openIndex + 1, closeIndex);
+  const single = segments.length === 1;
+  const results: TemplateReference[] = [];
+
+  for (const segment of segments) {
+    const name = readQualifiedName(tokens, segment.start);
+    if (name.text.length === 0) {
+      continue;
+    }
+    const lastSegment = (name.text.split('\\').pop() ?? name.text).toLowerCase();
+    const isTemplate = TEMPLATE_ATTRIBUTES.has(lastSegment);
+    const isComponent = !isTemplate && COMPONENT_ATTRIBUTES.has(lastSegment);
+    if (!isTemplate && !isComponent) {
+      continue;
+    }
+
+    const parenIndex = name.nextIndex;
+    if (tokens[parenIndex]?.text !== '(') {
+      continue;
+    }
+    const argsClose = findMatching(tokens, parenIndex, '(', ')');
+    if (argsClose === -1 || argsClose >= segment.end) {
+      continue;
+    }
+
+    const args = splitArguments(tokens, parenIndex + 1, argsClose);
+    const range: OffsetRange = single
+      ? { start: tokens[openIndex]?.start ?? 0, end: tokens[closeIndex]?.end ?? 0 }
+      : { start: tokens[segment.start]?.start ?? 0, end: tokens[argsClose]?.end ?? 0 };
+
+    if (isTemplate) {
+      const read = readTemplateArguments(tokens, args, false);
+      if (read === undefined) {
+        continue;
+      }
+      const { literal, contextInfo } = read;
+      results.push({
+        templateName: literal.value ?? '',
+        nameRange: { start: literal.contentStart ?? literal.start, end: literal.contentEnd ?? literal.end },
+        range,
+        kind: 'template-attribute',
+        contextKeys: contextInfo.keys,
+        contextIsDynamic: contextInfo.dynamic,
+        receiver: undefined,
+        className,
+        // An attribute is written above the method it decorates, so that method
+        // has not been entered yet. Look ahead for it instead.
+        methodName: findDecoratedMethod(tokens, closeIndex + 1) ?? methodName,
+      });
+    } else {
+      // AsTwigComponent / AsLiveComponent take `(?string $name = null, string|FromMethod|null $template = null, ...)`.
+      const templateArg = selectArgument(args, 1, COMPONENT_TEMPLATE_ARGUMENT_NAMES);
+      const literal = templateArg === undefined ? undefined : readSoleString(tokens, templateArg.start, templateArg.end);
+      if (literal === undefined) {
+        continue;
+      }
+      results.push({
+        templateName: literal.value ?? '',
+        nameRange: { start: literal.contentStart ?? literal.start, end: literal.contentEnd ?? literal.end },
+        range,
+        kind: 'component-attribute',
+        contextKeys: [],
+        contextIsDynamic: false,
+        receiver: undefined,
+        className: findDecoratedClass(tokens, closeIndex + 1, namespaceName) ?? className,
+        methodName: undefined,
+      });
+    }
   }
 
-  const parenIndex = name.nextIndex;
-  if (tokens[parenIndex]?.text !== '(') {
-    return undefined;
-  }
-  const argsClose = findMatching(tokens, parenIndex, '(', ')');
-  if (argsClose === -1) {
-    return undefined;
-  }
+  return results;
+}
 
-  const args = splitArguments(tokens, parenIndex + 1, argsClose);
-  const read = readTemplateArguments(tokens, args);
-  if (read === undefined) {
+/** The class a class-level attribute decorates, scanning past modifiers and further attributes. */
+function findDecoratedClass(
+  tokens: readonly PhpToken[],
+  start: number,
+  namespaceName: string | undefined,
+): string | undefined {
+  for (let index = start; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token === undefined) {
+      return undefined;
+    }
+    if (token.kind === 'attribute-open') {
+      const close = findMatching(tokens, index, '[', ']');
+      if (close === -1) {
+        return undefined;
+      }
+      index = close;
+      continue;
+    }
+    if (token.kind === 'identifier') {
+      const keyword = token.text.toLowerCase();
+      if (keyword === 'final' || keyword === 'abstract' || keyword === 'readonly') {
+        continue;
+      }
+      if (keyword === 'class') {
+        const name = tokens[index + 1];
+        if (name?.kind !== 'identifier') { return undefined; }
+        return namespaceName === undefined ? name.text : `${namespaceName}\\${name.text}`;
+      }
+      return undefined;
+    }
     return undefined;
   }
-  const { literal, contextInfo } = read;
-
-  return {
-    templateName: literal.value ?? '',
-    nameRange: { start: literal.contentStart ?? literal.start, end: literal.contentEnd ?? literal.end },
-    range: { start: tokens[openIndex]?.start ?? literal.start, end: tokens[closeIndex]?.end ?? literal.end },
-    kind: 'template-attribute',
-    contextKeys: contextInfo.keys,
-    contextIsDynamic: contextInfo.dynamic,
-    receiver: undefined,
-    className,
-    // An attribute is written above the method it decorates, so that method
-    // has not been entered yet. Look ahead for it instead.
-    methodName: findDecoratedMethod(tokens, closeIndex + 1) ?? methodName,
-  };
+  return undefined;
 }
 
 /** Modifiers that may sit between an attribute and the `function` it decorates. */

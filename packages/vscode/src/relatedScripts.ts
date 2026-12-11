@@ -69,6 +69,7 @@ function wiringKind(kind: string): BoundWiring['kind'] | undefined {
  * need the same walk. Expanding one page asked for it around twenty times.
  */
 const mounted = new WeakMap<FrontendIndex, {
+  version: number;
   controllers: readonly StimulusController[];
   templates: TwigTemplateIndex;
   byNames: Map<string, readonly BoundController[]>;
@@ -91,9 +92,9 @@ export function templateControllers(sessions: SessionManager, session: ProjectSe
   // The walk resolves names through the template index, so a template that
   // appears is a new answer even when no scanned file changed; and a
   // rediscovery can replace the controller list without touching a file.
-  // Both are held by identity, because both are replaced wholesale.
-  if (held === undefined || held.controllers !== session.frontend.controllers || held.templates !== session.index) {
-    held = { controllers: session.frontend.controllers, templates: session.index, byNames: new Map() };
+  // Checking twigVersion keeps the cache warm across PHP and script edits.
+  if (held === undefined || held.version !== index.twigVersion || held.controllers !== session.frontend.controllers || held.templates !== session.index) {
+    held = { version: index.twigVersion, controllers: session.frontend.controllers, templates: session.index, byNames: new Map() };
     mounted.set(index, held);
   }
   const key = names.join('\n');

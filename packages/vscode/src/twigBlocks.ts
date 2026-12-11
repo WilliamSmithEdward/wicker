@@ -1,6 +1,20 @@
 import * as vscode from 'vscode';
 
-import { lexTwigRegions, scanTwigTemplateReferences, twigBlocks, twigEmbeds, type IndexedTemplate, type TwigBlock } from '@wicker/core';
+import {
+  hasDynamicBlockCall,
+  hasSelfFormTheme,
+  lexTwigRegions,
+  scanTwigTemplateReferences,
+  twigBlockCalls,
+  twigBlocks,
+  twigEmbeds,
+  twigUseClauses,
+  type FrontendFile,
+  type FrontendIndex,
+  type IndexedTemplate,
+  type TwigBlock,
+  type TwigUseClause,
+} from '@wicker/core';
 
 import { frontendIndex } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
@@ -15,7 +29,41 @@ interface Definition { readonly template: IndexedTemplate; readonly source: stri
 interface Parent { readonly name?: string; readonly dynamic: boolean }
 
 /** The chain above a template, and whether it could be read to its end. */
-interface Chain { readonly definitions: readonly Definition[]; readonly complete: boolean }
+interface Chain {
+  readonly definitions: readonly Definition[];
+  /** Block names queried by `block('name')` in an ancestor without a stub `{% block %}`. */
+  readonly referenced: ReadonlySet<string>;
+  readonly hasDynamicBlockCall: boolean;
+  readonly complete: boolean;
+}
+
+interface ParsedBlocks {
+  readonly blocks: readonly TwigBlock[];
+  readonly calls: readonly string[];
+  readonly dynamicBlockCall: boolean;
+  readonly selfFormTheme: boolean;
+  readonly uses: { readonly uses: readonly TwigUseClause[]; readonly dynamic: boolean };
+}
+
+/** Per-indexed-file block parse cache so base-layout walks do not re-lex every child template. */
+const parsedFiles = new WeakMap<FrontendFile, ParsedBlocks>();
+
+function blocksOf(index: FrontendIndex, projectPath: string): ParsedBlocks | undefined {
+  const file = index.get(projectPath);
+  if (file === undefined) { return undefined; }
+  let parsed = parsedFiles.get(file);
+  if (parsed === undefined) {
+    parsed = {
+      blocks: twigBlocks(file.source),
+      calls: twigBlockCalls(file.source),
+      dynamicBlockCall: hasDynamicBlockCall(file.source),
+      selfFormTheme: hasSelfFormTheme(file.source),
+      uses: twigUseClauses(file.source),
+    };
+    parsedFiles.set(file, parsed);
+  }
+  return parsed;
+}
 
 /** The block under the cursor, and the chain it is read against. */
 interface Located {
@@ -54,7 +102,8 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
   provideHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
     const at = this.locate(document, position);
     if (!at) { return undefined; }
-    const nearest = this.above(at)[0];
+    const chain = ancestorsOf(this.sessions, at.session, at.root);
+    const nearest = chain.definitions.find((entry) => entry.block.name === at.block.name);
     const below = this.below(at);
     const content = new vscode.MarkdownString();
     content.isTrusted = false;
@@ -62,7 +111,9 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
       content.appendText(`Overrides {% block ${at.block.name} %} in ${nearest.template.name}.`);
     } else if (at.root.dynamic) {
       content.appendText(`Extends a template named at runtime, so what {% block ${at.block.name} %} overrides cannot be known.`);
-    } else if (at.root.name !== undefined) {
+    } else if (at.root.name !== undefined && chain.referenced.has(at.block.name)) {
+      content.appendText(`Provides optional {% block ${at.block.name} %}, queried via block('${at.block.name}') in an ancestor.`);
+    } else if (at.root.name !== undefined && chain.complete && !chain.hasDynamicBlockCall && !hasDynamicBlockCall(document.getText())) {
       content.appendText(`No ancestor of this template defines a block named "${at.block.name}", so Twig never renders it.`);
     } else {
       content.appendText(`Defines {% block ${at.block.name} %}.`);
@@ -150,10 +201,13 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
           visited.add(childPath);
           const child = session.index.namesForProjectPath(childPath).map((entry) => session.lookup(entry))
             .find((entry) => entry?.projectPath === childPath);
-          const source = index.get(childPath)?.source;
-          if (child === undefined || source === undefined) { continue; }
-          for (const block of twigBlocks(source)) {
-            if (block.name === at.block.name && block.embed === undefined) { found.push({ template: child, source, block }); }
+          const childFile = index.get(childPath);
+          const childParsed = blocksOf(index, childPath);
+          if (child === undefined || childFile === undefined || childParsed === undefined) { continue; }
+          for (const block of childParsed.blocks) {
+            if (block.name === at.block.name && block.embed === undefined) {
+              found.push({ template: child, source: childFile.source, block });
+            }
           }
           queue.push(child);
         }
@@ -177,10 +231,42 @@ export function twigBlockDiagnostics(sessions: SessionManager, session: ProjectS
   if (severity === undefined || path === undefined || !path.endsWith('.twig')) { return []; }
   const source = document.getText();
   const parent = parentOf(source);
-  if (parent.name === undefined || parent.dynamic) { return []; }
+  if (parent.name === undefined || parent.dynamic || hasSelfFormTheme(source) || hasDynamicBlockCall(source)) { return []; }
   const chain = ancestorsOf(sessions, session, parent);
-  if (!chain.complete) { return []; }
-  const known = new Set(chain.definitions.map((entry) => entry.block.name));
+  if (!chain.complete || chain.hasDynamicBlockCall) { return []; }
+  const childUses = twigUseClauses(source);
+  if (childUses.dynamic) { return []; }
+  const known = new Set<string>([
+    ...chain.definitions.map((entry) => entry.block.name),
+    ...chain.referenced,
+    ...twigBlockCalls(source),
+  ]);
+  const index = frontendIndex(sessions, session);
+  for (const used of childUses.uses) {
+    const usedTemplate = session.lookup(used.template);
+    const usedParsed = usedTemplate === undefined ? undefined : blocksOf(index, usedTemplate.projectPath);
+    if (usedTemplate === undefined || usedParsed === undefined || usedParsed.dynamicBlockCall) { return []; }
+    for (const block of usedParsed.blocks) {
+      if (block.embed === undefined) {
+        known.add(block.name);
+        const alias = used.aliases.get(block.name);
+        if (alias !== undefined) { known.add(alias); }
+      }
+    }
+    for (const alias of used.aliases.values()) { known.add(alias); }
+    for (const name of usedParsed.calls) {
+      known.add(name);
+      const alias = used.aliases.get(name);
+      if (alias !== undefined) { known.add(alias); }
+    }
+  }
+  for (const site of session.renderSites.index.forTemplate(path, session.index)) {
+    if (!sessions.owns(session, site.projectPath)) { continue; }
+    if (site.kind === 'renderBlock' || site.kind === 'renderBlockView') {
+      if (site.blockName === undefined) { return []; }
+      known.add(site.blockName);
+    }
+  }
   return twigBlocks(source).filter((block) => block.depth === 0 && block.embed === undefined && !known.has(block.name)).map((block) => {
     const diagnostic = new vscode.Diagnostic(rangeOf(document, block.nameRange),
       `Block "${block.name}" is defined by no ancestor of this template, so Twig never renders it.`, severity);
@@ -201,27 +287,53 @@ export function twigBlockDiagnostics(sessions: SessionManager, session: ProjectS
 function ancestorsOf(sessions: SessionManager, session: ProjectSession, root: Parent): Chain {
   const index = frontendIndex(sessions, session);
   const definitions: Definition[] = [];
+  const referenced = new Set<string>();
   const visited = new Set<string>();
+  let complete = true;
+  let dynamicCall = false;
   let next = root;
   while (next.name !== undefined) {
     const template = session.lookup(next.name);
-    const source = template === undefined ? undefined : index.get(template.projectPath)?.source;
-    if (template === undefined || source === undefined || visited.has(template.projectPath)) { return { definitions, complete: false }; }
-    visited.add(template.projectPath);
-    for (const block of twigBlocks(source)) {
-      if (block.embed === undefined) { definitions.push({ template, source, block }); }
+    const file = template === undefined ? undefined : index.get(template.projectPath);
+    const parsed = template === undefined ? undefined : blocksOf(index, template.projectPath);
+    if (template === undefined || file === undefined || parsed === undefined || visited.has(template.projectPath)) {
+      return { definitions, referenced, hasDynamicBlockCall: dynamicCall, complete: false };
     }
-    for (const used of usesOf(source)) {
-      const usedTemplate = session.lookup(used);
-      const usedSource = usedTemplate === undefined ? undefined : index.get(usedTemplate.projectPath)?.source;
-      if (usedTemplate === undefined || usedSource === undefined) { continue; }
-      for (const block of twigBlocks(usedSource)) {
-        if (block.embed === undefined) { definitions.push({ template: usedTemplate, source: usedSource, block }); }
+    visited.add(template.projectPath);
+    if (parsed.dynamicBlockCall) { dynamicCall = true; }
+    for (const block of parsed.blocks) {
+      if (block.embed === undefined) { definitions.push({ template, source: file.source, block }); }
+    }
+    for (const name of parsed.calls) { referenced.add(name); }
+    if (parsed.uses.dynamic) { complete = false; }
+    for (const used of parsed.uses.uses) {
+      const usedTemplate = session.lookup(used.template);
+      const usedFile = usedTemplate === undefined ? undefined : index.get(usedTemplate.projectPath);
+      const usedParsed = usedTemplate === undefined ? undefined : blocksOf(index, usedTemplate.projectPath);
+      if (usedTemplate === undefined || usedFile === undefined || usedParsed === undefined) {
+        complete = false;
+        continue;
+      }
+      if (usedParsed.dynamicBlockCall) { dynamicCall = true; }
+      for (const block of usedParsed.blocks) {
+        if (block.embed === undefined) {
+          const alias = used.aliases.get(block.name);
+          definitions.push({
+            template: usedTemplate,
+            source: usedFile.source,
+            block: alias === undefined ? block : { ...block, name: alias },
+          });
+        }
+      }
+      for (const name of usedParsed.calls) {
+        referenced.add(name);
+        const alias = used.aliases.get(name);
+        if (alias !== undefined) { referenced.add(alias); }
       }
     }
-    next = parentOf(source);
+    next = parentOf(file.source);
   }
-  return { definitions, complete: !next.dynamic };
+  return { definitions, referenced, hasDynamicBlockCall: dynamicCall, complete: complete && !next.dynamic };
 }
 
 /** What a template extends: nothing, a literal name, or one named at runtime. */
@@ -239,9 +351,4 @@ function embedParent(template: string): Parent {
 /** An `{% extends %}` whose argument is not a literal, which the reference scan leaves out. */
 function dynamicExtends(source: string): boolean {
   return lexTwigRegions(source).some((region) => region.kind === 'statement' && /^\s*extends\b/.test(source.slice(region.innerStart, region.innerEnd)));
-}
-
-function usesOf(source: string): string[] {
-  return scanTwigTemplateReferences(source).filter((reference) => reference.kind === 'use' && !reference.isCandidateList)
-    .map((reference) => reference.templateName);
 }

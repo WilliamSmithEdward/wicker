@@ -43,7 +43,10 @@ export class FrontendTracker extends SourceTracker {
       const path = this.pathOf(uri);
       if (path !== undefined) { paths.add(path); }
     }
-    await readInBatches([...paths], (path) => this.load(path), () => this.disposed);
+    // Index templates first and PHP second so large JS/CSS bundles never
+    // crowd out Twig templates or LiveComponent classes under the text budget.
+    const ordered = [...paths].sort((left, right) => indexPriority(left) - indexPriority(right));
+    await readInBatches(ordered, (path) => this.load(path), () => this.disposed);
     return found;
   }
 
@@ -54,17 +57,22 @@ export class FrontendTracker extends SourceTracker {
 
   protected set(path: string, source: string): void {
     // A file that size is generated output, and parsing it would stall the host.
-    if (source.length > 1_000_000) { this.index.remove(path); } else { this.index.update(path, source); }
-    this.changed.fire();
+    const changed = source.length > 1_000_000 ? this.index.remove(path) : this.index.update(path, source);
+    if (changed) { this.changed.fire(); }
   }
 
   protected remove(path: string): void {
-    this.index.remove(path);
-    this.changed.fire();
+    if (this.index.remove(path)) { this.changed.fire(); }
   }
 
   override dispose(): void {
     super.dispose();
     this.changed.dispose();
   }
+}
+
+function indexPriority(path: string): number {
+  if (path.endsWith('.twig')) { return 0; }
+  if (path.endsWith('.php')) { return 1; }
+  return 2;
 }

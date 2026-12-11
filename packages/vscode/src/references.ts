@@ -167,6 +167,8 @@ export function describeKind(reference: DocumentTemplateReference): string {
   switch (reference.kind) {
     case 'template-attribute':
       return '#[Template] attribute';
+    case 'component-attribute':
+      return 'component attribute';
     case 'include-function':
       return 'include() function';
     case 'source-function':

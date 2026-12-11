@@ -16,7 +16,7 @@ const TEMPLATE_TOKEN_TYPE = 'wickerTemplate';
 export const SEMANTIC_TOKENS_LEGEND = new vscode.SemanticTokensLegend([TEMPLATE_TOKEN_TYPE]);
 
 /**
- * Colours template names the extension was able to resolve.
+ * Colours the template names in Twig the extension was able to resolve.
  *
  * A grammar paints every string alike, because at that point a template name
  * and a CSS class are both just quoted text. This runs after the index is
@@ -55,6 +55,64 @@ export class TemplateSemanticTokensProvider implements vscode.DocumentSemanticTo
       builder.push(range, TEMPLATE_TOKEN_TYPE);
     }
     return builder.build();
+  }
+}
+
+/**
+ * Colours the template names in PHP that resolve, as the provider above does
+ * in Twig.
+ *
+ * Decorations rather than semantic tokens, for the reason the Stimulus member
+ * colouring gives: VS Code selects a single semantic tokens provider per
+ * document, and a provider for PHP took that slot from the PHP extension's
+ * own colouring of every class, property and parameter in every PHP file of a
+ * Symfony project. Decorations layer over it instead.
+ */
+export class TemplateNameDecorator implements vscode.Disposable {
+  private readonly decoration = vscode.window.createTextEditorDecorationType({
+    color: new vscode.ThemeColor('wicker.templateName'),
+    rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed,
+  });
+
+  /** What each visible editor's document was last painted with, by URI. The integration suite reads it. */
+  private readonly painted = new Map<string, readonly vscode.Range[]>();
+
+  constructor(private readonly sessions: SessionManager) {}
+
+  /** Repaints the given editors, every visible one by default. */
+  refresh(editors: readonly vscode.TextEditor[] = vscode.window.visibleTextEditors): void {
+    for (const editor of editors) {
+      const ranges = this.rangesFor(editor.document);
+      editor.setDecorations(this.decoration, ranges);
+      this.painted.set(editor.document.uri.toString(), ranges);
+    }
+  }
+
+  /** The ranges a document's editor was last painted with. */
+  paintedIn(uri: vscode.Uri): readonly vscode.Range[] {
+    return this.painted.get(uri.toString()) ?? [];
+  }
+
+  /** Drops what a closed document was painted with. */
+  forget(uri: vscode.Uri): void {
+    this.painted.delete(uri.toString());
+  }
+
+  dispose(): void {
+    this.decoration.dispose();
+    this.painted.clear();
+  }
+
+  /**
+   * Nothing outside a PHP file in a project Wicker owns. Going through
+   * `sessionFor` means `wicker.enable` turns this off with everything else.
+   */
+  private rangesFor(document: vscode.TextDocument): vscode.Range[] {
+    if (document.uri.scheme !== 'file' || document.languageId !== 'php') {
+      return [];
+    }
+    const session = this.sessions.sessionFor(document);
+    return session === undefined ? [] : resolvedNameRanges(document, session);
   }
 }
 

@@ -69,18 +69,40 @@ function lexRegions(source: string): readonly TwigRegion[] {
     const end = terminated ? closeAt + opener.close.length : source.length;
     const bodyEnd = terminated ? closeAt : source.length;
 
-    // `{%-` and `-%}` trim surrounding whitespace; the modifier is not content.
-    // One `-` cannot be both, as in `{%-%}`, so the content never ends before
+    // `{%-`/`-%}` and `{%~`/`~%}` trim surrounding whitespace; modifiers are not content.
+    // One modifier cannot be both, as in `{%-%}`, so the content never ends before
     // it starts.
-    const innerStart = source.startsWith('-', bodyStart) ? bodyStart + 1 : bodyStart;
-    const innerEnd = bodyEnd > innerStart && source[bodyEnd - 1] === '-' ? bodyEnd - 1 : bodyEnd;
+    const startTrim = source[bodyStart] === '-' || source[bodyStart] === '~';
+    const innerStart = startTrim ? bodyStart + 1 : bodyStart;
+    const endTrim = bodyEnd > innerStart && (source[bodyEnd - 1] === '-' || source[bodyEnd - 1] === '~');
+    const innerEnd = Math.max(innerStart, endTrim ? bodyEnd - 1 : bodyEnd);
     regions.push({
       kind: opener.kind,
       start: cursor,
       end,
       innerStart,
-      innerEnd: Math.max(innerStart, innerEnd),
+      innerEnd,
     });
+
+    // `{% verbatim %}` suppresses all Twig lexing (including `{#`, quotes, and
+    // nested `{% ... %}`) until the matching `{% endverbatim %}` tag.
+    if (opener.kind === 'statement' && /^\s*verbatim\s*$/.test(source.slice(innerStart, innerEnd))) {
+      const endTag = findEndVerbatim(source, end);
+      if (endTag === undefined) {
+        if (end < source.length) {
+          regions.push(textRegion(end, source.length));
+        }
+        textStart = source.length;
+        break;
+      }
+      if (endTag.start > end) {
+        regions.push(textRegion(end, endTag.start));
+      }
+      regions.push(endTag);
+      cursor = endTag.end;
+      textStart = endTag.end;
+      continue;
+    }
 
     cursor = end;
     textStart = end;
@@ -90,6 +112,24 @@ function lexRegions(source: string): readonly TwigRegion[] {
     regions.push(textRegion(textStart, source.length));
   }
   return regions;
+}
+
+const END_VERBATIM_PATTERN = /\{%[-~]?\s*endverbatim\s*[-~]?%\}/g;
+
+function findEndVerbatim(source: string, from: number): TwigRegion | undefined {
+  END_VERBATIM_PATTERN.lastIndex = from;
+  const match = END_VERBATIM_PATTERN.exec(source);
+  if (match === null) {
+    return undefined;
+  }
+  const start = match.index;
+  const end = start + match[0].length;
+  const bodyStart = start + 2;
+  const bodyEnd = end - 2;
+  const innerStart = source[bodyStart] === '-' || source[bodyStart] === '~' ? bodyStart + 1 : bodyStart;
+  const endTrim = bodyEnd > innerStart && (source[bodyEnd - 1] === '-' || source[bodyEnd - 1] === '~');
+  const innerEnd = Math.max(innerStart, endTrim ? bodyEnd - 1 : bodyEnd);
+  return { kind: 'statement', start, end, innerStart, innerEnd };
 }
 
 function textRegion(start: number, end: number): TwigRegion {
@@ -140,6 +180,14 @@ function findCloseOutsideStrings(source: string, from: number, close: string): n
     if (char === "'" || char === '"') {
       quote = char;
       cursor += 1;
+      continue;
+    }
+
+    // `#` line comments inside Twig tags (e.g. `##` doc comments inside `{% props %}`)
+    // run to the end of the line; an apostrophe in comment text must not open a string.
+    if (char === '#') {
+      const newline = source.indexOf('\n', cursor + 1);
+      cursor = newline === -1 ? source.length : newline + 1;
       continue;
     }
 

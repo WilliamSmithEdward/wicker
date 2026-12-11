@@ -28,4 +28,16 @@ class C {
     expect(call!.parameters.map((parameter) => source.slice(parameter.range.start, parameter.range.end))).toEqual(['id', 'page']);
     expect(source.slice(call!.arguments!.start, call!.arguments!.end)).toBe(`'id' => $id, "page" => 2`);
   });
+
+  it('reads PHP 8 named route and parameters arguments in any order', () => {
+    const named = `<?php
+class C {
+  function a() { return $this->generateUrl(parameters: ['id' => 1], route: 'item_show'); }
+  function b() { return $this->redirectToRoute(route: 'item_list', status: 301); }
+}`;
+    expect(phpRouteCalls(named).map((call) => [call.name, call.keys])).toEqual([
+      ['item_show', ['id']],
+      ['item_list', []],
+    ]);
+  });
 });

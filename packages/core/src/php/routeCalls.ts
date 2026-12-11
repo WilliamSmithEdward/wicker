@@ -1,6 +1,6 @@
 import type { RouteCall } from '../frontend/references.js';
 import { rememberLast } from '../util/rememberLast.js';
-import { tokenizePhp, type PhpToken } from './lexer.js';
+import { significantTokens, type PhpToken } from './lexer.js';
 import type { OffsetRange } from './templateReferences.js';
 
 /** A route call in PHP, with each literal key's own range for hover and navigation. */
@@ -23,21 +23,48 @@ export const phpRouteCalls = rememberLast(scan);
 
 function scan(source: string): readonly PhpRouteCall[] {
   const calls: PhpRouteCall[] = [];
-  if (source.length > 1_000_000) { return calls; }
-  const tokens = tokenizePhp(source).filter((token) => token.kind !== 'comment');
+  if (source.length > 1_000_000 || (!source.includes('redirectToRoute') && !source.includes('generateUrl'))) {
+    return calls;
+  }
+  const tokens = significantTokens(source);
   for (let at = 0; at < tokens.length; at++) {
     const token = tokens[at]!;
     if (token.kind !== 'identifier' || !HELPERS.has(token.text) || tokens[at + 1]?.text !== '(') { continue; }
     const close = matching(tokens, at + 1, '(', ')');
     if (close === undefined) { break; }
-    const [first, second] = splitTopLevel(tokens.slice(at + 2, close));
+    const args = splitTopLevel(tokens.slice(at + 2, close));
+    const first = selectArg(args, 0, 'route');
     const name = first?.[0];
     if (first?.length !== 1 || name?.kind !== 'string' || name.value === undefined) { at = close; continue; }
+    const second = selectArg(args, 1, 'parameters');
     const nameRange = { start: name.contentStart ?? name.start, end: name.contentEnd ?? name.end };
     calls.push({ name: name.value, nameRange, ...passed(second) });
     at = close;
   }
   return calls;
+}
+
+/** Picks an argument by PHP 8 named parameter or positional slot. */
+function selectArg(
+  args: readonly (readonly PhpToken[])[],
+  position: number,
+  acceptedName: string,
+): readonly PhpToken[] | undefined {
+  let positionalIndex = 0;
+  let positionalMatch: readonly PhpToken[] | undefined;
+  for (const arg of args) {
+    if (arg[0]?.kind === 'identifier' && arg[1]?.text === ':') {
+      if (arg[0].text.toLowerCase() === acceptedName) {
+        return arg.slice(2);
+      }
+      continue;
+    }
+    if (positionalIndex === position) {
+      positionalMatch = arg;
+    }
+    positionalIndex++;
+  }
+  return positionalMatch;
 }
 
 /** The keys a second argument passes, when it is a literal array whose every entry is a literal key. */
@@ -64,7 +91,7 @@ function matching(tokens: readonly PhpToken[], at: number, open: string, close: 
   let depth = 0;
   for (let index = at; index < tokens.length; index++) {
     const text = tokens[index]!.text;
-    if (text === open) { depth++; }
+    if (text === open || (open === '[' && text === '#[')) { depth++; }
     else if (text === close && --depth === 0) { return index; }
   }
   return undefined;
@@ -75,7 +102,7 @@ function splitTopLevel(tokens: readonly PhpToken[]): readonly (readonly PhpToken
   const parts: PhpToken[][] = [[]];
   let depth = 0;
   for (const token of tokens) {
-    if (['(', '[', '{'].includes(token.text)) { depth++; }
+    if (['(', '[', '{', '#['].includes(token.text)) { depth++; }
     else if ([')', ']', '}'].includes(token.text)) { depth--; }
     if (token.text === ',' && depth === 0) { parts.push([]); continue; }
     parts[parts.length - 1]!.push(token);

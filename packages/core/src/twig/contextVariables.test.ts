@@ -84,6 +84,31 @@ describe('Twig controller-variable positions', () => {
     expect(at('{% with { tasks: [] } %}{% endwith %}{{ ta§sks }}')?.localNames.has('tasks')).toBe(false);
   });
 
+  it('binds names declared in {% props %}, including ## doc comments and prop names like as', () => {
+    const tpl = `{%- props
+      ## 'primary'|'secondary' Visual style
+      variant = 'primary',
+      as = 'button'
+    -%}
+    <{{ a§s }}>{{ variant }}</{{ as }}>`;
+    const context = at(tpl);
+    expect(context?.localNames.has('variant')).toBe(true);
+    expect(context?.localNames.has('as')).toBe(true);
+  });
+
+  it('binds required and optional variables declared in {% types %}', () => {
+    const tpl = `{% types {
+      action: '\\\\EasyCorp\\\\Bundle\\\\EasyAdminBundle\\\\Dto\\\\ActionDto',
+      entity?: '\\\\EasyCorp\\\\Bundle\\\\EasyAdminBundle\\\\Dto\\\\EntityDto',
+    } %}{{ act§ion }}`;
+    const context = at(tpl);
+    expect(context?.bindings.map((b) => [b.name, b.kind, b.declaredType])).toEqual([
+      ['action', 'types', '\\EasyCorp\\Bundle\\EasyAdminBundle\\Dto\\ActionDto'],
+      ['entity', 'types', '\\EasyCorp\\Bundle\\EasyAdminBundle\\Dto\\EntityDto'],
+    ]);
+    expect(context?.localNames.has('action')).toBe(false);
+  });
+
   it.each([
     '{% macro list() %}{{ ta§sks }}{% endmacro %}',
     '{% with {} only %}{{ ta§sks }}{% endwith %}',

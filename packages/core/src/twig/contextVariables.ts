@@ -3,7 +3,7 @@ import type { OffsetRange } from '../php/templateReferences.js';
 
 import { lexTwigRegions } from './twigLexer.js';
 import { tokenizeTwigExpression as tokenize, type TwigExpressionToken as Token } from './expressionLexer.js';
-import { splitTwigTokens, twigContextMap, type ContextKey } from './contextSyntax.js';
+import { isTwigVariableName, literalTwigString, splitTwigTokens, twigContextMap, type ContextKey } from './contextSyntax.js';
 
 const NAME = /^[a-zA-Z_\u0080-\uffff][a-zA-Z0-9_\u0080-\uffff]*$/;
 const RESERVED = new Set([
@@ -47,7 +47,9 @@ export interface TwigVariableContext {
 }
 
 export interface TwigLocalBinding extends ContextKey {
-  readonly kind: 'set' | 'loop' | 'macro' | 'with' | 'import';
+  readonly kind: 'set' | 'loop' | 'macro' | 'with' | 'import' | 'props' | 'types';
+  /** Explicit type string declared in `{% types { name: 'Type' } %}`. */
+  readonly declaredType?: string;
 }
 
 export interface TwigScope {
@@ -99,7 +101,7 @@ export function twigVariableContextAt(source: string, offset: number, allowIsola
         return undefined;
       }
       const expression = expressionTokens(tokens, tag, offset);
-      const range = expression === undefined ? undefined : variableRange(expression, offset);
+      const range = expression === undefined ? undefined : variableRange(expression, offset, scope.localNames);
       if (range === undefined) {
         return undefined;
       }
@@ -161,7 +163,7 @@ function expressionTokens(tokens: readonly Token[], tag: string | undefined, off
   return undefined;
 }
 
-function variableRange(tokens: readonly Token[], offset: number): OffsetRange | undefined {
+function variableRange(tokens: readonly Token[], offset: number, localNames: ReadonlySet<string>): OffsetRange | undefined {
   // Lambdas and assignment expressions introduce bindings in this same region.
   // Suppress them rather than wrongly credit a controller for a local value.
   if (tokens.some((token) => token.value === '=>' || token.value === '=')) {
@@ -169,7 +171,7 @@ function variableRange(tokens: readonly Token[], offset: number): OffsetRange | 
   }
   const index = tokens.findIndex((token) => offset >= token.start && offset <= token.end && token.kind === 'name');
   const current = index === -1 ? undefined : tokens[index];
-  if (current !== undefined && RESERVED.has(current.value.toLowerCase())) {
+  if (current !== undefined && RESERVED.has(current.value.toLowerCase()) && !localNames.has(current.value)) {
     return undefined;
   }
   const before = tokens.filter((token) => token.end <= (current?.start ?? offset));
@@ -215,7 +217,7 @@ function updateScopes(scopes: Scope[], tokens: readonly Token[], tag: string): v
     for (const name of names) {
       scope.names.add(name);
       scope.assigned.add(name);
-      const token = tokens.find((token) => token.value === name);
+      const token = tokens.slice(1).find((item) => item.value === name);
       if (token !== undefined) {
         const binding = { name, kind, range: { start: token.start, end: token.end } };
         scope.bindings.set(name, binding);
@@ -299,6 +301,42 @@ function updateScopes(scopes: Scope[], tokens: readonly Token[], tag: string): v
       nested.bindings.set('varargs', { name: 'varargs', kind: 'macro', range: { start: tokens[0]!.start, end: tokens[0]!.end } });
     }
     scopes.push(tag === 'block' && tokens[1]?.kind === 'name' ? { ...nested, blockName: tokens[1].value } : nested);
+  } else if (tag === 'props') {
+    for (const entry of splitTwigTokens(tokens.slice(1), ',')) {
+      const first = entry[0];
+      if (first?.kind === 'name' && isTwigVariableName(first.value) &&
+        (entry.length === 1 || entry[1]?.value === '=')) {
+        scope.names.add(first.value);
+        scope.assigned.add(first.value);
+        const binding: TwigLocalBinding = { name: first.value, kind: 'props', range: { start: first.start, end: first.end } };
+        scope.bindings.set(first.value, binding);
+        scope.assignments.set(first.value, binding);
+      }
+    }
+  } else if (tag === 'types') {
+    const open = tokens[1]?.value === '{' ? 2 : -1;
+    const close = open !== -1 && tokens.at(-1)?.value === '}' ? tokens.length - 1 : tokens.length;
+    if (open !== -1) {
+      for (const entry of splitTwigTokens(tokens.slice(open, close), ',')) {
+        const first = entry[0];
+        if (first === undefined) { continue; }
+        const name = first.kind === 'name' ? first.value : literalTwigString(first);
+        if (name === undefined || !isTwigVariableName(name)) { continue; }
+        const colon = entry[1]?.value === '?' ? 2 : 1;
+        if (entry[colon]?.value !== ':') { continue; }
+        const range = first.kind === 'string'
+          ? { start: first.start + 1, end: first.end - 1 }
+          : { start: first.start, end: first.end };
+        const declaredType = literalTwigString(entry[colon + 1]);
+        const binding: TwigLocalBinding = {
+          name,
+          kind: 'types',
+          range,
+          ...(declaredType === undefined ? {} : { declaredType }),
+        };
+        scope.bindings.set(name, binding);
+      }
+    }
   } else if (tag === 'do') {
     if (tokens[1]?.kind === 'name' && tokens[2]?.value === '=') { assign([tokens[1].value]); }
   } else if (tag === 'import' || tag === 'from') {

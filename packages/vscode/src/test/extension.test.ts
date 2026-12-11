@@ -12,6 +12,7 @@ import './liveComponents.test.js';
 import './twigComponents.test.js';
 import './frontend.test.js';
 import './console.test.js';
+import type { WickerApi } from '../extension.js';
 import { definitionsAt, replace } from './support.js';
 
 /**
@@ -213,7 +214,7 @@ suite('Wicker', () => {
 
   suite('semantic tokens', () => {
     test('colours a name that resolves and leaves one that does not', async () => {
-      const document = await open('src', 'Controller', 'TaskController.php');
+      const document = await open('templates', 'task', 'index.html.twig');
 
       const ranges = await waitFor(async () => {
         const tokens = await vscode.commands.executeCommand<vscode.SemanticTokens | undefined>(
@@ -227,14 +228,36 @@ suite('Wicker', () => {
       const tokenised = (needle: string): boolean =>
         ranges.some((range) => range.contains(positionOf(document, needle)));
 
-      assert.ok(tokenised('task/index.html.twig'), 'a resolved template name should be coloured');
+      assert.ok(tokenised('base.html.twig'), 'a resolved template name should be coloured');
 
       // The claim the colour makes is "this reaches a file". A name that
       // reaches nothing must not make it, or the colour means nothing.
       assert.ok(
-        !tokenised('task/does_not_exist.html.twig'),
+        !tokenised('task/_gone.html.twig'),
         'an unresolved template name should be left in the plain string colour',
       );
+    });
+
+    test('decorates the names in PHP and leaves its semantic tokens to the PHP extension', async () => {
+      const api = await vscode.extensions.getExtension('WilliamSmithE.wicker')!.activate() as WickerApi;
+      const document = await open('src', 'Controller', 'TaskController.php');
+
+      const ranges = await waitFor(() => {
+        const painted = api.templateNames.paintedIn(document.uri);
+        return painted.length > 0 ? painted : undefined;
+      }, 'the index to decorate template names');
+      const painted = (needle: string): boolean =>
+        ranges.some((range) => range.contains(positionOf(document, needle)));
+      assert.ok(painted('task/index.html.twig'), 'a resolved template name should be coloured');
+      assert.ok(!painted('task/does_not_exist.html.twig'), 'an unresolved template name should be left alone');
+
+      // VS Code gives a document one semantic tokens provider. Taking it for
+      // PHP would take every other PHP colour away.
+      const tokens = await vscode.commands.executeCommand<vscode.SemanticTokens | undefined>(
+        'vscode.provideDocumentSemanticTokens',
+        document.uri,
+      );
+      assert.equal(decodeTokenRanges(tokens).length, 0, 'no semantic tokens in PHP');
     });
   });
 
@@ -530,9 +553,15 @@ suite('Wicker', () => {
 
         const tokens = await vscode.commands.executeCommand<vscode.SemanticTokens | undefined>(
           'vscode.provideDocumentSemanticTokens',
-          document.uri,
+          template.uri,
         );
         assert.equal(decodeTokenRanges(tokens).length, 0, 'semantic tokens');
+
+        const api = await vscode.extensions.getExtension('WilliamSmithE.wicker')!.activate() as WickerApi;
+        await waitFor(
+          () => (api.templateNames.paintedIn(document.uri).length === 0 ? true : undefined),
+          'template name colour to clear',
+        );
 
         await waitFor(
           () => (vscode.languages.getDiagnostics(document.uri).length === 0 ? true : undefined),

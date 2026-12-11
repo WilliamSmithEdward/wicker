@@ -517,11 +517,19 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     }
     // A binding that resolves explains itself through the member it found.
     // One that does not would otherwise say nothing at all, which is the case
-    // a reader most needs explained.
-    const unresolved = name.length > 0 && !candidates.some((candidate) => candidate.name === name)
+    // a reader most needs explained. Symfony's StimulusBundle normalizes both
+    // camelCase and snake_case value/class keys to HTML kebab-case, so match
+    // them through the same dashed form when an exact name is absent.
+    const matched = candidates.find((candidate) => candidate.name === name)
+      ?? ((ref.kind === 'value' || ref.kind === 'class') && !html
+        ? candidates.find((candidate) =>
+          stimulusHtmlName(candidate.name).replaceAll('_', '-') === stimulusHtmlName(name).replaceAll('_', '-'))
+        : undefined);
+    const queryName = matched?.name ?? name;
+    const unresolved = name.length > 0 && matched === undefined
       ? unresolvedReason(ref.kind, controllerName, controller?.projectPath, name)
       : undefined;
-    return { name, range, candidates, ...(unresolved ? { documentation: unresolved } : {}) };
+    return { name: queryName, range, candidates, ...(unresolved ? { documentation: unresolved } : {}) };
   }
 }
 function outletDocumentation(text: string): vscode.MarkdownString {

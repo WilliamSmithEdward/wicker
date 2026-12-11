@@ -24,7 +24,7 @@ export { importSpecifiers, resolveRelativeImport, type ImportSpecifier } from '.
 export { parseActionDescriptor, ACTION_OPTIONS, COMMON_EVENTS, DEFAULT_EVENTS, EVENT_TARGETS, KEY_FILTERS, type ActionDescriptor } from './frontend/actionDescriptor.js';
 export { resolveOutletReference, controllerForReference, outletAccessAt, outletUseRanges,
   type OutletAccess } from './frontend/outlets.js';
-export { scanFrontend, stimulusHtmlName, type FrontendReference, type FrontendScan } from './frontend/references.js';
+export { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes, stimulusHtmlName, type FrontendReference, type FrontendScan } from './frontend/references.js';
 export { routesFromDebug, routeForUrl, endpointActions, type SymfonyRoute, type EndpointAction, type ResponseField } from './frontend/routes.js';
 export { FrontendIndex, fetchValueReferences, type FrontendFile, type EndpointUse,
   type IncomingReference } from './frontend/index.js';
@@ -100,7 +100,7 @@ export {
   type TwigTemplateName,
 } from './twig/templateName.js';
 export { lexTwigRegions, readStringLiterals, type TwigRegion } from './twig/twigLexer.js';
-export { twigBlocks, twigEmbeds, type TwigBlock, type TwigEmbed } from './twig/blocks.js';
+export { twigBlocks, twigEmbeds, twigBlockCalls, hasDynamicBlockCall, hasSelfFormTheme, twigUseClauses, type TwigBlock, type TwigEmbed, type TwigUseClause } from './twig/blocks.js';
 export { liveComponentSource, liveReferences, type LiveComponentSource, type LiveMember, type LiveReference } from './twig/liveComponents.js';
 export { componentsFromDebug, componentClassSource, anonymousComponentProps,
   type TwigComponent, type ComponentProp } from './twig/components.js';

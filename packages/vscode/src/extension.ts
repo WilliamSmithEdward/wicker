@@ -27,6 +27,7 @@ import { RenderedByProvider } from './renderedBy.js';
 import { routeDiagnostics } from './routeDiagnostics.js';
 import {
   SEMANTIC_TOKENS_LEGEND,
+  TemplateNameDecorator,
   TemplateSemanticTokensProvider,
 } from './semanticTokens.js';
 import { StimulusMemberDecorator } from './stimulusDecorations.js';
@@ -62,8 +63,11 @@ const FRONTEND_SELECTOR: vscode.DocumentFilter[] = [
 ];
 const FRONTEND_AND_PHP: vscode.DocumentFilter[] = [...FRONTEND_SELECTOR, { language: 'php', scheme: 'file' }];
 
-/** What the running extension exposes. Tests read the sidebar through it. */
-export interface WickerApi { readonly sidebar: { readonly selection: readonly SidebarNode[] } }
+/** What the running extension exposes. Tests read the sidebar and the template names painted in PHP through it. */
+export interface WickerApi {
+  readonly sidebar: { readonly selection: readonly SidebarNode[] };
+  readonly templateNames: { paintedIn(uri: vscode.Uri): readonly vscode.Range[] };
+}
 
 export async function activate(context: vscode.ExtensionContext): Promise<WickerApi> {
   // Workspace-scoped, because the remembered namespaces describe this project
@@ -71,6 +75,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   const sessions = new SessionManager(new ConsoleMemory(context.workspaceState));
   const semanticTokens = new TemplateSemanticTokensProvider(sessions);
   const stimulusMembers = new StimulusMemberDecorator(sessions);
+  const templateNames = new TemplateNameDecorator(sessions);
+  /** Repaints both decorations, in the given editors or every visible one. */
+  const repaint = (editors?: readonly vscode.TextEditor[]): void => {
+    stimulusMembers.refresh(editors);
+    templateNames.refresh(editors);
+  };
   const renderedBy = new RenderedByProvider(sessions);
   const twigVariables = new TwigVariableProvider(sessions);
   const twigCallables = new TwigCallableProvider(sessions);
@@ -311,6 +321,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   // and one pass after them is enough, while a query in between still sees
   // diagnostics no older than the previous rebuild.
   const afterChange = new Deferred<undefined>(0);
+  let changeScheduled = false;
+  const scheduleFullRefresh = (): void => {
+    changeScheduled = true;
+    afterChange.schedule('all', undefined, () => {
+      changeScheduled = false;
+      refreshAllDiagnostics();
+      semanticTokens.refresh();
+      repaint();
+    });
+  };
   context.subscriptions.push(
     afterTyping,
     afterChange,
@@ -318,15 +338,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     vscode.workspace.onDidChangeTextDocument((event) =>
       afterTyping.schedule(event.document.uri.toString(), event.document, (document) => {
         if (document.isClosed) { return; }
+        // Settle the trackers first: if this edit mutated a tracked index,
+        // scheduleFullRefresh() is already queued for the next tick and will
+        // re-diagnose and repaint every open document in one pass instead of
+        // duplicating the work on this document twice.
+        sessions.sessionFor(document);
+        if (changeScheduled) { return; }
         refreshDiagnostics(document);
         // Only the editors showing this document, so typing in one file does
         // not reparse every controller open in the window.
-        stimulusMembers.refresh(vscode.window.visibleTextEditors
+        repaint(vscode.window.visibleTextEditors
           .filter((editor) => editor.document === document));
       })),
-    vscode.window.onDidChangeVisibleTextEditors((editors) => stimulusMembers.refresh(editors)),
+    vscode.window.onDidChangeVisibleTextEditors((editors) => repaint(editors)),
     vscode.workspace.onDidCloseTextDocument((document) => {
       afterTyping.cancel(document.uri.toString());
+      templateNames.forget(document.uri);
       forgetDocument(document.uri);
       diagnostics.delete(document.uri);
     }),
@@ -348,33 +375,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
         refreshAllDiagnostics();
         // Toggling wicker.enable has to refresh colouring as well as diagnostics.
         semanticTokens.refresh();
-        stimulusMembers.refresh();
+        repaint();
       }
     }),
     // The index changing can turn a missing template into a found one. One
     // rebuild announces itself several times over, once per project and per
     // pass, and re-diagnosing every open document on each announcement did
     // five times the work of doing it once after the burst.
-    sessions.onDidChange(() => afterChange.schedule('all', undefined, () => {
-      refreshAllDiagnostics();
-      semanticTokens.refresh();
-      stimulusMembers.refresh();
-    })),
+    sessions.onDidChange(scheduleFullRefresh),
     // A Stimulus binding is checked against a file that is not the one being
     // edited, in both directions: a template's bindings against the
     // controller, and a controller's declarations against every page. So a
     // source changing re-checks what is open, coalesced into one pass the
     // same way a rebuild's several announcements are.
-    sessions.onDidChangeRenderSites(() => afterChange.schedule('all', undefined, () => {
-      refreshAllDiagnostics();
-      semanticTokens.refresh();
-      stimulusMembers.refresh();
-    })),
+    sessions.onDidChangeRenderSites(scheduleFullRefresh),
 
     semanticTokens,
     stimulusMembers,
+    templateNames,
+    // Twig only: in PHP the names are decorated, so the PHP extension keeps
+    // the one semantic tokens slot VS Code gives a document.
     vscode.languages.registerDocumentSemanticTokensProvider(
-      SELECTOR,
+      TWIG_SELECTOR,
       semanticTokens,
       SEMANTIC_TOKENS_LEGEND,
     ),
@@ -410,13 +432,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   sidebar.finishLoading();
   refreshAllDiagnostics();
   // Editors already open when the extension activated get their colour too.
-  stimulusMembers.refresh();
+  repaint();
   // The console is asked with no progress of its own. The tree is drawn and
   // usable, its row says what is still being asked, and nothing waits for the
   // confirmation that follows; a status bar spinning through both, for a
   // minute on a machine where Symfony boots slowly, read as a hang.
   await sessions.askAll();
-  return { sidebar };
+  return { sidebar, templateNames };
 }
 
 export function deactivate(): void {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { FrontendIndex } from './index.js';
-import { scanFrontend } from './references.js';
+import { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes } from './references.js';
 import { responseAccessAt } from './responseAccess.js';
 import { endpointActions, routeForUrl, routesFromDebug, type SymfonyRoute } from './routes.js';
 import { stimulusClassProperties, stimulusDeclarationRanges, stimulusGeneratedMembers, stimulusIdentifier, stimulusSource } from './stimulus.js';
@@ -111,6 +111,54 @@ describe('Stimulus declarations', () => {
     expect(parsed.targets.map((entry) => entry.name)).toEqual(['output']);
     expect(parsed.values.map((entry) => entry.name)).toEqual(['url']);
     expect(parsed.actions.map((entry) => entry.name)).toContain('refresh');
+  });
+
+  it('reads methods immediately following semicolon-free class fields', () => {
+    const parsed = stimulusSource(`import { Controller } from '@hotwired/stimulus';
+      export default class extends Controller {
+        static targets = ['username', 'password']
+
+        prefillJohnUser() {}
+        prefillJaneAdmin() {}
+      }`);
+    expect(parsed.targets.map((entry) => entry.name)).toEqual(['username', 'password']);
+    expect(parsed.actions.map((entry) => entry.name)).toEqual(['prefillJohnUser', 'prefillJaneAdmin']);
+  });
+
+  it('reads compiled esbuild/Rollup default exports, TS abstract classes, and generic object arguments', () => {
+    const bundled = stimulusSource(`
+      var DropzoneController = class DropzoneController extends Controller {
+        static targets = ['input', 'preview'];
+        clear() {}
+      };
+      export { DropzoneController as default };
+    `);
+    expect(bundled.superClass).toBe('Controller');
+    expect(bundled.targets.map((entry) => entry.name)).toEqual(['input', 'preview']);
+    expect(bundled.actions.map((entry) => entry.name)).toEqual(['clear']);
+
+    const generic = stimulusSource(`
+      export default abstract class<T> extends Controller<Element & { __vue_app__?: App<Element> }> {
+        static values = { component: String, props: Object };
+        render() {}
+      }
+    `);
+    expect(generic.superClass).toBe('Controller');
+    expect(generic.values.map((entry) => entry.name)).toEqual(['component', 'props']);
+    expect(generic.actions.map((entry) => entry.name)).toEqual(['render']);
+  });
+
+  it('keeps nested backtick template literals balanced and captures this.* accesses inside them', () => {
+    const source = `export default class extends Controller {
+      static values = { createOptionText: String };
+      render(data) {
+        return \`<div class="create">\${this.createOptionTextValue.replace('%p%', \`<strong>\${data.input}</strong>\`)}</div>\`;
+      }
+      reset() {}
+    }`;
+    const parsed = stimulusSource(source);
+    expect(parsed.accesses.map((entry) => entry.name)).toContain('createOptionTextValue');
+    expect(parsed.actions.map((entry) => entry.name)).toEqual(['render', 'reset']);
   });
 });
 
@@ -444,6 +492,27 @@ describe('endpoint declarations', () => {
     const source = `<?php class C { function status() { $f = function () { return $this->json(['fake' => 1]); }; return $this->json(['real' => 1]); } }`;
     expect(endpointActions(source)[0]?.fields.map((field) => field.name)).toEqual(['real']);
   });
+
+  it('ignores anonymous classes and preserves returns past fn() arrows, ::class, and group use aliases', () => {
+    const source = `<?php
+      namespace App\\Controller;
+      use Symfony\\Component\\HttpFoundation\\{Response, JsonResponse as Jr};
+      $fixer = new class implements FixerInterface {
+        public function getName() { return 'x'; }
+      };
+      class ApiController {
+        public function check($items) {
+          if (array_any($items, fn($x) => $x > 0) && $items !== Foo::class) {
+            return new Jr(['found' => true]);
+          }
+          return new Jr(['found' => false]);
+        }
+      }`;
+    const actions = endpointActions(source);
+    expect(actions.map((a) => `${a.className}::${a.methodName}`)).toEqual(['App\\Controller\\ApiController::check']);
+    expect(actions[0]?.json).toBe(true);
+    expect(actions[0]?.fields.map((f) => f.name)).toEqual(['found']);
+  });
 });
 
 describe('response field access', () => {
@@ -566,5 +635,147 @@ describe('consumer index', () => {
     expect(index.consumers(route, [route], controllers).length).toBe(1);
     // A rebuild hands over fresh arrays holding the same routes.
     expect(index.consumers({ ...route }, [{ ...route }], [...controllers]).length).toBe(1);
+  });
+
+  it('skips inverted ranges on bare data-* attributes, ignores Twig in HTML attributes, and reads Twig attribute hashes', () => {
+    const tpl = `<div data-value="1" data-class="a" data-param="b" data-target="c" data-outlet="d"></div>
+      <div data-action="keydown.esc->modal#close:prevent {{ backdrop is not same as('static') ? 'click->modal#closeOutside' }}"></div>
+      <div data-action="{{ ctrl }}#remove"></div>
+      <button {{ attributes.defaults({ 'data-dialog-target': 'trigger', 'data-action': 'click->dialog#open'|html_attr_type('sst') }) }}></button>`;
+    const scan = scanFrontend(tpl, true);
+    for (const ref of scan.references) {
+      expect(ref.range.start).toBeGreaterThanOrEqual(0);
+      expect(ref.range.end).toBeGreaterThanOrEqual(ref.range.start);
+      expect(ref.range.end).toBeLessThanOrEqual(tpl.length);
+    }
+    const actions = scan.references.filter((r) => r.kind === 'action').map((r) => `${r.controller}#${r.name}`).sort();
+    expect(actions).toEqual(['dialog#open', 'modal#close']);
+    const targets = scan.references.filter((r) => r.kind === 'target').map((r) => `${r.controller}#${r.name}`);
+    expect(targets).toEqual(['dialog#trigger']);
+  });
+
+  it('treats unchanged updates as no-ops, isolates language revisions, and tracks importmap readers incrementally', () => {
+    const index = new FrontendIndex();
+    expect(index.update('src/AssetMapper/Reader.php', "<?php #[AsDecorator('asset_mapper.importmap.config_reader')] class Reader {}")).toBe(true);
+    const v1 = index.version;
+    const phpV1 = index.phpVersion;
+    expect(index.update('src/AssetMapper/Reader.php', "<?php #[AsDecorator('asset_mapper.importmap.config_reader')] class Reader {}")).toBe(false);
+    expect(index.version).toBe(v1);
+    expect(index.importMapReaderPath()).toBe('src/AssetMapper/Reader.php');
+    expect(index.filtered((p) => p.startsWith('src/')).importMapReaderPath()).toBe('src/AssetMapper/Reader.php');
+    expect(index.filtered(() => false).importMapReaderPath()).toBeUndefined();
+
+    expect(index.update('templates/a.html.twig', '<div>hi</div>')).toBe(true);
+    expect(index.phpVersion).toBe(phpV1);
+    expect(index.twigVersion).toBe(1);
+    expect(index.update('src/AssetMapper/Reader.php', '<?php class Reader {}')).toBe(true);
+    expect(index.importMapReaderPath()).toBeUndefined();
+  });
+
+  it('normalizes Symfony StimulusBundle controller, outlet, event, and action parameter names', () => {
+    expect(normalizeStimulusControllerName('pages/latex_preview')).toBe('pages--latex-preview');
+    expect(normalizeStimulusControllerName('@symfony/ux-dropzone/dropzone')).toBe('symfony--ux-dropzone--dropzone');
+
+    const tpl = `<div {{ stimulus_controller('pages/latex_preview', { api_url: path('api_status') }, { is_loading: 'spin' }, { 'pages/result_list': '.results' }) }}>
+      <input {{ stimulus_target('pages/latex_preview', 'input') }}>
+      <button {{ stimulus_action('pages/latex_preview', 'update', 'pages/other_ctrl:saved', { item_id: 7 }) }}></button>
+      <div {{ stimulus_controller('@symfony/ux-dropzone/dropzone') }}></div>
+    </div>`;
+    const scan = scanFrontend(tpl, true);
+    expect(scan.references.filter((r) => r.kind === 'controller').map((r) => r.name)).toEqual([
+      'pages--latex-preview',
+      'pages--latex-preview',
+      'pages--latex-preview',
+      'symfony--ux-dropzone--dropzone',
+    ]);
+    expect(scan.references.find((r) => r.kind === 'target')).toMatchObject({
+      controller: 'pages--latex-preview',
+      name: 'input',
+    });
+    expect(scan.references.find((r) => r.kind === 'action')).toMatchObject({
+      controller: 'pages--latex-preview',
+      name: 'update',
+      event: 'pages--other-ctrl:saved',
+    });
+    expect(scan.references.find((r) => r.kind === 'actionParam')).toMatchObject({
+      name: 'pages--latex-preview-item-id',
+    });
+    expect(scan.references.find((r) => r.kind === 'outlet')).toMatchObject({
+      controller: 'pages--latex-preview',
+      name: 'pages--result-list',
+    });
+
+    const index = new FrontendIndex();
+    index.update('templates/latex.html.twig', tpl);
+    const controllers = [{ name: 'pages--latex-preview', projectPath: 'assets/controllers/pages/latex_preview_controller.js' }];
+    expect(index.routesForValue('assets/controllers/pages/latex_preview_controller.js', 'apiUrl', [route], controllers))
+      .toEqual([route]);
+  });
+
+  it('extracts JS self-emitted Stimulus target/class/outlet bindings and PHP FormType data-* bindings', () => {
+    const js = `export default class extends Controller {
+      add() {
+        const html = \`<div data-datum-list-target="element" data-datum-list-loading-class="busy" data-datum-list-modal-outlet="#m">\${x}</div>\`;
+        el.setAttribute('data-datum-list-target', 'extra');
+        const escaped = "<span data-datum-list-target=\\"escaped\\"></span>";
+      }
+    }`;
+    const jsScan = scanFrontend(js, false);
+    expect(jsScan.references.filter((r) => r.kind === 'target').map((r) => `${r.controller}#${r.name}`)).toEqual([
+      'datum-list#element',
+      'datum-list#extra',
+      'datum-list#escaped',
+    ]);
+    expect(jsScan.references.find((r) => r.kind === 'class')?.name).toBe('datum-list-loading');
+    expect(jsScan.references.find((r) => r.kind === 'outlet')?.name).toBe('datum-list-modal');
+    expect(jsScan.references.some((r) => r.kind === 'controller')).toBe(false);
+
+    const php = `<?php
+    class SampleFormType {
+      public function buildForm() {
+        $opts = [
+          'attr' => [
+            'data-controller' => 'pages--label-lines-mode',
+            'data-action' => 'change->pages--label-lines-mode#notify',
+            'data-pages--label-lines-mode-target' => 'input',
+            'data-pages--label-lines-mode-title-value' => $this->trans('x'),
+          ],
+        ];
+        $view->vars['attr']['data-pages--label-lines-mode-active-class'] = 'on';
+      }
+    }`;
+    const phpRefs = scanPhpStimulusAttributes(php);
+    expect(phpRefs.filter((r) => r.kind === 'controller').map((r) => r.name)).toContain('pages--label-lines-mode');
+    expect(phpRefs.find((r) => r.kind === 'action')).toMatchObject({ controller: 'pages--label-lines-mode', name: 'notify' });
+    expect(phpRefs.find((r) => r.kind === 'target')).toMatchObject({ controller: 'pages--label-lines-mode', name: 'input' });
+    expect(phpRefs.find((r) => r.kind === 'value')?.name).toBe('pages--label-lines-mode-title');
+    expect(phpRefs.find((r) => r.kind === 'class')?.name).toBe('pages--label-lines-mode-active');
+
+    const index = new FrontendIndex();
+    const fv0 = index.frontendVersion;
+    index.update('src/Form/SampleFormType.php', php);
+    expect(index.frontendVersion).toBeGreaterThan(fv0);
+    expect(index.get('src/Form/SampleFormType.php')?.scan.references.length).toBeGreaterThan(0);
+  });
+
+  it('discards raw non-LiveComponent PHP text so huge PHP trees never exhaust the 32 MB budget', () => {
+    const index = new FrontendIndex();
+    const padding = ' '.repeat(4 * 1024 * 1024);
+    for (let i = 0; i < 10; i++) {
+      const php = `<?php namespace App\\Controller; class C${i} { public function index() { return $this->render('p${i}.html.twig'); } } /*${padding}*/`;
+      expect(index.update(`src/Controller/C${i}.php`, php)).toBe(true);
+      expect(index.update(`src/Controller/C${i}.php`, php)).toBe(false);
+    }
+    // 40 MB of PHP indexed with 0 evictions, while LiveComponent PHP retains its text.
+    expect(index.all()).toHaveLength(10);
+    expect(index.get('src/Controller/C0.php')?.sourceRetained).toBe(false);
+    expect(index.get('src/Controller/C0.php')?.source).toBe('');
+    expect(index.get('src/Controller/C0.php')?.renderReferences[0]?.templateName).toBe('p0.html.twig');
+    expect(index.get('src/Controller/C0.php')?.sourceFingerprint).toBeTruthy();
+
+    const live = `<?php #[AsLiveComponent] class Search { #[LiveProp(writable: true)] public string $q = ''; }`;
+    index.update('src/Twig/Components/Search.php', live);
+    expect(index.get('src/Twig/Components/Search.php')?.sourceRetained).toBe(true);
+    expect(index.get('src/Twig/Components/Search.php')?.source).toBe(live);
   });
 });

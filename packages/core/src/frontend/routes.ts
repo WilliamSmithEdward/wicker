@@ -1,7 +1,7 @@
 import { parseJsonLoosely } from '../console/consoleRunner.js';
 import { isRecord } from '../util/json.js';
 import { significantTokens, type PhpToken } from '../php/lexer.js';
-import { scanTemplateReferences, type OffsetRange } from '../php/templateReferences.js';
+import { scanTemplateReferences, type OffsetRange, type TemplateReference } from '../php/templateReferences.js';
 import { closingToken } from './javascript.js';
 
 export interface SymfonyRoute {
@@ -97,20 +97,18 @@ export function literalUrlPath(url: string): string | undefined {
   return url.split(/[?#]/)[0];
 }
 
-export function endpointActions(source: string): readonly EndpointAction[] {
+const JSON_RESPONSE = 'Symfony\\Component\\HttpFoundation\\JsonResponse';
+const CLASS_CLAUSES = new Set(['extends', 'implements']);
+
+export function endpointActions(source: string, preScannedRenders?: readonly TemplateReference[]): readonly EndpointAction[] {
   const tokens = significantTokens(source);
-  const renders = scanTemplateReferences(source).references;
+  const renders = preScannedRenders ?? scanTemplateReferences(source).references;
   const actions: EndpointAction[] = [];
   let namespace = '';
   const jsonAliases = new Set<string>();
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]!.text === 'use') {
-      const parts: string[] = [];
-      let j = i + 1;
-      while (j < tokens.length && ![';', 'as', '{', ','].includes(tokens[j]!.text)) { parts.push(tokens[j++]!.text); }
-      if (parts.join('').replace(/^\\/, '') === 'Symfony\\Component\\HttpFoundation\\JsonResponse') {
-        jsonAliases.add(tokens[j]?.text === 'as' ? tokens[j + 1]?.text ?? '' : 'JsonResponse');
-      }
+      readJsonAliases(tokens, i + 1, jsonAliases);
     }
     if (tokens[i]!.text === 'namespace') {
       const parts: string[] = [];
@@ -118,8 +116,17 @@ export function endpointActions(source: string): readonly EndpointAction[] {
       namespace = parts.join('');
       continue;
     }
-    if (tokens[i]!.text !== 'class' || tokens[i - 1]?.text === '::' || tokens[i + 1]?.kind !== 'identifier') { continue; }
-    const className = [namespace, tokens[i + 1]!.text].filter(Boolean).join('\\');
+    const prev = tokens[i - 1]?.text;
+    const next = tokens[i + 1];
+    if (
+      tokens[i]!.text !== 'class' ||
+      prev === '::' ||
+      prev?.toLowerCase() === 'new' ||
+      (prev?.toLowerCase() === 'readonly' && tokens[i - 2]?.text.toLowerCase() === 'new') ||
+      next?.kind !== 'identifier' ||
+      CLASS_CLAUSES.has(next.text.toLowerCase())
+    ) { continue; }
+    const className = [namespace, next.text].filter(Boolean).join('\\');
     const open = tokens.findIndex((t, j) => j > i && t.text === '{');
     const close = closingToken(tokens, open);
     if (close < 0) { continue; }
@@ -134,13 +141,22 @@ export function endpointActions(source: string): readonly EndpointAction[] {
         const responses: (readonly ResponseField[])[] = [];
         let json = false;
         for (let k = body + 1; k < end; k++) {
-          // Nested functions/classes have their own returns, not this action's.
-          if (['function', 'class', 'fn'].includes(tokens[k]!.text)) {
+          // Nested functions and anonymous classes have their own returns, not
+          // this action's. Arrow functions (`fn`) have no brace body and
+          // `Foo::class` is a class-name constant.
+          const current = tokens[k]!.text;
+          const before = tokens[k - 1]?.text;
+          const after = tokens[k + 1]?.text;
+          if (
+            (current === 'function' || current === 'class') &&
+            before !== '::' && before !== '->' && before !== '?->' &&
+            after !== ':'
+          ) {
             while (k < end && !['{', ';'].includes(tokens[k]!.text)) { k++; }
             if (tokens[k]?.text === '{') { k = Math.max(k, closingToken(tokens, k)); }
             continue;
           }
-          if (tokens[k]!.text !== 'return') { continue; }
+          if (current !== 'return') { continue; }
           let array = -1;
           if (tokens[k + 1]?.text === '$this' && tokens[k + 2]?.text === '->' &&
             tokens[k + 3]?.text === 'json' && tokens[k + 4]?.text === '(') { json = true; array = k + 5; }
@@ -163,6 +179,51 @@ export function endpointActions(source: string): readonly EndpointAction[] {
     i = close;
   }
   return actions;
+}
+
+function readJsonAliases(tokens: readonly PhpToken[], start: number, jsonAliases: Set<string>): void {
+  if (tokens[start]?.text === '(') { return; }
+  const isNamePart = (token: PhpToken | undefined): boolean =>
+    token !== undefined && (token.text === '\\' || (token.kind === 'identifier' && token.text.toLowerCase() !== 'as'));
+  let j = start;
+  while (j < tokens.length && tokens[j]!.text !== ';') {
+    if (tokens[j]!.text === 'function' || tokens[j]!.text === 'const') { return; }
+    let base = '';
+    while (j < tokens.length && isNamePart(tokens[j])) {
+      base += tokens[j++]!.text;
+    }
+    base = base.replace(/^\\/, '');
+    if (tokens[j]?.text === '{') {
+      const close = closingToken(tokens, j);
+      if (close < 0) { return; }
+      let k = j + 1;
+      while (k < close) {
+        let sub = '';
+        while (k < close && isNamePart(tokens[k])) {
+          sub += tokens[k++]!.text;
+        }
+        let alias = sub.split('\\').pop() ?? sub;
+        if (tokens[k]?.text.toLowerCase() === 'as' && tokens[k + 1]?.kind === 'identifier') {
+          alias = tokens[k + 1]!.text;
+          k += 2;
+        }
+        const full = (base.endsWith('\\') ? `${base}${sub}` : `${base}\\${sub}`).replace(/^\\/, '');
+        if (full === JSON_RESPONSE && alias.length > 0) { jsonAliases.add(alias); }
+        while (k < close && tokens[k]!.text !== ',') { k++; }
+        if (tokens[k]?.text === ',') { k++; }
+      }
+      j = close + 1;
+    } else {
+      let alias = base.split('\\').pop() ?? base;
+      if (tokens[j]?.text.toLowerCase() === 'as' && tokens[j + 1]?.kind === 'identifier') {
+        alias = tokens[j + 1]!.text;
+        j += 2;
+      }
+      if (base === JSON_RESPONSE && alias.length > 0) { jsonAliases.add(alias); }
+    }
+    if (tokens[j]?.text === ',') { j++; }
+    else { break; }
+  }
 }
 
 function responseFields(tokens: readonly PhpToken[], open: number, depth: number): readonly ResponseField[] {

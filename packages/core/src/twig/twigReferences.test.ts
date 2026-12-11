@@ -203,4 +203,52 @@ describe('a realistic template', () => {
       'include-function',
     ]);
   });
+
+  it('reads {% form_theme %} template references while skipping _self and dynamic names', () => {
+    const tpl = `{% form_theme form 'form/theme.html.twig' %}
+{% form_theme form with ['form/a.html.twig', _self, dynamic_theme, 'form/b.html.twig'] only %}
+{% form_theme form _self %}`;
+    const refs = scan(tpl);
+    expect(refs.map((r) => [r.kind, r.templateName])).toEqual([
+      ['form_theme', 'form/theme.html.twig'],
+      ['form_theme', 'form/a.html.twig'],
+      ['form_theme', 'form/b.html.twig'],
+    ]);
+  });
+
+  it('ignores method calls, filters, and string literals containing include() or source()', () => {
+    const tpl = `{{ obj.source('not/a/template.html.twig') }}
+{{ data|include('also/not.html.twig') }}
+{{ "include('in/a/string.html.twig')" }}`;
+    expect(scan(tpl)).toEqual([]);
+  });
+
+  it('ignores template references inside {% verbatim %} blocks', () => {
+    const tpl = `{% verbatim %}
+{% extends '@Dropzone/form_theme.html.twig' %}
+{% include '_navbar.html.twig' %}
+{# unclosed comment
+{% endverbatim %}
+{% include 'real/partial.html.twig' %}`;
+    expect(names(tpl)).toEqual(['real/partial.html.twig']);
+  });
+
+  it('rejects helper call arguments, subscripts, and ternary conditions while reading literal branches', () => {
+    const tpl = `{% extends ea().templatePath('layout') %}
+{% extends ea() ? ea().templatePath('layout') : '@EasyAdmin/layout.html.twig' %}
+{% include mode == 'minimal' ? 'a.html.twig' : 'b.html.twig' %}
+{% include params['template'] %}
+{{ include(item.extra('template')) }}
+{% include dynamic ?? 'fallback.html.twig' %}
+{{ include(template: 'named.html.twig') }}
+{{ source(name: 'raw.svg') }}`;
+    expect(scan(tpl).map((r) => [r.kind, r.templateName, r.isCandidateList])).toEqual([
+      ['extends', '@EasyAdmin/layout.html.twig', true],
+      ['include', 'a.html.twig', true],
+      ['include', 'b.html.twig', true],
+      ['include', 'fallback.html.twig', true],
+      ['include-function', 'named.html.twig', false],
+      ['source-function', 'raw.svg', false],
+    ]);
+  });
 });

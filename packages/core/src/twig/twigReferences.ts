@@ -6,7 +6,8 @@
  * through extends and include, and without this they would look like orphans.
  */
 
-import { lexTwigRegions, readStringLiterals } from './twigLexer.js';
+import { tokenizeTwigExpression, type TwigExpressionToken } from './expressionLexer.js';
+import { lexTwigRegions, readStringLiterals, type TwigStringLiteral } from './twigLexer.js';
 
 export interface OffsetRange {
   readonly start: number;
@@ -20,6 +21,7 @@ export type TwigReferenceKind =
   | 'use'
   | 'import'
   | 'from'
+  | 'form_theme'
   | 'include-function'
   | 'source-function';
 
@@ -93,6 +95,11 @@ function collectFromStatement(
     return;
   }
 
+  if (tagName === 'form_theme') {
+    collectFromFormTheme(source, innerStart, innerEnd, region, into);
+    return;
+  }
+
   // `{% from 'x.twig' import y %}` names its template after the tag, like the
   // others, so it shares the leading-name handling.
   const kind = LEADING_NAME_TAGS.get(tagName) ?? (tagName === 'from' ? 'from' : undefined);
@@ -109,56 +116,256 @@ function collectFromStatement(
     return;
   }
 
-  const shape = classifyExpression(source, afterTag, expressionEnd);
-  if (shape === 'dynamic') {
-    return;
-  }
-
-  const literals = readStringLiterals(source, afterTag, expressionEnd);
-  if (literals.length === 0) {
-    return;
-  }
-
-  for (const literal of literals) {
+  const extracted = extractTemplateLiterals(source, afterTag, expressionEnd);
+  for (const literal of extracted.literals) {
     into.push({
       templateName: literal.value,
       nameRange: { start: literal.start, end: literal.end },
       range: { start: region.start, end: region.end },
       kind,
-      isCandidateList: shape === 'candidates',
+      isCandidateList: extracted.isCandidateList,
     });
-    if (shape === 'single') {
-      // Only the first literal is the template; anything later belongs to
-      // `with`, `only`, or an import alias.
-      break;
+  }
+}
+
+/**
+ * Reads template names from `{% form_theme form 'a.html.twig' %}` and
+ * `{% form_theme form with ['a.html.twig', 'b.html.twig'] only %}`.
+ */
+function collectFromFormTheme(
+  source: string,
+  innerStart: number,
+  innerEnd: number,
+  region: RegionBounds,
+  into: TwigTemplateReference[],
+): void {
+  const tokens = tokenizeTwigExpression(source, innerStart, innerEnd)
+    .filter((token) => !(token.kind === 'string' && token.value.startsWith('#')));
+  if (tokens.length < 3) {
+    return;
+  }
+
+  // Locate where the template list starts: after top-level `with`, or past the form expression.
+  let depth = 0;
+  let themeStart = -1;
+  for (let i = 1; i < tokens.length; i++) {
+    const val = tokens[i]!.value;
+    if (val === '(' || val === '[' || val === '{') { depth++; }
+    else if (val === ')' || val === ']' || val === '}') { depth = Math.max(0, depth - 1); }
+    else if (depth === 0 && val === 'with') { themeStart = i + 1; break; }
+  }
+  if (themeStart === -1) {
+    // Skip `<formExpr>`: an identifier plus any `.prop`, `?.prop`, `[...]`, `(...)` suffix chain.
+    let i = 1;
+    if (tokens[i]?.kind === 'name') {
+      i++;
+      while (i < tokens.length) {
+        const val = tokens[i]!.value;
+        if ((val === '.' || val === '?.') && i + 1 < tokens.length) { i += 2; continue; }
+        if (val === '[' || val === '(') {
+          let nested = 1;
+          i++;
+          while (i < tokens.length && nested > 0) {
+            const cur = tokens[i]!.value;
+            if (cur === '[' || cur === '(' || cur === '{') { nested++; }
+            else if (cur === ']' || cur === ')' || cur === '}') { nested--; }
+            i++;
+          }
+          continue;
+        }
+        break;
+      }
+      themeStart = i;
+    }
+  }
+  if (themeStart < 0 || themeStart >= tokens.length) {
+    return;
+  }
+
+  let themeEnd = tokens.length;
+  if (tokens[themeEnd - 1]?.value === 'only') {
+    themeEnd--;
+  }
+  const slice = tokens.slice(themeStart, themeEnd);
+  if (slice.length === 0) {
+    return;
+  }
+
+  // Unwrap a single bracketed list `['a.html.twig', 'b.html.twig']`.
+  const isBracketed = slice[0]?.value === '[' && slice.at(-1)?.value === ']';
+  const items = isBracketed ? slice.slice(1, -1) : slice;
+
+  // Dynamic expressions (`~`, ternary) are skipped rather than guessed at.
+  if (items.some((token) => token.value === '~' || token.value === '?')) {
+    return;
+  }
+
+  if (isBracketed) {
+    for (const part of splitTopLevelTokens(items, ',')) {
+      if (part.length !== 1 || part[0]?.kind !== 'string') { continue; }
+      for (const literal of readStringLiterals(source, part[0].start, part[0].end)) {
+        into.push({
+          templateName: literal.value,
+          nameRange: { start: literal.start, end: literal.end },
+          range: { start: region.start, end: region.end },
+          kind: 'form_theme',
+          isCandidateList: false,
+        });
+      }
+    }
+    return;
+  }
+
+  // Space-separated form themes: `{% form_theme form 'a.html.twig' 'b.html.twig' %}`.
+  // Skip tokens inside parentheses/brackets so helper call arguments are ignored.
+  let itemDepth = 0;
+  for (const token of items) {
+    if (token.value === '(' || token.value === '[' || token.value === '{') { itemDepth++; continue; }
+    if (token.value === ')' || token.value === ']' || token.value === '}') { itemDepth = Math.max(0, itemDepth - 1); continue; }
+    if (itemDepth > 0 || token.kind !== 'string') { continue; }
+    for (const literal of readStringLiterals(source, token.start, token.end)) {
+      into.push({
+        templateName: literal.value,
+        nameRange: { start: literal.start, end: literal.end },
+        range: { start: region.start, end: region.end },
+        kind: 'form_theme',
+        isCandidateList: false,
+      });
     }
   }
 }
 
-type ExpressionShape = 'single' | 'candidates' | 'dynamic';
+interface ExtractedTemplates {
+  readonly literals: readonly TwigStringLiteral[];
+  readonly isCandidateList: boolean;
+}
 
 /**
- * Decides how a template expression should be read.
+ * Extracts literal template names in value position from a Twig expression.
  *
- * Strings are masked first so that operators can be found without a quoted
- * `~` or `?` inside a filename being mistaken for one.
- *
- * - Concatenation makes the name unknowable, so it is dynamic and skipped.
- *   Reporting the leading fragment of `'page/' ~ slug` as a template would be
- *   a confident wrong answer.
- * - A bracketed list, or a ternary, names several templates Twig may load, so
- *   every literal is reported as a candidate.
+ * Only accepts standalone string literals, bracketed candidate arrays
+ * (`['a.twig', 'b.twig']`), ternary value branches (`cond ? 'a.twig' : 'b.twig'`),
+ * and null-coalesce fallbacks (`tpl ?? 'default.twig'`). Strings nested inside
+ * function calls (`ea().templatePath('layout')`), subscript lookups, filters,
+ * concatenation (`'a/' ~ slug`), or ternary conditions (`mode == 'x' ? ...`)
+ * are ignored rather than reported as template names.
  */
-function classifyExpression(source: string, from: number, to: number): ExpressionShape {
-  const masked = maskStringContents(source.slice(from, to));
+function extractTemplateLiterals(source: string, from: number, to: number): ExtractedTemplates {
+  const tokens = tokenizeTwigExpression(source, from, to)
+    .filter((token) => !(token.kind === 'string' && token.value.startsWith('#')));
+  const literals: TwigStringLiteral[] = [];
+  const isCandidateList = collectValueLiterals(tokens, source, literals);
+  return { literals, isCandidateList };
+}
 
-  if (masked.includes('~')) {
-    return 'dynamic';
+function collectValueLiterals(
+  rawTokens: readonly TwigExpressionToken[],
+  source: string,
+  into: TwigStringLiteral[],
+): boolean {
+  let tokens = rawTokens;
+  // Unwrap enclosing balanced parentheses: `('base.html.twig')`.
+  while (tokens.length >= 2 && tokens[0]?.value === '(' && matchingBracket(tokens, 0) === tokens.length - 1) {
+    tokens = tokens.slice(1, -1);
   }
-  if (/^\s*\[/.test(masked) || masked.includes('?')) {
-    return 'candidates';
+  if (tokens.length === 0) {
+    return false;
   }
-  return 'single';
+
+  // Sole string literal.
+  if (tokens.length === 1) {
+    const only = tokens[0]!;
+    if (only.kind === 'string') {
+      into.push(...readStringLiterals(source, only.start, only.end));
+    }
+    return false;
+  }
+
+  // Top-level ternary `cond ? thenBranch : elseBranch` (or shorthand `cond ?: elseBranch` / `cond ? thenBranch`).
+  const ternary = findTopLevelTernary(tokens);
+  if (ternary !== undefined) {
+    if (ternary.colon === -1) {
+      collectValueLiterals(tokens.slice(ternary.question + 1), source, into);
+    } else {
+      if (ternary.colon > ternary.question + 1) {
+        collectValueLiterals(tokens.slice(ternary.question + 1, ternary.colon), source, into);
+      }
+      collectValueLiterals(tokens.slice(ternary.colon + 1), source, into);
+    }
+    return true;
+  }
+
+  // Top-level null-coalesce `expr ?? fallback`.
+  const coalesceParts = splitTopLevelTokens(tokens, '??');
+  if (coalesceParts.length > 1) {
+    for (const part of coalesceParts) {
+      collectValueLiterals(part, source, into);
+    }
+    return true;
+  }
+
+  // Top-level bracketed candidate list `['a.twig', 'b.twig']`.
+  if (tokens[0]?.value === '[' && matchingBracket(tokens, 0) === tokens.length - 1) {
+    for (const element of splitTopLevelTokens(tokens.slice(1, -1), ',')) {
+      collectValueLiterals(element, source, into);
+    }
+    return true;
+  }
+
+  // Anything else (concatenation, function/method call, subscript, filter) is dynamic.
+  return false;
+}
+
+function matchingBracket(tokens: readonly TwigExpressionToken[], openIndex: number): number {
+  const open = tokens[openIndex]?.value;
+  const close = open === '(' ? ')' : open === '[' ? ']' : open === '{' ? '}' : undefined;
+  if (close === undefined) { return -1; }
+  let depth = 0;
+  for (let i = openIndex; i < tokens.length; i++) {
+    const val = tokens[i]!.value;
+    if (val === open) { depth++; }
+    else if (val === close && --depth === 0) { return i; }
+  }
+  return -1;
+}
+
+function findTopLevelTernary(tokens: readonly TwigExpressionToken[]): { question: number; colon: number } | undefined {
+  let depth = 0;
+  let question = -1;
+  let nestedTernary = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const val = tokens[i]!.value;
+    if (val === '(' || val === '[' || val === '{') { depth++; continue; }
+    if (val === ')' || val === ']' || val === '}') { depth = Math.max(0, depth - 1); continue; }
+    if (depth !== 0) { continue; }
+    if (val === '?') {
+      if (question === -1) { question = i; }
+      else { nestedTernary++; }
+    } else if (val === ':' && question !== -1) {
+      if (nestedTernary === 0) { return { question, colon: i }; }
+      nestedTernary--;
+    }
+  }
+  return question === -1 ? undefined : { question, colon: -1 };
+}
+
+function splitTopLevelTokens(
+  tokens: readonly TwigExpressionToken[],
+  separator: string,
+): readonly (readonly TwigExpressionToken[])[] {
+  const parts: TwigExpressionToken[][] = [[]];
+  let depth = 0;
+  for (const token of tokens) {
+    const val = token.value;
+    if (val === '(' || val === '[' || val === '{') { depth++; }
+    else if (val === ')' || val === ']' || val === '}') { depth = Math.max(0, depth - 1); }
+    if (val === separator && depth === 0) {
+      parts.push([]);
+      continue;
+    }
+    parts[parts.length - 1]!.push(token);
+  }
+  return parts.filter((part) => part.length > 0);
 }
 
 /**
@@ -206,17 +413,10 @@ function boundExpression(
   to: number,
   kind: TwigReferenceKind,
 ): number {
-  const terminators = kind === 'from' ? [' import '] : [' with ', ' only', ' ignore missing', ' as '];
-  const body = source.slice(from, to);
-
-  let limit = body.length;
-  for (const terminator of terminators) {
-    const at = body.indexOf(terminator);
-    if (at !== -1 && at < limit) {
-      limit = at;
-    }
-  }
-  return from + limit;
+  const masked = maskStringContents(source.slice(from, to));
+  const pattern = kind === 'from' ? /\s+import\b/ : /\s+(?:with|only|ignore\s+missing|as)\b/;
+  const match = pattern.exec(masked);
+  return match === null ? to : from + match.index;
 }
 
 function collectFromExpression(
@@ -226,11 +426,17 @@ function collectFromExpression(
   region: RegionBounds,
   into: TwigTemplateReference[],
 ): void {
-  const body = source.slice(innerStart, innerEnd);
+  // Mask strings first so `include(` or `source(` inside a string literal is ignored.
+  const masked = maskStringContents(source.slice(innerStart, innerEnd));
   const callPattern = /\b(include|source)\s*\(/g;
 
   let match: RegExpExecArray | null;
-  while ((match = callPattern.exec(body)) !== null) {
+  while ((match = callPattern.exec(masked)) !== null) {
+    // Skip property/method calls such as `obj.source('x')` or `obj?.include('x')`.
+    const before = masked.slice(0, match.index).trimEnd();
+    if (before.endsWith('.') || before.endsWith('|')) {
+      continue;
+    }
     const functionName = match[1];
     if (functionName === undefined) {
       continue;
@@ -244,23 +450,19 @@ function collectFromExpression(
     const argumentsEnd = findMatchingParenthesis(source, argumentsStart, innerEnd);
     const firstArgumentEnd = boundFirstArgument(source, argumentsStart, argumentsEnd);
 
-    const shape = classifyExpression(source, argumentsStart, firstArgumentEnd);
-    if (shape === 'dynamic') {
-      continue;
-    }
+    // Strip a leading named parameter such as `include(template: 'a.twig')` or `source(name: 'a.twig')`.
+    const argSlice = source.slice(argumentsStart, firstArgumentEnd);
+    const namedPrefix = /^\s*(?:template|name)\s*[:=]\s*/.exec(argSlice);
+    const valueStart = namedPrefix === null ? argumentsStart : argumentsStart + namedPrefix[0].length;
 
-    const literals = readStringLiterals(source, argumentsStart, firstArgumentEnd);
-    if (literals.length === 0) {
-      continue;
-    }
-
-    for (const literal of shape === 'single' ? literals.slice(0, 1) : literals) {
+    const extracted = extractTemplateLiterals(source, valueStart, firstArgumentEnd);
+    for (const literal of extracted.literals) {
       into.push({
         templateName: literal.value,
         nameRange: { start: literal.start, end: literal.end },
         range: { start: region.start, end: region.end },
         kind,
-        isCandidateList: shape === 'candidates',
+        isCandidateList: extracted.isCandidateList,
       });
     }
   }

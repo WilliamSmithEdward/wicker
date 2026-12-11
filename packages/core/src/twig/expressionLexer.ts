@@ -7,39 +7,43 @@ export interface TwigExpressionToken extends OffsetRange {
 
 const NAME = /^[a-zA-Z_\u0080-\uffff][a-zA-Z0-9_\u0080-\uffff]*$/;
 
+const TOKEN_PATTERN = /\s+|[a-zA-Z_\u0080-\uffff][a-zA-Z0-9_\u0080-\uffff]*|\d+(?:\.\d+)?|\?\.|=>|==|!=|<=|>=|\?\?|\.\.|\*\*|\/\/|./gy;
+
 /** Strings stay opaque, including interpolation, until their expressions can be parsed. */
 export function tokenizeTwigExpression(source: string, start: number, end: number): TwigExpressionToken[] {
   const tokens: TwigExpressionToken[] = [];
-  const pattern = /\s+|[a-zA-Z_\u0080-\uffff][a-zA-Z0-9_\u0080-\uffff]*|\d+(?:\.\d+)?|\?\.|=>|==|!=|<=|>=|\?\?|\.\.|\*\*|\/\/|./gy;
-  const text = source.slice(0, end);
-  let cursor = start;
-  while (cursor < end) {
-    const char = source[cursor];
+  // Slice only the region itself rather than `source.slice(0, end)`, which
+  // otherwise copies an O(N^2) prefix on templates with many Twig tags.
+  const text = source.slice(start, end);
+  let cursor = 0;
+  const len = text.length;
+  while (cursor < len) {
+    const char = text[cursor];
     if (char === '#') {
       const from = cursor;
-      const newline = source.indexOf('\n', cursor);
-      cursor = newline === -1 ? end : Math.min(end, newline);
-      tokens.push({ value: source.slice(from, cursor), start: from, end: cursor, kind: 'string' });
+      const newline = text.indexOf('\n', cursor);
+      cursor = newline === -1 ? len : newline;
+      tokens.push({ value: text.slice(from, cursor), start: start + from, end: start + cursor, kind: 'string' });
       continue;
     }
     if (char === "'" || char === '"') {
       const from = cursor++;
-      while (cursor < end) {
-        const current = source[cursor++];
-        if (current === '\\') { cursor = Math.min(end, cursor + 1); }
+      while (cursor < len) {
+        const current = text[cursor++];
+        if (current === '\\') { cursor = Math.min(len, cursor + 1); }
         else if (current === char) { break; }
       }
-      tokens.push({ value: source.slice(from, cursor), start: from, end: cursor, kind: 'string' });
+      tokens.push({ value: text.slice(from, cursor), start: start + from, end: start + cursor, kind: 'string' });
       continue;
     }
-    pattern.lastIndex = cursor;
-    const match = pattern.exec(text);
+    TOKEN_PATTERN.lastIndex = cursor;
+    const match = TOKEN_PATTERN.exec(text);
     if (match === null) { break; }
     const value = match[0];
     const from = cursor;
     cursor += value.length;
     if (!/^\s+$/.test(value)) {
-      tokens.push({ value, start: from, end: cursor,
+      tokens.push({ value, start: start + from, end: start + cursor,
         kind: NAME.test(value) ? 'name' : /^\d/.test(value) ? 'number' : 'punctuation' });
     }
   }

@@ -114,8 +114,9 @@ function liveOf(sessions: SessionManager, document: vscode.TextDocument): Live |
   if (component?.className === undefined || manifest === undefined) { return undefined; }
   const index = frontendIndex(sessions, session);
   for (const classPath of classToProjectPaths(manifest, component.className)) {
-    const classSource = index.get(classPath)?.source;
-    if (classSource === undefined) { continue; }
+    const indexed = index.get(classPath);
+    if (indexed === undefined || !indexed.sourceRetained) { continue; }
+    const classSource = indexed.source;
     return { session, component, classPath, classSource, declared: liveComponentSource(classSource) };
   }
   return undefined;

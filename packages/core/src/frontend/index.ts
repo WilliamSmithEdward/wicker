@@ -1,18 +1,23 @@
-import type { OffsetRange } from '../php/templateReferences.js';
+import { scanTemplateReferences, type OffsetRange, type TemplateReference } from '../php/templateReferences.js';
 import { phpTypeDeclarations, type PhpTypeDeclaration } from '../php/dependencies.js';
 import { scanTwigTemplateReferences, type TwigTemplateReference } from '../twig/twigReferences.js';
-import { lexTwigRegions } from '../twig/twigLexer.js';
+import { contentFingerprint } from '../util/fingerprint.js';
 import { javascriptTokens } from './javascript.js';
-import { scanFrontend, stimulusHtmlName, type FrontendReference, type FrontendScan } from './references.js';
+import { scanFrontend, scanPhpStimulusAttributes, stimulusHtmlName, type FrontendReference, type FrontendScan } from './references.js';
 import { endpointActions, literalUrlPath, type EndpointAction, type SymfonyRoute } from './routes.js';
 import { stimulusSource, type StimulusController, type StimulusSource } from './stimulus.js';
 
 export interface FrontendFile {
   readonly projectPath: string;
+  /** Raw source text, or `''` when `sourceRetained` is false (non-LiveComponent PHP). */
   readonly source: string;
+  readonly sourceRetained: boolean;
+  /** Deterministic content fingerprint kept for PHP files whose text is discarded. */
+  readonly sourceFingerprint?: string;
   readonly scan: FrontendScan;
   readonly actions: readonly EndpointAction[];
   readonly types: readonly PhpTypeDeclaration[];
+  readonly renderReferences: readonly TemplateReference[];
   readonly templateReferences: readonly TwigTemplateReference[];
   /** `fetch(this.xValue)` sites, parsed once here rather than per query. */
   readonly fetchValues: readonly { name: string; range: OffsetRange }[];
@@ -56,46 +61,109 @@ interface GraphLookups {
 
 export class FrontendIndex {
   private readonly files = new Map<string, FrontendFile>();
+  private readonly importMapReaders = new Set<string>();
   private sourceSize = 0;
   /** Bumped whenever the file set changes, so a memo can tell it is stale. */
   private revision = 0;
+  /** Bumped only when a `.php` file changes, keeping PHP memos valid across Twig/JS edits. */
+  private phpRevision = 0;
+  /** Bumped only when a `.twig` file changes, keeping template graph memos valid across PHP/JS edits. */
+  private twigRevision = 0;
+  /** Bumped when a `.twig`, `.js`, or `.ts` file changes (everything that contributes frontend scan data). */
+  private frontendRevision = 0;
   /** What the file set is on now. A caller holding a derived copy compares
    * this to know whether the copy still describes the index. */
   get version(): number { return this.revision; }
+  get phpVersion(): number { return this.phpRevision; }
+  get twigVersion(): number { return this.twigRevision; }
+  get frontendVersion(): number { return this.frontendRevision; }
   private routeMemo?: RouteLookups;
   private graphMemo?: GraphLookups;
   private actionMemo?: { revision: number; byMethod: ReadonlyMap<string, readonly FileAction[]> };
   private incomingMemo?: { revision: number; byExtends: IncomingMap; byInclude: IncomingMap };
   private typeMemo?: { revision: number; byName: ReadonlyMap<string, readonly string[]> };
 
-  update(projectPath: string, source: string): void {
-    const held = this.files.get(projectPath)?.source.length ?? 0;
+  /** Returns true when the indexed content changed; unchanged text is a no-op. */
+  update(projectPath: string, source: string): boolean {
+    const isPhp = projectPath.endsWith('.php');
+    // Ordinary PHP files are fully summarized into actions, types, render
+    // sites and Stimulus attributes during update, so discarding their raw text
+    // keeps large Symfony/PrestaShop/Shopware codebases from exhausting the
+    // retained text budget. LiveComponent classes keep their text for on-demand
+    // prop/action reads.
+    const retainSource = !isPhp || source.includes('AsLiveComponent') || source.includes('LiveProp') || source.includes('LiveAction');
+    const fp = isPhp ? contentFingerprint(source) : undefined;
+    const existing = this.files.get(projectPath);
+    if (existing !== undefined && (existing.sourceRetained ? existing.source === source : existing.sourceFingerprint === fp)) {
+      return false;
+    }
+    const held = existing?.sourceRetained ? existing.source.length : 0;
+    const retainedSource = retainSource ? source : '';
     // Bound what the index retains. The parsed structures come to several
     // times the text they came from, so the text is what is worth measuring,
     // and a project this large is past the point where holding all of it in
     // the editor's process is the right thing to do.
-    if (this.sourceSize - held + source.length > MAX_RETAINED_BYTES) {
-      this.remove(projectPath);
-      return;
+    if (retainedSource.length > 0 && this.sourceSize - held + retainedSource.length > MAX_RETAINED_BYTES) {
+      return this.remove(projectPath);
     }
-    const scan = /\.(?:twig|js|ts)$/.test(projectPath)
-      ? scanFrontend(source, projectPath.endsWith('.twig'))
-      : { references: [], requests: [], bindings: [], scripts: [], routeCalls: [] };
-    this.files.set(projectPath, { projectPath, source, scan,
-      actions: projectPath.endsWith('.php') ? endpointActions(source) : [],
-      types: projectPath.endsWith('.php') ? phpTypeDeclarations(source) : [],
-      templateReferences: projectPath.endsWith('.twig') ? activeTemplateReferences(source) : [],
+    const isTwig = projectPath.endsWith('.twig');
+    const isScript = /\.[jt]s$/.test(projectPath);
+    const scan: FrontendScan = isTwig || isScript
+      ? scanFrontend(source, isTwig)
+      : { references: isPhp ? scanPhpStimulusAttributes(source) : [], requests: [], bindings: [], scripts: [], routeCalls: [] };
+    const renderReferences = isPhp ? scanTemplateReferences(source).references : [];
+    const hadFrontend = existing !== undefined && hasFrontendData(existing.scan);
+    this.files.set(projectPath, {
+      projectPath,
+      source: retainedSource,
+      sourceRetained: retainSource,
+      ...(fp === undefined ? {} : { sourceFingerprint: fp }),
+      scan,
+      actions: isPhp ? endpointActions(source, renderReferences) : [],
+      types: isPhp ? phpTypeDeclarations(source) : [],
+      renderReferences,
+      templateReferences: isTwig ? scanTwigTemplateReferences(source) : [],
       fetchValues: fetchValueReferences(source, scan.scripts),
-      ...(/\.[jt]s$/.test(projectPath) ? { stimulus: stimulusSource(source) } : {}) });
-    this.sourceSize += source.length - held;
-    this.revision++;
+      ...(isScript ? { stimulus: stimulusSource(source) } : {}),
+    });
+    if (isPhp && source.includes(IMPORTMAP_READER_SERVICE)) {
+      this.importMapReaders.add(projectPath);
+    } else {
+      this.importMapReaders.delete(projectPath);
+    }
+    this.sourceSize += retainedSource.length - held;
+    this.bumpRevision(projectPath, hadFrontend || hasFrontendData(scan));
+    return true;
   }
-  remove(projectPath: string): void {
+
+  /** Returns true when an indexed file was removed. */
+  remove(projectPath: string): boolean {
     const found = this.files.get(projectPath);
-    if (found === undefined) { return; }
-    this.sourceSize -= found.source.length;
+    if (found === undefined) { return false; }
+    this.sourceSize -= found.sourceRetained ? found.source.length : 0;
     this.files.delete(projectPath);
+    this.importMapReaders.delete(projectPath);
+    this.bumpRevision(projectPath, hasFrontendData(found.scan));
+    return true;
+  }
+
+  /** The first indexed PHP file mentioning the AssetMapper importmap reader service, if any. */
+  importMapReaderPath(): string | undefined {
+    for (const path of this.importMapReaders) { return path; }
+    return undefined;
+  }
+
+  private bumpRevision(projectPath: string, touchedFrontend = false): void {
     this.revision++;
+    if (projectPath.endsWith('.php')) {
+      this.phpRevision++;
+      if (touchedFrontend) { this.frontendRevision++; }
+    } else if (projectPath.endsWith('.twig')) {
+      this.twigRevision++;
+      this.frontendRevision++;
+    } else if (/\.[jt]s$/.test(projectPath)) {
+      this.frontendRevision++;
+    }
   }
   sourcePaths(): string[] { return [...this.files.keys()]; }
   all(): readonly FrontendFile[] { return [...this.files.values()]; }
@@ -105,13 +173,17 @@ export class FrontendIndex {
     for (const [path, file] of this.files) {
       if (!owns(path)) { continue; }
       result.files.set(path, file);
-      result.sourceSize += file.source.length;
+      if (this.importMapReaders.has(path)) { result.importMapReaders.add(path); }
+      result.sourceSize += file.sourceRetained ? file.source.length : 0;
     }
     // The copy is built by filling the map directly, so nothing has bumped its
     // revision and it would otherwise report version 0 for the life of the
     // project. A caller keying a cache on the version would then never see the
     // index change underneath it.
     result.revision = this.revision;
+    result.phpRevision = this.phpRevision;
+    result.twigRevision = this.twigRevision;
+    result.frontendRevision = this.frontendRevision;
     return result;
   }
 
@@ -123,7 +195,7 @@ export class FrontendIndex {
    * as there are routes, so the scan is done once and answered from a map.
    */
   actionsFor(className: string, methodName: string): readonly FileAction[] {
-    if (this.actionMemo?.revision !== this.revision) {
+    if (this.actionMemo?.revision !== this.phpRevision) {
       const byMethod = new Map<string, FileAction[]>();
       for (const file of this.files.values()) {
         for (const action of file.actions) {
@@ -133,7 +205,7 @@ export class FrontendIndex {
           else { byMethod.set(key, [{ projectPath: file.projectPath, action }]); }
         }
       }
-      this.actionMemo = { revision: this.revision, byMethod };
+      this.actionMemo = { revision: this.phpRevision, byMethod };
     }
     return this.actionMemo.byMethod.get(`${className.toLowerCase()}::${methodName.toLowerCase()}`) ?? [];
   }
@@ -178,7 +250,7 @@ export class FrontendIndex {
    * resolve rather than picking one.
    */
   classPaths(className: string): readonly string[] {
-    if (this.typeMemo?.revision !== this.revision) {
+    if (this.typeMemo?.revision !== this.phpRevision) {
       const byName = new Map<string, string[]>();
       for (const file of this.files.values()) {
         for (const declaration of file.types) {
@@ -188,14 +260,14 @@ export class FrontendIndex {
           else { byName.set(key, [file.projectPath]); }
         }
       }
-      this.typeMemo = { revision: this.revision, byName };
+      this.typeMemo = { revision: this.phpRevision, byName };
     }
     return this.typeMemo.byName.get(className.toLowerCase()) ?? [];
   }
 
   /** Both directions in one walk, since either question reads every file. */
   private incoming(): { byExtends: IncomingMap; byInclude: IncomingMap } {
-    if (this.incomingMemo?.revision !== this.revision) {
+    if (this.incomingMemo?.revision !== this.twigRevision) {
       const byExtends = new Map<string, IncomingReference[]>();
       const byInclude = new Map<string, IncomingReference[]>();
       for (const file of this.files.values()) {
@@ -216,7 +288,7 @@ export class FrontendIndex {
             left.kind.localeCompare(right.kind));
         }
       }
-      this.incomingMemo = { revision: this.revision, byExtends, byInclude };
+      this.incomingMemo = { revision: this.twigRevision, byExtends, byInclude };
     }
     return this.incomingMemo;
   }
@@ -252,10 +324,12 @@ export class FrontendIndex {
     const graph = this.graph(routes, controllers);
     const byName = this.routeLookups(routes).byName;
     const result = new Map<string, SymfonyRoute>();
+    const dashed = stimulusHtmlName(property).replaceAll('_', '-');
     for (const name of graph.controllerNames.get(projectPath) ?? []) {
       const bound = [
         graph.boundRoutes.get(name)?.get(property),
-        graph.boundRoutes.get('')?.get(`${name}-${stimulusHtmlName(property)}`),
+        graph.boundRoutes.get(name)?.get(dashed),
+        graph.boundRoutes.get('')?.get(`${name}-${dashed}`),
       ];
       for (const routeName of bound.flatMap((names) => [...names ?? []])) {
         const found = byName.get(routeName);
@@ -281,7 +355,7 @@ export class FrontendIndex {
 
   private graph(routes: readonly SymfonyRoute[], controllers: readonly StimulusController[]): GraphLookups {
     const memo = this.graphMemo;
-    if (memo?.routes === routes && memo.controllers === controllers && memo.revision === this.revision) {
+    if (memo?.routes === routes && memo.controllers === controllers && memo.revision === this.frontendRevision) {
       return memo;
     }
     const lookups = this.routeLookups(routes);
@@ -302,9 +376,11 @@ export class FrontendIndex {
         if (!route) { continue; }
         let byValue = boundRoutes.get(binding.controller);
         if (!byValue) { byValue = new Map(); boundRoutes.set(binding.controller, byValue); }
-        const found = byValue.get(binding.value);
-        if (found) { found.add(route.name); }
-        else { byValue.set(binding.value, new Set([route.name])); }
+        for (const key of new Set([binding.value, stimulusHtmlName(binding.value).replaceAll('_', '-')])) {
+          const found = byValue.get(key);
+          if (found) { found.add(route.name); }
+          else { byValue.set(key, new Set([route.name])); }
+        }
       }
     }
 
@@ -329,7 +405,7 @@ export class FrontendIndex {
       }
     }
 
-    const graph: GraphLookups = { routes, controllers, revision: this.revision, controllerNames, boundRoutes,
+    const graph: GraphLookups = { routes, controllers, revision: this.frontendRevision, controllerNames, boundRoutes,
       consumers: new Map(), requested, requesters };
     this.graphMemo = graph;
 
@@ -358,6 +434,7 @@ export class FrontendIndex {
  * disagree about how much of a project belongs in memory.
  */
 const MAX_RETAINED_BYTES = 32 * 1024 * 1024;
+const IMPORTMAP_READER_SERVICE = 'asset_mapper.importmap.config_reader';
 
 export interface FileAction { readonly projectPath: string; readonly action: EndpointAction }
 
@@ -368,21 +445,20 @@ function resolveWith(lookups: RouteLookups, ref: FrontendReference): SymfonyRout
   return path === undefined ? undefined : lookups.byPath.get(path) ?? undefined;
 }
 
-function activeTemplateReferences(source: string): readonly TwigTemplateReference[] {
-  const ignored: OffsetRange[] = [];
-  let verbatim = false;
-  for (const region of lexTwigRegions(source)) {
-    if (verbatim) { ignored.push(region); }
-    if (region.kind !== 'statement') { continue; }
-    const tag = source.slice(region.innerStart, region.innerEnd).trim();
-    if (/^verbatim\b/.test(tag)) { verbatim = true; }
-    else if (/^endverbatim\b/.test(tag)) { verbatim = false; }
-  }
-  return scanTwigTemplateReferences(source).filter((ref) => !ignored.some((range) => ref.range.start >= range.start && ref.range.end <= range.end));
+function hasFrontendData(scan: FrontendScan): boolean {
+  return scan.references.length > 0 || scan.requests.length > 0 || scan.bindings.length > 0;
 }
 
+const FETCH_VALUE_CALL = /\bfetch\s*\(\s*this\.\w+Value\b/g;
+
 export function fetchValueReferences(source: string, scripts: readonly OffsetRange[]): readonly { name: string; range: OffsetRange }[] {
+  if (scripts.length === 0 || !source.includes('fetch')) { return []; }
   return scripts.flatMap((script) => {
+    const hit = source.indexOf('fetch', script.start);
+    if (hit === -1 || hit >= script.end) { return []; }
+    FETCH_VALUE_CALL.lastIndex = hit;
+    const candidate = FETCH_VALUE_CALL.exec(source);
+    if (candidate === null || candidate.index >= script.end) { return []; }
     const tokens = javascriptTokens(source, script.start, script.end);
     return tokens.flatMap((token, i) => token.text === 'fetch' && tokens[i + 1]?.text === '(' &&
       (!['.', '?.'].includes(tokens[i - 1]?.text ?? '') || ['window', 'globalThis'].includes(tokens[i - 2]?.text ?? '')) &&

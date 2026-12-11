@@ -26,4 +26,19 @@ describe('lexTwigRegions', () => {
     const [region] = lexTwigRegions('{{ name');
     expect(region).toMatchObject({ kind: 'expression', start: 0, end: 7, innerStart: 2, innerEnd: 7 });
   });
+
+  it('ignores apostrophes inside # line comments within Twig tags', () => {
+    const source = "{%- props\n  ## Bootstrap's variant\n  variant = 'primary'\n-%}\n<span class=\"badge\">{{ variant }}</span>";
+    const regions = lexTwigRegions(source);
+    expect(regions.map((region) => region.kind)).toEqual(['statement', 'text', 'expression', 'text']);
+    expect(source.slice(regions[2]!.innerStart, regions[2]!.innerEnd).trim()).toBe('variant');
+  });
+
+  it('treats {% verbatim %} content as raw text, even with unclosed quotes, comments, or tags', () => {
+    const source = '{%~ verbatim ~%}{# unclosed comment and "unclosed quote {% extends \'fake.html.twig\' %}{% endverbatim %}{% extends \'real.html.twig\' %}';
+    const regions = lexTwigRegions(source);
+    expect(regions.map((region) => region.kind)).toEqual(['statement', 'text', 'statement', 'statement']);
+    expect(source.slice(regions[0]!.innerStart, regions[0]!.innerEnd).trim()).toBe('verbatim');
+    expect(source.slice(regions[3]!.innerStart, regions[3]!.innerEnd).trim()).toBe("extends 'real.html.twig'");
+  });
 });

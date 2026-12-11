@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.12.3
+
+### Fixed
+
+- In a Symfony project, every PHP file lost the PHP extension's semantic
+  colouring of classes, properties and parameters. VS Code gives a document one
+  semantic tokens provider, and Wicker's, which coloured template names in
+  PHP, took it. Template names in PHP are now a decoration in the new
+  `wicker.templateName` colour, and the `wickerTemplate` token is Twig's only.
+- **StimulusBundle helpers and cross-file bindings:** `stimulus_controller()`,
+  `stimulus_action()`, and `stimulus_target()` now normalize controller names,
+  outlets, and event prefixes the same way Symfony's StimulusBundle does (`/`
+  to `--`, `_` to `-`, leading `@` removed), match `snake_case` and
+  `kebab-case` value and class keys, and read 4th-argument `stimulus_action()`
+  parameter hashes. Stimulus diagnostics also recognize bindings in Twig
+  attribute hashes (`attributes.defaults({ ... })`), JS/TS controller markup
+  strings and `setAttribute()` calls, and PHP FormType `attr` arrays.
+- **Twig lexing, template references, and block diagnostics:** `{% verbatim %}`
+  blocks are lexed as raw text so unclosed quotes, `{#` comments, and example
+  tags inside them never corrupt the rest of a template or leak fake template
+  references; `~` whitespace modifiers and `#` line comments inside Twig tags
+  (such as `{% props %}`) are handled cleanly; template reference scanning
+  rejects helper/method call arguments, subscripts, filters, and ternary
+  conditions while reading literal ternary and `??` branches, `{% form_theme %}`,
+  and named `include(template: ...)`/`source(name: ...)` arguments; and
+  `unknown-block` diagnostics respect optional `block('name')` queries, dynamic
+  `block(expr)` dispatch, `{% form_theme ... _self %}`, `{% use ... with orig
+  as alias %}`, and PHP `renderBlock()`/`renderBlockView()` targets.
+- **TypeScript controllers, PHP discovery, and AssetMapper scope:** TypeScript
+  Stimulus controllers with generic base classes (`extends Controller<T>`),
+  `static` `readonly`/`declare` fields, typed methods, and nested template
+  literals parse cleanly; PHP scanning recognizes `#[AsTwigComponent]`,
+  `#[AsLiveComponent]`, `renderBlock()`, `renderBlockView()`, and
+  `renderForm()`, and ignores non-template strings in unrelated method calls;
+  and AssetMapper import diagnostics stay quiet on scripts outside configured
+  asset roots.
+- **Large-project memory and indexing speed:** Non-LiveComponent PHP files no
+  longer retain raw source text in the frontend and render-site indexes,
+  preventing large codebases from hitting the 32 MB text cap or re-lexing PHP
+  files twice; `.twig` and `.php` files are indexed ahead of large JS/CSS
+  bundles; minified JS bundles skip unnecessary lexing; and per-language index
+  revisions and cached block/scope reads eliminate redundant work during
+  editing.
+- Updated `minimatch` in development tools to resolve GHSA-3924-r96c-gp9w. None
+  of the development tools ships in the extension.
+
+### Added
+
+- Twig variable completion and hover now read `{% props %}` and
+  `{% types { ... } %}` declarations, merging declared types with controller
+  and include origins rather than hiding them.
+
 ## 0.12.2
 
 ### Fixed

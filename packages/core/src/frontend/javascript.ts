@@ -23,7 +23,7 @@ let lastStart = 0;
 let lastEnd = 0;
 let lastTokens: readonly JsToken[] | undefined;
 
-const MAX_RETAINED_SOURCE = 512 * 1024;
+const MAX_RETAINED_SOURCE = 1_000_000;
 
 /** A small lexical subset, not executable JS. Strings, comments and regex bodies
  * cannot introduce declarations. No runtime parser dependency is shipped. */
@@ -41,50 +41,135 @@ export function javascriptTokens(source: string, start = 0, end = source.length)
   return tokens;
 }
 
+function isWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 160 || code === 0xfeff;
+}
+
+function isIdentStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+}
+
+function isIdentPart(code: number): boolean {
+  return isIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+const REGEX_PRECEDERS = new Set(['(', '{', '[', '=', ',', ':', ';', '!', '?', 'return', '=>', '&&', '||', '??']);
+const TWO_CHAR_OPS = new Set(['=>', '?.', '==', '!=', '&&', '||', '??', '++', '--']);
+
 function lexJavascript(source: string, start: number, end: number): JsToken[] {
   const tokens: JsToken[] = [];
+  // Brace depth inside each active `${ ... }` template interpolation.
+  const templateBraces: number[] = [];
   let i = start;
+
+  const scanTemplateSegment = (from: number, openBacktick: boolean): void => {
+    let literal = openBacktick;
+    while (i < end) {
+      const ch = source.charCodeAt(i);
+      if (ch === 92 /* \ */) { literal = false; i += 2; continue; }
+      if (ch === 96 /* ` */) {
+        const value = source.slice(from + 1, i);
+        i++;
+        tokens.push({ kind: literal ? 'string' : 'opaque', text: source.slice(from, i), start: from, end: i,
+          ...(literal ? { value } : {}) });
+        return;
+      }
+      if (ch === 36 /* $ */ && i + 1 < end && source.charCodeAt(i + 1) === 123 /* { */) {
+        i += 2;
+        tokens.push({ kind: 'opaque', text: source.slice(from, i), start: from, end: i });
+        templateBraces.push(0);
+        return;
+      }
+      i++;
+    }
+    const clamped = Math.min(i, end);
+    const value = source.slice(from + 1, clamped);
+    i = clamped;
+    tokens.push({ kind: literal ? 'string' : 'opaque', text: source.slice(from, i), start: from, end: i,
+      ...(literal ? { value } : {}) });
+  };
+
   while (i < end) {
     const from = i;
-    const char = source[i]!;
-    if (/\s/.test(char)) { i++; continue; }
-    if (source.startsWith('//', i)) { i = Math.min(end, source.indexOf('\n', i) < 0 ? end : source.indexOf('\n', i)); continue; }
-    if (source.startsWith('/*', i)) { const close = source.indexOf('*/', i + 2); i = close < 0 ? end : Math.min(end, close + 2); continue; }
-    if (['"', "'", '`'].includes(char)) {
+    const code = source.charCodeAt(i);
+    if (isWhitespace(code)) { i++; continue; }
+    if (code === 47 /* / */) {
+      const nextCode = i + 1 < end ? source.charCodeAt(i + 1) : -1;
+      if (nextCode === 47 /* / */) {
+        const nl = source.indexOf('\n', i + 2);
+        i = nl < 0 || nl > end ? end : nl;
+        continue;
+      }
+      if (nextCode === 42 /* * */) {
+        const close = source.indexOf('*/', i + 2);
+        i = close < 0 ? end : Math.min(end, close + 2);
+        continue;
+      }
+      const prev = tokens.at(-1)?.text;
+      if (prev === undefined || REGEX_PRECEDERS.has(prev)) {
+        i++;
+        let bracket = false;
+        while (i < end) {
+          const ch = source.charCodeAt(i++);
+          if (ch === 92 /* \ */) { i++; }
+          else if (ch === 91 /* [ */) { bracket = true; }
+          else if (ch === 93 /* ] */) { bracket = false; }
+          else if (ch === 47 /* / */ && !bracket) { break; }
+          else if (ch === 10 || ch === 13) { break; }
+        }
+        while (i < end) {
+          const fl = source.charCodeAt(i);
+          if ((fl >= 65 && fl <= 90) || (fl >= 97 && fl <= 122)) { i++; } else { break; }
+        }
+        tokens.push({ kind: 'opaque', text: source.slice(from, i), start: from, end: i });
+        continue;
+      }
+    }
+    if (code === 34 /* " */ || code === 39 /* ' */) {
       i++;
       let literal = true;
-      while (i < end && source[i] !== char) {
-        if (source[i] === '\\') { literal = false; i += 2; }
-        else { if (char === '`' && source.startsWith('${', i)) { literal = false; } i++; }
+      while (i < end && source.charCodeAt(i) !== code) {
+        if (source.charCodeAt(i) === 92 /* \ */) { literal = false; i += 2; }
+        else { i++; }
       }
-      const closed = source[i] === char;
+      const closed = i < end && source.charCodeAt(i) === code;
       const value = source.slice(from + 1, Math.min(i, end));
       i = Math.min(end, i + (closed ? 1 : 0));
       tokens.push({ kind: literal ? 'string' : 'opaque', text: source.slice(from, i), start: from, end: i,
         ...(literal ? { value } : {}) });
       continue;
     }
-    if (char === '/' && (!tokens.length || /^(?:[({[=,:;!?]|return|=>)$/.test(tokens.at(-1)!.text))) {
+    if (code === 96 /* ` */) {
       i++;
-      let bracket = false;
-      while (i < end) {
-        const next = source[i++];
-        if (next === '\\') { i++; }
-        else if (next === '[') { bracket = true; }
-        else if (next === ']') { bracket = false; }
-        else if (next === '/' && !bracket) { break; }
-      }
-      while (i < end && /[a-z]/i.test(source[i]!)) { i++; }
-      tokens.push({ kind: 'opaque', text: source.slice(from, i), start: from, end: i });
+      scanTemplateSegment(from, true);
       continue;
     }
-    if (/[a-zA-Z_$]/.test(char)) {
+    if (code === 123 /* { */ && templateBraces.length > 0) {
+      templateBraces[templateBraces.length - 1]! += 1;
       i++;
-      while (i < end && /[\w$]/.test(source[i]!)) { i++; }
+      tokens.push({ kind: 'punctuation', text: '{', start: from, end: i });
+      continue;
+    }
+    if (code === 125 /* } */ && templateBraces.length > 0) {
+      const top = templateBraces[templateBraces.length - 1]!;
+      if (top === 0) {
+        templateBraces.pop();
+        i++;
+        scanTemplateSegment(from, false);
+        continue;
+      }
+      templateBraces[templateBraces.length - 1] = top - 1;
+      i++;
+      tokens.push({ kind: 'punctuation', text: '}', start: from, end: i });
+      continue;
+    }
+    if (isIdentStart(code)) {
+      i++;
+      while (i < end && isIdentPart(source.charCodeAt(i))) { i++; }
       tokens.push({ kind: 'name', text: source.slice(from, i), start: from, end: i });
     } else {
       const pair = source.slice(i, i + 2);
-      i += ['=>', '?.', '==', '!=', '&&', '||', '??', '++', '--'].includes(pair) ? 2 : 1;
+      i += TWO_CHAR_OPS.has(pair) ? 2 : 1;
       tokens.push({ kind: 'punctuation', text: source.slice(from, i), start: from, end: i });
     }
   }

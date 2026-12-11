@@ -139,4 +139,25 @@ class PageController {
     index.remove('src\\Controller\\A.php');
     expect(index.sourcePaths()).toEqual([]);
   });
+
+  it('treats unchanged updates as no-ops and reuses pre-scanned references', async () => {
+    const index = new RenderSiteIndex();
+    const source = "<?php $twig->render('page.twig');";
+    expect(index.update('src/A.php', source)).toBe(true);
+    const version = index.version;
+    expect(index.update('src/A.php', source)).toBe(false);
+    expect(index.version).toBe(version);
+    expect(index.update('src/Empty.php', '<?php class EmptyClass {}')).toBe(false);
+    expect(index.version).toBe(version);
+    expect(index.update('src/B.php', source, index.forTemplate('templates/page.twig', await templates()))).toBe(true);
+    expect(index.forTemplate('templates/page.twig', await templates())).toHaveLength(2);
+    // Fingerprint-only update avoids needing raw PHP source text.
+    const refs = index.forTemplate('templates/page.twig', await templates());
+    expect(index.update('src/C.php', '', refs.slice(0, 1), 'fp-v1')).toBe(true);
+    const vAfterC = index.version;
+    expect(index.update('src/C.php', '', refs.slice(0, 1), 'fp-v1')).toBe(false);
+    expect(index.version).toBe(vAfterC);
+    expect(index.update('src/C.php', '', [], 'fp-v2')).toBe(true);
+    expect(index.forTemplate('templates/page.twig', await templates())).toHaveLength(2);
+  });
 });

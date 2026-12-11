@@ -34,6 +34,19 @@ final class Counter
     const increment = live.actions[0]!;
     expect(source.slice(increment.range.start, increment.range.end)).toBe('increment');
   });
+
+  it('reads PHP 8.4 asymmetric visibility live properties', () => {
+    const modern = `<?php
+#[AsLiveComponent]
+class ModernComponent {
+    #[LiveProp(writable: true)]
+    public private(set) string $title = '';
+    #[LiveProp]
+    public protected(set) int $count = 0;
+}`;
+    const live = liveComponentSource(modern);
+    expect(live.props.map((prop) => [prop.name, prop.writable])).toEqual([['title', true], ['count', false]]);
+  });
 });
 
 describe('liveReferences', () => {

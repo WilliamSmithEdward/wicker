@@ -68,7 +68,7 @@ export class RenderedByProvider implements vscode.CodeLensProvider, vscode.Dispo
       const label = site.methodName === undefined ? owner : `${owner}::${site.methodName}`;
       return new vscode.CodeLens(new vscode.Range(0, 0, 0, 0), {
         title: `Rendered by ${label}`,
-        tooltip: `Open ${site.projectPath} (${site.kind === 'template-attribute' ? '#[Template]' : `${site.kind}()`})`,
+        tooltip: `Open ${site.projectPath} (${site.kind === 'template-attribute' ? '#[Template]' : site.kind === 'component-attribute' ? 'component attribute' : `${site.kind}()`})`,
         command: OPEN_RENDER_SITE,
         arguments: [document.uri, site],
       });

@@ -107,7 +107,64 @@ const OPERATORS: readonly string[] = [
   '@',
 ];
 
-const PUNCTUATION = new Set(['(', ')', '[', ']', '{', '}', ',', ';', '\\']);
+const PUNCTUATION = new Set<number>([
+  40, // (
+  41, // )
+  91, // [
+  93, // ]
+  123, // {
+  125, // }
+  44, // ,
+  59, // ;
+  92, // \
+]);
+
+/** First-character buckets of `OPERATORS`, preserving longest-first order. */
+const OPERATORS_BY_FIRST = new Map<number, readonly string[]>();
+for (const operator of OPERATORS) {
+  const first = operator.charCodeAt(0);
+  const existing = OPERATORS_BY_FIRST.get(first);
+  if (existing === undefined) {
+    OPERATORS_BY_FIRST.set(first, [operator]);
+  } else {
+    (existing as string[]).push(operator);
+  }
+}
+
+function isWhitespace(code: number, char: string): boolean {
+  if (code < 128) {
+    return code === 32 || (code >= 9 && code <= 13);
+  }
+  return /\s/.test(char);
+}
+
+function isDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isIdentStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code >= 0x80;
+}
+
+function isIdentPart(code: number): boolean {
+  return isIdentStart(code) || isDigit(code);
+}
+
+function isNumberPart(code: number): boolean {
+  return (
+    isDigit(code) ||
+    (code >= 65 && code <= 70) ||
+    (code >= 97 && code <= 102) ||
+    code === 120 || code === 88 || // x X
+    code === 98 || code === 66 || // b B
+    code === 111 || code === 79 || // o O
+    code === 46 || code === 95 // . _
+  );
+}
+
+function isInterpolationStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 123;
+}
 
 /**
  * Tokenizes PHP source. Never throws: anything unrecognised becomes an
@@ -115,6 +172,7 @@ const PUNCTUATION = new Set(['(', ')', '[', ']', '{', '}', ',', ';', '\\']);
  */
 export function tokenizePhp(source: string): readonly PhpToken[] {
   const tokens: PhpToken[] = [];
+  const length = source.length;
   let cursor = 0;
   let inPhp = false;
 
@@ -123,36 +181,34 @@ export function tokenizePhp(source: string): readonly PhpToken[] {
     cursor = token.end;
   };
 
-  while (cursor < source.length) {
+  while (cursor < length) {
     if (!inPhp) {
       const openAt = source.indexOf('<?php', cursor);
       const shortAt = source.indexOf('<?=', cursor);
       const at = pickFirst(openAt, shortAt);
 
       if (at === -1) {
-        push({ kind: 'inline-html', start: cursor, end: source.length, text: source.slice(cursor) });
+        push({ kind: 'inline-html', start: cursor, end: length, text: source.slice(cursor) });
         break;
       }
       if (at > cursor) {
         push({ kind: 'inline-html', start: cursor, end: at, text: source.slice(cursor, at) });
       }
-      const length = source.startsWith('<?php', at) ? 5 : 3;
-      push({ kind: 'open-tag', start: at, end: at + length, text: source.slice(at, at + length) });
+      const tagLen = source.startsWith('<?php', at) ? 5 : 3;
+      push({ kind: 'open-tag', start: at, end: at + tagLen, text: source.slice(at, at + tagLen) });
       inPhp = true;
       continue;
     }
 
-    const char = source[cursor];
-    if (char === undefined) {
-      break;
-    }
+    const code = source.charCodeAt(cursor);
+    const char = source[cursor]!;
 
-    if (/\s/.test(char)) {
+    if (isWhitespace(code, char)) {
       cursor += 1;
       continue;
     }
 
-    if (source.startsWith('?>', cursor)) {
+    if (code === 63 /* ? */ && source.charCodeAt(cursor + 1) === 62 /* > */) {
       push({ kind: 'close-tag', start: cursor, end: cursor + 2, text: '?>' });
       inPhp = false;
       continue;
@@ -161,37 +217,43 @@ export function tokenizePhp(source: string): readonly PhpToken[] {
     // `#[` opens an attribute; a lone `#` starts a comment. Checked in this
     // order because the attribute form would otherwise be read as a comment
     // and every #[Route] and #[Template] would vanish.
-    if (source.startsWith('#[', cursor)) {
-      push({ kind: 'attribute-open', start: cursor, end: cursor + 2, text: '#[' });
+    if (code === 35 /* # */) {
+      if (source.charCodeAt(cursor + 1) === 91 /* [ */) {
+        push({ kind: 'attribute-open', start: cursor, end: cursor + 2, text: '#[' });
+      } else {
+        push(readLineComment(source, cursor));
+      }
       continue;
     }
 
-    if (char === '#' || source.startsWith('//', cursor)) {
-      push(readLineComment(source, cursor));
-      continue;
+    if (code === 47 /* / */) {
+      const next = source.charCodeAt(cursor + 1);
+      if (next === 47 /* / */) {
+        push(readLineComment(source, cursor));
+        continue;
+      }
+      if (next === 42 /* * */) {
+        push(readBlockComment(source, cursor));
+        continue;
+      }
     }
 
-    if (source.startsWith('/*', cursor)) {
-      push(readBlockComment(source, cursor));
-      continue;
-    }
-
-    if (char === '$') {
+    if (code === 36 /* $ */) {
       push(readVariable(source, cursor));
       continue;
     }
 
-    if (char === "'") {
+    if (code === 39 /* ' */) {
       push(readSingleQuoted(source, cursor));
       continue;
     }
 
-    if (char === '"') {
+    if (code === 34 /* " */) {
       push(readDoubleQuoted(source, cursor));
       continue;
     }
 
-    if (source.startsWith('<<<', cursor)) {
+    if (code === 60 /* < */ && source.charCodeAt(cursor + 1) === 60 && source.charCodeAt(cursor + 2) === 60) {
       const heredoc = readHeredoc(source, cursor);
       if (heredoc !== undefined) {
         push(heredoc);
@@ -199,25 +261,34 @@ export function tokenizePhp(source: string): readonly PhpToken[] {
       }
     }
 
-    if (/[0-9]/.test(char)) {
+    if (isDigit(code)) {
       push(readNumber(source, cursor));
       continue;
     }
 
-    if (/[A-Za-z_\x80-￿]/.test(char)) {
+    if (isIdentStart(code)) {
       push(readIdentifier(source, cursor));
       continue;
     }
 
-    if (PUNCTUATION.has(char)) {
+    if (PUNCTUATION.has(code)) {
       push({ kind: 'punctuation', start: cursor, end: cursor + 1, text: char });
       continue;
     }
 
-    const operator = OPERATORS.find((candidate) => source.startsWith(candidate, cursor));
-    if (operator !== undefined) {
-      push({ kind: 'operator', start: cursor, end: cursor + operator.length, text: operator });
-      continue;
+    const candidates = OPERATORS_BY_FIRST.get(code);
+    if (candidates !== undefined) {
+      let operator: string | undefined;
+      for (const candidate of candidates) {
+        if (source.startsWith(candidate, cursor)) {
+          operator = candidate;
+          break;
+        }
+      }
+      if (operator !== undefined) {
+        push({ kind: 'operator', start: cursor, end: cursor + operator.length, text: operator });
+        continue;
+      }
     }
 
     push({ kind: 'unknown', start: cursor, end: cursor + 1, text: char });
@@ -239,10 +310,10 @@ function pickFirst(a: number, b: number): number {
 function readLineComment(source: string, start: number): PhpToken {
   // A line comment ends at a newline or at `?>`, which closes PHP even from
   // inside one.
-  let end = start;
-  while (end < source.length && source[end] !== '\n' && !source.startsWith('?>', end)) {
-    end += 1;
-  }
+  const nl = source.indexOf('\n', start);
+  const close = source.indexOf('?>', start);
+  const stop = pickFirst(nl, close);
+  const end = stop === -1 ? source.length : stop;
   return { kind: 'comment', start, end, text: source.slice(start, end) };
 }
 
@@ -254,23 +325,23 @@ function readBlockComment(source: string, start: number): PhpToken {
 
 function readVariable(source: string, start: number): PhpToken {
   let end = start + 1;
-  while (end < source.length && /[A-Za-z0-9_\x80-￿]/.test(source[end] ?? '')) {
+  while (end < source.length && isIdentPart(source.charCodeAt(end))) {
     end += 1;
   }
   return { kind: 'variable', start, end, text: source.slice(start, end) };
 }
 
 function readIdentifier(source: string, start: number): PhpToken {
-  let end = start;
-  while (end < source.length && /[A-Za-z0-9_\x80-￿]/.test(source[end] ?? '')) {
+  let end = start + 1;
+  while (end < source.length && isIdentPart(source.charCodeAt(end))) {
     end += 1;
   }
   return { kind: 'identifier', start, end, text: source.slice(start, end) };
 }
 
 function readNumber(source: string, start: number): PhpToken {
-  let end = start;
-  while (end < source.length && /[0-9a-fA-FxXbBoO._]/.test(source[end] ?? '')) {
+  let end = start + 1;
+  while (end < source.length && isNumberPart(source.charCodeAt(end))) {
     end += 1;
   }
   return { kind: 'number', start, end, text: source.slice(start, end) };
@@ -280,42 +351,48 @@ function readNumber(source: string, start: number): PhpToken {
 function readSingleQuoted(source: string, start: number): PhpToken {
   let cursor = start + 1;
   let value = '';
+  let chunkStart = cursor;
 
   while (cursor < source.length) {
-    const char = source[cursor];
-    if (char === '\\') {
-      const next = source[cursor + 1];
-      if (next === "'" || next === '\\') {
-        value += next;
+    const code = source.charCodeAt(cursor);
+    if (code === 92 /* \ */) {
+      const next = source.charCodeAt(cursor + 1);
+      if (next === 39 /* ' */ || next === 92 /* \ */) {
+        value += source.slice(chunkStart, cursor) + source[cursor + 1]!;
         cursor += 2;
+        chunkStart = cursor;
         continue;
       }
-      value += char;
       cursor += 1;
       continue;
     }
-    if (char === "'") {
+    if (code === 39 /* ' */) {
+      const decoded =
+        chunkStart === start + 1
+          ? source.slice(chunkStart, cursor)
+          : value + source.slice(chunkStart, cursor);
       return {
         kind: 'string',
         start,
         end: cursor + 1,
         text: source.slice(start, cursor + 1),
-        value,
+        value: decoded,
         contentStart: start + 1,
         contentEnd: cursor,
       };
     }
-    value += char;
     cursor += 1;
   }
 
   // Unterminated, which happens constantly while typing.
+  const decoded =
+    chunkStart === start + 1 ? source.slice(chunkStart) : value + source.slice(chunkStart);
   return {
     kind: 'string',
     start,
     end: source.length,
     text: source.slice(start),
-    value,
+    value: decoded,
     contentStart: start + 1,
     contentEnd: source.length,
   };
@@ -329,43 +406,49 @@ function readSingleQuoted(source: string, start: number): PhpToken {
 function readDoubleQuoted(source: string, start: number): PhpToken {
   let cursor = start + 1;
   let value = '';
+  let chunkStart = cursor;
   let interpolated = false;
 
   while (cursor < source.length) {
-    const char = source[cursor];
-    if (char === '\\') {
+    const code = source.charCodeAt(cursor);
+    if (code === 92 /* \ */) {
       const next = source[cursor + 1] ?? '';
-      value += decodeEscape(next);
+      value += source.slice(chunkStart, cursor) + decodeEscape(next);
       cursor += 2;
+      chunkStart = cursor;
       continue;
     }
-    if (char === '"') {
+    if (code === 34 /* " */) {
+      const decoded =
+        chunkStart === start + 1
+          ? source.slice(chunkStart, cursor)
+          : value + source.slice(chunkStart, cursor);
       return {
         kind: interpolated ? 'interpolated-string' : 'string',
         start,
         end: cursor + 1,
         text: source.slice(start, cursor + 1),
-        value,
+        value: decoded,
         contentStart: start + 1,
         contentEnd: cursor,
       };
     }
-    if (char === '$' && /[A-Za-z_{]/.test(source[cursor + 1] ?? '')) {
+    if (code === 36 /* $ */ && cursor + 1 < source.length && isInterpolationStart(source.charCodeAt(cursor + 1))) {
+      interpolated = true;
+    } else if (code === 123 /* { */ && source.charCodeAt(cursor + 1) === 36 /* $ */) {
       interpolated = true;
     }
-    if (char === '{' && source[cursor + 1] === '$') {
-      interpolated = true;
-    }
-    value += char;
     cursor += 1;
   }
 
+  const decoded =
+    chunkStart === start + 1 ? source.slice(chunkStart) : value + source.slice(chunkStart);
   return {
     kind: interpolated ? 'interpolated-string' : 'string',
     start,
     end: source.length,
     text: source.slice(start),
-    value,
+    value: decoded,
     contentStart: start + 1,
     contentEnd: source.length,
   };

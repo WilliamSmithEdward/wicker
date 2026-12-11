@@ -84,7 +84,7 @@ const WIRING_ICONS: Record<BoundWiring['kind'], SidebarRole> = {
 const REFERENCE_VERBS: Record<TwigReferenceKind, string> = {
   'extends': 'Extends', 'include': 'Includes', 'include-function': 'Includes', 'embed': 'Embeds',
   'use': 'Uses blocks from', 'import': 'Imports macros from', 'from': 'Imports macros from',
-  'source-function': 'Reads the source of',
+  'source-function': 'Reads the source of', 'form_theme': 'Uses form theme',
 };
 
 const NAMESPACE_SOURCES: Record<LoaderPathSource, { label: string; detail: string }> = {
@@ -1497,7 +1497,7 @@ const owned = new WeakMap<ProjectSession, { version: number; sources: number; ro
  */
 function controllersInProject(sessions: SessionManager, session: ProjectSession): readonly RenderingController[] {
   const version = session.renderSites.index.version;
-  const sources = session.frontendSources.index.version;
+  const sources = session.frontendSources.index.phpVersion;
   const routes = session.frontend.routes;
   const enabled = isEnabled();
   const found = owned.get(session);

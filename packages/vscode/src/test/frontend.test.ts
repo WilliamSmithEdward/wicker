@@ -968,10 +968,23 @@ class WickerFrontendTestController {
     await replace(js, jsSource.replace("['output']", "['output', 'orphan']"));
     await eventually(() => problems(js).length === 1);
     const unused = problems(js)[0]!;
-    assert.match(unused.message, /No page binds the target "orphan"/);
+    assert.match(unused.message, /No page binds the target "orphan"\. Reading it throws/);
     assert.equal(unused.severity, vscode.DiagnosticSeverity.Hint);
     assert.deepEqual(unused.tags, [vscode.DiagnosticTag.Unnecessary]);
     assert.equal(js.getText(unused.range), 'orphan');
+
+    // When the controller guards the member with has<Name>Target, the hint
+    // drops the "Reading it throws" warning.
+    await replace(js, jsSource.replace("['output']", "['output', 'orphan']")
+      .replace('async refresh()', 'async refresh() { if (this.hasOrphanTarget) {} } //'));
+    await eventually(() => problems(js).length === 1 && !problems(js)[0]!.message.includes('Reading it throws'));
+
+    // HTML data-<controller>-<name>-class attributes bind static classes in
+    // kebab-case and must not trigger false unused-stimulus-member hints.
+    await replace(js, jsSource.replace("static targets = ['output'];",
+      "static targets = ['output'];\n  static classes = ['loading', 'activeItem'];"));
+    await replace(page, `${pageSource}\n<div data-controller="wicker-test" data-wicker-test-loading-class="opacity-50" data-wicker-test-active-item-class="bg-blue"></div>`);
+    await eventually(() => problems(page).length === 0 && problems(js).length === 0);
 
     // Only direct members are read, so a controller built on a base class of
     // the project's own is left alone in both directions rather than called
@@ -1480,6 +1493,95 @@ class WickerFrontendTestController {
       await replace(nested, original);
       await vscode.window.showTextDocument(nested);
       await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    }
+  });
+
+  test('does not report AssetMapper import diagnostics on scripts outside configured asset roots', async () => {
+    const toolingUri = uri('tests/wicker_tooling_probe.js');
+    const jsOriginal = js.getText();
+    let toolingDoc: vscode.TextDocument | undefined;
+    try {
+      await vscode.workspace.fs.writeFile(toolingUri, Buffer.from("import test from 'node:test';\nimport './helper';\n"));
+      toolingDoc = await vscode.workspace.openTextDocument(toolingUri);
+      // Confirm AssetMapper import checks are active on a mapped asset first.
+      await replace(js, `${jsOriginal}\nimport 'no-such-importmap-pkg';\n`);
+      await until(() => vscode.languages.getDiagnostics(js.uri).some((entry) => entry.code === 'unknown-import-specifier'),
+        'mapped assets should still report missing importmap entries');
+      // Outside configured asset roots, Node/bundler scripts stay quiet.
+      const toolingImportDiags = vscode.languages.getDiagnostics(toolingDoc.uri)
+        .filter((entry) => entry.code === 'unknown-import-specifier' || entry.code === 'unmapped-import');
+      assert.deepEqual(toolingImportDiags, []);
+    } finally {
+      await replace(js, jsOriginal);
+      if (toolingDoc !== undefined) {
+        await vscode.window.showTextDocument(toolingDoc);
+        await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+      }
+      try { await vscode.workspace.fs.delete(toolingUri); } catch { /* Already absent. */ }
+    }
+  });
+
+  test('normalizes StimulusBundle helper names, action params, JS self-emitted targets, and PHP FormType bindings', async () => {
+    const formUri = uri('src/Form/WickerStimulusFormType.php');
+    let formDoc: vscode.TextDocument | undefined;
+    try {
+      const normalizedTpl = `<div {{ stimulus_controller('wicker_test', { item_count: 5 }) }}>
+  <output {{ stimulus_target('wicker_test', 'output') }}></output>
+  <button {{ stimulus_action('wicker_test', 'refresh', 'click', { item_id: 7 }) }}></button>
+</div>`;
+      await replace(page, normalizedTpl);
+      const ctrlHover = await hoverTextOf(page, normalizedTpl.replace("'wicker_test'", "'wicker_t§est'"));
+      assert.match(ctrlHover, /Stimulus controller/);
+      const valueHover = await hoverTextOf(page, normalizedTpl.replace('item_count', 'item_§count'));
+      assert.match(valueHover, /Stimulus value · wicker-test/);
+      const paramHover = await hoverTextOf(page, normalizedTpl.replace('item_id', 'item_§id'));
+      assert.match(paramHover, /event\.params\.itemId/);
+      await replace(page, normalizedTpl);
+      await until(() => vscode.languages.getDiagnostics(page.uri)
+        .filter((d) => d.code === 'unknown-stimulus-member').length === 0,
+      'normalized StimulusBundle helper bindings should produce no unknown-member warnings');
+
+      // Self-emitted JS markup targets and PHP FormType attributes count as bound targets.
+      await vscode.workspace.fs.writeFile(formUri, Buffer.from(
+        "<?php\nnamespace App\\Form;\nclass WickerStimulusFormType {\n" +
+        "  public function buildForm() { return ['attr' => ['data-wicker-test-target' => 'phpBound']]; }\n" +
+        "}\n",
+      ));
+      formDoc = await vscode.workspace.openTextDocument(formUri);
+      await replace(js, `import { Controller } from '@hotwired/stimulus';
+export default class extends Controller {
+  static targets = ['output', 'dynamicEl', 'phpBound'];
+  static values = { url: String, itemCount: Number };
+  async refresh() {
+    const html = \`<span data-wicker-test-target="dynamicEl"></span>\`;
+    this.outputTarget.innerHTML = html;
+  }
+}`);
+      // Force diagnostics to settle with an unused target first, then verify only that one fires.
+      await replace(js, `import { Controller } from '@hotwired/stimulus';
+export default class extends Controller {
+  static targets = ['output', 'dynamicEl', 'phpBound', 'trulyUnused'];
+  static values = { url: String, itemCount: Number };
+  async refresh() {
+    const html = \`<span data-wicker-test-target="dynamicEl"></span>\`;
+    this.outputTarget.innerHTML = html;
+  }
+}`);
+      await until(() => vscode.languages.getDiagnostics(js.uri)
+        .some((d) => d.code === 'unused-stimulus-member' && d.message.includes('trulyUnused')),
+      'trulyUnused target should be reported while JS self-emitted and PHP FormType targets stay bound');
+      const unusedMessages = vscode.languages.getDiagnostics(js.uri)
+        .filter((d) => d.code === 'unused-stimulus-member')
+        .map((d) => d.message);
+      assert.equal(unusedMessages.length, 1, `Expected only trulyUnused hint, got: ${unusedMessages.join('; ')}`);
+    } finally {
+      await replace(js, jsSource);
+      await replace(page, pageSource);
+      if (formDoc !== undefined) {
+        await vscode.window.showTextDocument(formDoc);
+        await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+      }
+      try { await vscode.workspace.fs.delete(formUri); } catch { /* Already absent. */ }
     }
   });
 });

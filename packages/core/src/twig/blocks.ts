@@ -23,7 +23,22 @@ export interface TwigEmbed {
   readonly range: OffsetRange;
 }
 
-interface Structure { readonly blocks: readonly TwigBlock[]; readonly embeds: readonly TwigEmbed[] }
+/** A `{% use %}` directive and any `with block as alias` block renames it declares. */
+export interface TwigUseClause {
+  readonly template: string;
+  /** Maps original block name -> local alias declared by `with original as alias`. */
+  readonly aliases: ReadonlyMap<string, string>;
+}
+
+interface Structure {
+  readonly blocks: readonly TwigBlock[];
+  readonly embeds: readonly TwigEmbed[];
+  readonly blockCalls: readonly string[];
+  readonly dynamicBlockCall: boolean;
+  readonly selfFormTheme: boolean;
+  readonly uses: readonly TwigUseClause[];
+  readonly hasDynamicUse: boolean;
+}
 type Frame =
   | { readonly kind: 'block'; readonly name: string; readonly nameRange: OffsetRange; readonly start: number; readonly depth: number; readonly embed?: string }
   | { readonly kind: 'embed'; readonly template: string; readonly start: number };
@@ -43,12 +58,48 @@ export function twigBlocks(source: string): readonly TwigBlock[] { return struct
 
 export function twigEmbeds(source: string): readonly TwigEmbed[] { return structure(source).embeds; }
 
+/**
+ * Block names queried or rendered via `block('name')` or `block('name', _self)`.
+ *
+ * A parent layout can leave an optional block undeclared and test
+ * `{% if block('demo_title') is defined %}`, and a child template can consume
+ * a helper block of its own via `block('helper')`. Recognizing these prevents
+ * false unknown-block warnings without altering real block definitions.
+ */
+export function twigBlockCalls(source: string): readonly string[] { return structure(source).blockCalls; }
+
+/** True when the template calls `block(expr)` on itself with a non-literal block name. */
+export function hasDynamicBlockCall(source: string): boolean { return structure(source).dynamicBlockCall; }
+
+/** True when the template declares `{% form_theme ... _self %}` outside verbatim. */
+export function hasSelfFormTheme(source: string): boolean { return structure(source).selfFormTheme; }
+
+/** Literal `{% use %}` directives with any `with block as alias` renames, plus whether any dynamic `use` appeared. */
+export function twigUseClauses(source: string): { readonly uses: readonly TwigUseClause[]; readonly dynamic: boolean } {
+  const s = structure(source);
+  return { uses: s.uses, dynamic: s.hasDynamicUse };
+}
+
 function parse(source: string): Structure {
   const blocks: TwigBlock[] = [];
   const embeds: TwigEmbed[] = [];
+  const blockCallSet = new Set<string>();
+  const uses: TwigUseClause[] = [];
+  let dynamicBlockCall = false;
+  let selfFormTheme = false;
+  let hasDynamicUse = false;
   const frames: Frame[] = [];
   let verbatim = false;
   for (const region of lexTwigRegions(source)) {
+    if (region.kind === 'expression') {
+      if (verbatim) { continue; }
+      const hit = source.indexOf('block', region.innerStart);
+      if (hit === -1 || hit >= region.innerEnd) { continue; }
+      if (collectBlockCalls(tokenizeTwigExpression(source, region.innerStart, region.innerEnd), blockCallSet)) {
+        dynamicBlockCall = true;
+      }
+      continue;
+    }
     if (region.kind !== 'statement') { continue; }
     const tokens = tokenizeTwigExpression(source, region.innerStart, region.innerEnd);
     const tag = tokens[0];
@@ -57,7 +108,36 @@ function parse(source: string): Structure {
     if (tag.value === 'endverbatim') { verbatim = false; continue; }
     if (verbatim) { continue; }
 
-    if (tag.value === 'block') {
+    if (collectBlockCalls(tokens, blockCallSet)) {
+      dynamicBlockCall = true;
+    }
+
+    if (tag.value === 'form_theme') {
+      if (tokens.slice(1).some((token) => token.kind === 'name' && token.value === '_self')) {
+        selfFormTheme = true;
+      }
+    } else if (tag.value === 'use') {
+      const tpl = tokens[1];
+      const quote = tpl?.kind === 'string' ? tpl.value[0] : undefined;
+      if (tpl === undefined || (quote !== "'" && quote !== '"') || tpl.value.length < 3 ||
+        tpl.value[tpl.value.length - 1] !== quote || (quote === '"' && tpl.value.includes('#{'))) {
+        hasDynamicUse = true;
+      } else {
+        const aliases = new Map<string, string>();
+        if (tokens[2]?.kind === 'name' && tokens[2].value === 'with') {
+          for (let i = 3; i + 2 < tokens.length; i++) {
+            const orig = tokens[i];
+            const asKw = tokens[i + 1];
+            const alias = tokens[i + 2];
+            if (orig?.kind === 'name' && asKw?.kind === 'name' && asKw.value === 'as' && alias?.kind === 'name') {
+              aliases.set(orig.value, alias.value);
+              i += 2;
+            }
+          }
+        }
+        uses.push({ template: tpl.value.slice(1, -1), aliases });
+      }
+    } else if (tag.value === 'block') {
       const name = tokens[1];
       if (name?.kind !== 'name') { continue; }
       let embed: string | undefined;
@@ -90,7 +170,48 @@ function parse(source: string): Structure {
   }
   blocks.sort((left, right) => left.range.start - right.range.start);
   embeds.sort((left, right) => left.range.start - right.range.start);
-  return { blocks, embeds };
+  return { blocks, embeds, blockCalls: [...blockCallSet], dynamicBlockCall, selfFormTheme, uses, hasDynamicUse };
+}
+
+/** Collects literal `block('name')` calls and returns true if any dynamic `block(expr)` call appeared. */
+function collectBlockCalls(tokens: readonly { kind: string; value: string }[], into: Set<string>): boolean {
+  let dynamic = false;
+  for (let i = 0; i + 2 < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.kind !== 'name' || token.value !== 'block') { continue; }
+    const prev = tokens[i - 1]?.value;
+    if (prev === '.' || prev === '?.' || prev === '|') { continue; }
+    if (tokens[i + 1]?.value !== '(') { continue; }
+    // Find matching `)` and split top-level arguments.
+    let depth = 0;
+    let close = -1;
+    const args: { kind: string; value: string }[][] = [[]];
+    for (let j = i + 2; j < tokens.length; j++) {
+      const cur = tokens[j]!;
+      if (cur.value === '(' || cur.value === '[' || cur.value === '{') { depth++; }
+      else if (cur.value === ')' && depth === 0) { close = j; break; }
+      else if (cur.value === ')' || cur.value === ']' || cur.value === '}') { depth = Math.max(0, depth - 1); }
+      else if (cur.value === ',' && depth === 0) { args.push([]); continue; }
+      args[args.length - 1]!.push(cur);
+    }
+    if (close === -1) { continue; }
+    const nonEmpty = args.filter((arg) => arg.length > 0);
+    if (nonEmpty.length === 0) { continue; }
+    const targetsSelf = nonEmpty.length === 1 ||
+      (nonEmpty.length === 2 && nonEmpty[1]!.length === 1 && nonEmpty[1]![0]!.kind === 'name' && nonEmpty[1]![0]!.value === '_self');
+    if (!targetsSelf) { continue; }
+    const first = nonEmpty[0]!;
+    if (first.length === 1 && first[0]!.kind === 'string' && first[0]!.value.length >= 3) {
+      const raw = first[0]!.value;
+      const quote = raw[0];
+      if ((quote === "'" || quote === '"') && raw[raw.length - 1] === quote && !(quote === '"' && raw.includes('#{'))) {
+        into.add(raw.slice(1, -1));
+        continue;
+      }
+    }
+    dynamic = true;
+  }
+  return dynamic;
 }
 
 function closed(frame: Extract<Frame, { kind: 'block' }>, end: number): TwigBlock {

@@ -271,10 +271,19 @@ export class ProjectSession implements vscode.Disposable {
     // A map read before this point described files as they were then.
     this.sourceMaps.clear();
     const found = await this.frontendSources.refresh();
-    const known: KnownSources = (path) => this.frontendSources.index.get(path)?.source;
-    // The same search under the same exclusions has just run; only the PHP
-    // half of it is the render site tracker's.
-    await this.renderSites.refresh(known, found.filter((uri) => uri.path.endsWith('.php')));
+    const known: KnownSources = (path) => {
+      const file = this.frontendSources.index.get(path);
+      return file?.sourceRetained ? file.source : undefined;
+    };
+    const preScanned = (path: string) => {
+      const file = this.frontendSources.index.get(path);
+      return file?.sourceFingerprint === undefined
+        ? undefined
+        : { references: file.renderReferences, fingerprint: file.sourceFingerprint };
+    };
+    // The same search under the same exclusions has just run, and the PHP
+    // template references were already scanned for FrontendIndex.
+    await this.renderSites.refresh(known, found.filter((uri) => uri.path.endsWith('.php')), preScanned);
     await this.templateContexts.refresh(templates, force, known);
   }
 
@@ -293,8 +302,8 @@ export class ProjectSession implements vscode.Disposable {
    * repeatedly while it is drawn, and dropped whenever the project rebuilds.
    */
   async sourceOf(projectPath: string): Promise<string | undefined> {
-    const indexed = this.frontendSources.index.get(projectPath)?.source;
-    if (indexed !== undefined) { return indexed; }
+    const indexed = this.frontendSources.index.get(projectPath);
+    if (indexed?.sourceRetained) { return indexed.source; }
     if (!this.sourceMaps.has(projectPath)) {
       this.sourceMaps.set(projectPath,
         await this.fileSystem.readFile(joinProjectPath(this.project.root, projectPath)));

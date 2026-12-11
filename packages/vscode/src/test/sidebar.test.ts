@@ -1032,7 +1032,10 @@ class SidebarCreatedController {
       }
       const project = (await provider.getChildren()).find((node) => node.root.toString() === rootUri.toString());
       const controllers = await section(provider, project, 'controllers');
-      await until(async () => (await labels(controllers)).length === 2, 'the new controllers should reach the tree');
+      await until(async () => {
+        const current = await labels(controllers);
+        return current.length === 2 && current.includes('Admin/ 2');
+      }, 'the new controllers should reach the tree');
 
       // App\Controller is common to all three, so it is not a row; Admin and
       // the namespace below it are what separate them.

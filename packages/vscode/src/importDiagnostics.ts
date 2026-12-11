@@ -1,4 +1,4 @@
-import { importSpecifiers, resolveRelativeImport } from '@wicker/core';
+import { assetExcluded, importSpecifiers, resolveRelativeImport } from '@wicker/core';
 import { severityFromSettings } from './severity.js';
 import * as vscode from 'vscode';
 
@@ -42,6 +42,14 @@ export function missingImportDiagnostics(
   }
 
   const { map, importMap, importMapFound, settings } = session.assets;
+  // When configured AssetMapper roots are known, only check scripts served by
+  // AssetMapper. Tooling configs and Node/Playwright tests outside those roots
+  // resolve against Node or a bundler rather than importmap.php.
+  if (settings !== undefined && map.forProjectPath(projectPath) === undefined &&
+    !settings.roots.some((root) => projectPath.startsWith(`${root.directory}/`) &&
+      !assetExcluded(settings, projectPath.slice(root.directory.length + 1)))) {
+    return [];
+  }
   // Without the configured roots every relative target looks absent, and
   // without importmap.php every bare specifier does.
   const canCheckRelative = settings !== undefined;
@@ -61,7 +69,12 @@ export function missingImportDiagnostics(
 
     if (relative !== undefined) {
       if (canCheckRelative && map.forProjectPath(relative) === undefined) {
-        message = /\.[a-z0-9]+$/i.test(found.specifier)
+        const hasExtension = /\.[a-z0-9]+$/i.test(found.specifier);
+        // Bundles such as ux-translator and ux-router generate JS files into
+        // var/ on cache warmup, so a target under var/ with an extension may
+        // simply not have been generated yet.
+        if (hasExtension && relative.startsWith('var/')) { continue; }
+        message = hasExtension
           ? `"${found.specifier}" is not a mapped asset. Symfony refuses to render a page whose relative import resolves to nothing.`
           : `"${found.specifier}" has no file extension. AssetMapper does not add one, and Symfony refuses to render the page.`;
       }

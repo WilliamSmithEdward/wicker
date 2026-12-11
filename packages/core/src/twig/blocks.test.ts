@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { twigBlocks, twigEmbeds } from './blocks.js';
+import { hasDynamicBlockCall, hasSelfFormTheme, twigBlockCalls, twigBlocks, twigEmbeds, twigUseClauses } from './blocks.js';
 
 describe('twigBlocks', () => {
   const source = `{% extends 'base.html.twig' %}
@@ -31,5 +31,38 @@ describe('twigBlocks', () => {
     expect(twigEmbeds(source).map((embed) => embed.template)).toEqual(['card.html.twig']);
     expect(twigEmbeds(`{% embed layout ~ '.twig' %}{% block a %}{% endblock %}`).map((embed) => [embed.template, embed.range.end]))
       .toEqual([['', 55]]);
+  });
+
+  it('reads literal block() queries and detects {% form_theme ... _self %}', () => {
+    const tpl = `{% form_theme form with [_self, 'form/base.html.twig'] %}
+{% if block('demo_title') is defined %}{{ block('demo_title') }}{% endif %}
+{% set helper = block('grid_theme', _self) %}
+{{ block('external', 'other.html.twig') }}
+{{ obj.block('ignored_method') }}
+{% verbatim %}{{ block('in_verbatim') }}{% endverbatim %}`;
+    expect(twigBlockCalls(tpl)).toEqual(['demo_title', 'grid_theme']);
+    expect(hasSelfFormTheme(tpl)).toBe(true);
+    expect(hasSelfFormTheme(`{% form_theme form 'form/base.html.twig' %}`)).toBe(false);
+  });
+
+  it('detects dynamic self-template block() calls while ignoring external template queries and verbatim blocks', () => {
+    expect(hasDynamicBlockCall(`{{ block('item_' ~ item.value) }}`)).toBe(true);
+    expect(hasDynamicBlockCall(`{{ block(blockName, _self) }}`)).toBe(true);
+    expect(hasDynamicBlockCall(`{{ block('fixed') }}`)).toBe(false);
+    expect(hasDynamicBlockCall(`{{ block(name, 'other.html.twig') }}`)).toBe(false);
+    expect(hasDynamicBlockCall(`{{ obj.block(name) }}`)).toBe(false);
+    expect(hasDynamicBlockCall(`{% verbatim %}{{ block(name) }}{% endverbatim %}`)).toBe(false);
+  });
+
+  it('parses {% use ... with orig as alias %} clauses and marks dynamic uses', () => {
+    const parsed = twigUseClauses(`{% use 'blocks.html.twig' with sidebar as base_sidebar, header as base_header %}`);
+    expect(parsed.dynamic).toBe(false);
+    expect(parsed.uses).toHaveLength(1);
+    expect(parsed.uses[0]?.template).toBe('blocks.html.twig');
+    expect([...parsed.uses[0]!.aliases.entries()]).toEqual([
+      ['sidebar', 'base_sidebar'],
+      ['header', 'base_header'],
+    ]);
+    expect(twigUseClauses(`{% use dynamic_template %}`).dynamic).toBe(true);
   });
 });

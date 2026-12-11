@@ -79,6 +79,11 @@ export abstract class SourceTracker implements vscode.Disposable {
     return this.sameHost(uri) ? toProjectPath(this.root, enginePathOf(uri)) : undefined;
   }
 
+  /** Invalidates any in-flight disk read for a path after a fresher source lands. */
+  protected clearPending(path: string): void {
+    this.pending.delete(path);
+  }
+
   /** Forgets a file, and any read of it still in flight. */
   protected drop(path: string): void {
     this.pending.delete(path);

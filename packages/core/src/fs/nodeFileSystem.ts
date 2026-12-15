@@ -13,17 +13,25 @@ const MAX_READ_BYTES = 16 * 1024 * 1024;
 
 export class NodeFileSystem implements WickerFileSystem {
   async readFile(absolutePath: string): Promise<string | undefined> {
+    let handle: fs.FileHandle | undefined;
     try {
-      const stats = await fs.stat(absolutePath);
+      handle = await fs.open(absolutePath, 'r');
+      const stats = await handle.stat();
       if (!stats.isFile() || stats.size > MAX_READ_BYTES) {
         return undefined;
       }
-      return await fs.readFile(absolutePath, 'utf8');
+      const bytes = await handle.readFile();
+      if (bytes.byteLength > MAX_READ_BYTES) {
+        return undefined;
+      }
+      return bytes.toString('utf8');
     } catch (error) {
       if (isMissingOrUnreadable(error)) {
         return undefined;
       }
       throw error;
+    } finally {
+      await handle?.close();
     }
   }
 

@@ -1,4 +1,4 @@
-import { controllerForReference, resolveOutletReference, typescriptSourceForJavascript, type FrontendIndex, type StimulusController, type TwigTemplateIndex } from '@wicker/core';
+import { controllerForReference, resolveOutletReference, typescriptSourceForJavascript, type FrontendIndex, type StimulusController, type SymfonyRoute, type TwigTemplateIndex } from '@wicker/core';
 import type { ProjectSession, SessionManager } from './session.js';
 import { frontendIndex, routeAction } from './frontendProject.js';
 
@@ -41,21 +41,67 @@ export function templateScripts(sessions: SessionManager, session: ProjectSessio
   return cached;
 }
 
+const controllerScriptsMemo = new WeakMap<FrontendIndex, {
+  version: number;
+  renderSitesVersion: number;
+  sourceMapVersion: number;
+  routes: readonly SymfonyRoute[];
+  controllers: readonly StimulusController[];
+  templates: TwigTemplateIndex;
+  routesByController: ReadonlyMap<string, readonly SymfonyRoute[]>;
+  byController: Map<string, Promise<readonly RelatedScript[]>>;
+}>();
+
 export function controllerScripts(sessions: SessionManager, session: ProjectSession,
   controller: { projectPath: string; className: string }): Promise<readonly RelatedScript[]> {
   if (!sessions.owns(session, controller.projectPath)) { return Promise.resolve([]); }
   const index = frontendIndex(sessions, session);
-  const names = session.renderSites.index.controllers().find((entry) =>
-    entry.projectPath === controller.projectPath && entry.className === controller.className)?.sites.map((site) => site.templateName) ?? [];
-  const scripts = scriptsFromTemplates(sessions, session, index, names);
-  for (const route of session.frontend.routes) {
-    const target = routeAction(sessions, session, route);
-    if (target?.projectPath !== controller.projectPath || target.action.className !== controller.className) { continue; }
-    for (const use of index.consumers(route, session.frontend.routes, session.frontend.controllers)) {
-      if (/\.[jt]s$/.test(use.projectPath)) { scripts.push({ projectPath: use.projectPath, reason: `Uses ${route.methods} ${route.path}` }); }
+  let held = controllerScriptsMemo.get(index);
+  if (
+    held === undefined ||
+    held.version !== index.version ||
+    held.renderSitesVersion !== session.renderSites.index.version ||
+    held.sourceMapVersion !== session.sourceMapVersion ||
+    held.routes !== session.frontend.routes ||
+    held.controllers !== session.frontend.controllers ||
+    held.templates !== session.index
+  ) {
+    const routesByController = new Map<string, SymfonyRoute[]>();
+    for (const route of session.frontend.routes) {
+      const target = routeAction(sessions, session, route);
+      if (target === undefined) { continue; }
+      const routeKey = `${target.projectPath}\u0000${target.action.className}`;
+      const list = routesByController.get(routeKey);
+      if (list === undefined) { routesByController.set(routeKey, [route]); }
+      else { list.push(route); }
     }
+    held = {
+      version: index.version,
+      renderSitesVersion: session.renderSites.index.version,
+      sourceMapVersion: session.sourceMapVersion,
+      routes: session.frontend.routes,
+      controllers: session.frontend.controllers,
+      templates: session.index,
+      routesByController,
+      byController: new Map(),
+    };
+    controllerScriptsMemo.set(index, held);
   }
-  return mergeScripts(session, index, scripts);
+  const key = `${controller.projectPath}\u0000${controller.className}`;
+  let cached = held.byController.get(key);
+  if (cached === undefined) {
+    const names = session.renderSites.index.controllers().find((entry) =>
+      entry.projectPath === controller.projectPath && entry.className === controller.className)?.sites.map((site) => site.templateName) ?? [];
+    const scripts = scriptsFromTemplates(sessions, session, index, names);
+    for (const route of held.routesByController.get(key) ?? []) {
+      for (const use of index.consumers(route, session.frontend.routes, session.frontend.controllers)) {
+        if (/\.[jt]s$/.test(use.projectPath)) { scripts.push({ projectPath: use.projectPath, reason: `Uses ${route.methods} ${route.path}` }); }
+      }
+    }
+    cached = mergeScripts(session, index, scripts);
+    held.byController.set(key, cached);
+  }
+  return cached;
 }
 
 /** One attribute wiring a controller to the markup around it. */

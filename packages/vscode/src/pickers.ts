@@ -51,7 +51,7 @@ export function templatePicks(sessions: SessionManager): TemplatePick[] {
     .sort((a, b) => Number(a.startsWith('@')) - Number(b.startsWith('@')) || a.localeCompare(b))
     .flatMap((name) => {
       const template = session.lookup(name);
-      return template === undefined ? [] : [{
+      return template === undefined || !sessions.owns(session, template.projectPath) ? [] : [{
         label: name, description: `${template.projectPath}${whose(projects, session)}`,
         session, projectPath: template.projectPath,
       }];
@@ -92,7 +92,11 @@ function whose(projects: readonly ProjectSession[], session: ProjectSession): st
 }
 
 async function open(destination: Destination): Promise<void> {
-  const document = await vscode.workspace.openTextDocument(destination.session.uriOf(destination.projectPath));
-  const { range } = destination;
-  await vscode.window.showTextDocument(document, { preview: true, ...(range === undefined ? {} : { selection: rangeOf(document, range) }) });
+  try {
+    const document = await vscode.workspace.openTextDocument(destination.session.uriOf(destination.projectPath));
+    const { range } = destination;
+    await vscode.window.showTextDocument(document, { preview: true, ...(range === undefined ? {} : { selection: rangeOf(document, range) }) });
+  } catch {
+    // Target file was deleted or moved after the QuickPick opened.
+  }
 }

@@ -7,10 +7,17 @@ import { readInBatches, type KnownSources, type VsCodeFileSystem } from './fileS
 import { enginePathOf } from './paths.js';
 
 /** Hard per-file read ceiling for tracked sources, avoiding IPC/UTF-16 spikes on huge bundles. */
-const MAX_TRACKED_BYTES = 1_000_000;
+export const MAX_TRACKED_BYTES = 1_000_000;
 
 /** Short coalescing window for bursty watcher events (e.g. git checkout or composer install). */
 const WATCHER_BATCH_DELAY_MS = 25;
+
+function boundedDocumentText(document: vscode.TextDocument): string | undefined {
+  if (document.offsetAt(document.positionAt(MAX_TRACKED_BYTES + 2)) > MAX_TRACKED_BYTES) {
+    return undefined;
+  }
+  return document.getText();
+}
 
 /**
  * What the source trackers share.
@@ -27,25 +34,41 @@ export abstract class SourceTracker implements vscode.Disposable {
   protected disposed = false;
   private readonly subscriptions: vscode.Disposable[];
   private readonly pending = new Map<string, object>();
-  /** Watcher-triggered reloads, coalesced and drained in bounded batches. */
+  /** Watcher-triggered reloads, coalesced and drained serially in bounded batches. */
   private readonly queuedReloads = new Set<string>();
   private reloadTimer: ReturnType<typeof setTimeout> | undefined;
+  private reloadInFlight = false;
+  /** Open documents that received unsaved edits, so clean closes never hit disk. */
+  private readonly dirty = new Set<string>();
   /** Buffer edits, applied when typing pauses or a reader asks. */
   private readonly deferred = new Deferred<vscode.TextDocument>(300);
 
   protected constructor(protected readonly root: string, protected readonly fileSystem: VsCodeFileSystem, pattern: string) {
     this.rootUri = fileSystem.toUri(root);
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(this.rootUri, pattern));
+    const drainReloads = async (): Promise<void> => {
+      if (this.reloadInFlight) { return; }
+      this.reloadInFlight = true;
+      try {
+        while (!this.disposed && this.queuedReloads.size > 0) {
+          const batch = [...this.queuedReloads];
+          this.queuedReloads.clear();
+          await readInBatches(batch, (item) => this.load(item), () => this.disposed);
+        }
+      } catch {
+        // Individual reads degrade gracefully; never leave an unhandled rejection.
+      } finally {
+        this.reloadInFlight = false;
+      }
+    };
     const enqueueReload = (uri: vscode.Uri): void => {
       const path = this.pathOf(uri);
       if (path === undefined || !this.watches(path) || this.disposed) { return; }
       this.queuedReloads.add(path);
-      if (this.reloadTimer === undefined) {
+      if (this.reloadTimer === undefined && !this.reloadInFlight) {
         this.reloadTimer = setTimeout(() => {
           this.reloadTimer = undefined;
-          const batch = [...this.queuedReloads];
-          this.queuedReloads.clear();
-          void readInBatches(batch, (item) => this.load(item), () => this.disposed);
+          void drainReloads();
         }, WATCHER_BATCH_DELAY_MS);
       }
     };
@@ -54,17 +77,31 @@ export abstract class SourceTracker implements vscode.Disposable {
         const path = this.pathOf(uri);
         if (path !== undefined) {
           this.queuedReloads.delete(path);
+          this.dirty.delete(uri.toString());
           this.drop(path);
         }
       }),
-      vscode.workspace.onDidOpenTextDocument((document) => this.update(document)),
+      vscode.workspace.onDidOpenTextDocument((document) => {
+        if (this.pathOf(document.uri) !== undefined && document.isDirty) {
+          this.dirty.add(document.uri.toString());
+        }
+        this.update(document);
+      }),
       vscode.workspace.onDidChangeTextDocument((event) => {
-        if (this.pathOf(event.document.uri) === undefined) { return; }
-        this.deferred.schedule(event.document.uri.toString(), event.document, (document) => this.update(document));
+        if (event.contentChanges.length === 0 || this.pathOf(event.document.uri) === undefined) { return; }
+        const key = event.document.uri.toString();
+        this.dirty.add(key);
+        this.deferred.schedule(key, event.document, (document) => this.update(document));
+      }),
+      vscode.workspace.onDidSaveTextDocument((document) => {
+        this.dirty.delete(document.uri.toString());
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
-        this.deferred.cancel(document.uri.toString());
-        enqueueReload(document.uri);
+        const key = document.uri.toString();
+        this.deferred.cancel(key);
+        if (this.dirty.delete(key)) {
+          enqueueReload(document.uri);
+        }
       }),
     ];
   }
@@ -82,7 +119,12 @@ export abstract class SourceTracker implements vscode.Disposable {
     if (path === undefined || document.isClosed || this.disposed) { return; }
     // Invalidate any disk read that started before this edit.
     this.pending.delete(path);
-    this.set(path, document.getText());
+    const text = boundedDocumentText(document);
+    if (text === undefined) {
+      this.remove(path);
+      return;
+    }
+    this.set(path, text);
   }
 
   /** Applies every buffer edit still waiting, so a reader sees current text. */
@@ -95,6 +137,7 @@ export abstract class SourceTracker implements vscode.Disposable {
       this.reloadTimer = undefined;
     }
     this.queuedReloads.clear();
+    this.dirty.clear();
     this.pending.clear();
     this.deferred.dispose();
     for (const subscription of this.subscriptions) { subscription.dispose(); }
@@ -142,6 +185,13 @@ export abstract class SourceTracker implements vscode.Disposable {
     const open = vscode.workspace.textDocuments.find((document) => !document.isClosed && document.uri.toString() === uri.toString());
     // VS Code can retain an open document after its file is deleted. It must
     // not resurrect a removed source during a disk refresh.
-    if (disk === undefined) { this.remove(path); } else { this.set(path, open?.getText() ?? disk); }
+    if (disk === undefined) {
+      this.remove(path);
+    } else if (open !== undefined) {
+      const openText = boundedDocumentText(open);
+      if (openText === undefined) { this.remove(path); } else { this.set(path, openText); }
+    } else {
+      this.set(path, disk);
+    }
   }
 }

@@ -4,6 +4,7 @@ import { javascriptTokens } from './javascript.js';
 import { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes } from './references.js';
 import { responseAccessAt } from './responseAccess.js';
 import { endpointActions, routeForUrl, routesFromDebug, type SymfonyRoute } from './routes.js';
+import { typescriptSourceForJavascript } from './sourceMaps.js';
 import { stimulusClassProperties, stimulusDeclarationRanges, stimulusGeneratedMembers, stimulusIdentifier, stimulusSource } from './stimulus.js';
 
 const route: SymfonyRoute = { name: 'api_status', path: '/api/status', methods: 'GET', controller: 'App\\Controller\\StatusController::status', format: '', parameters: [] };
@@ -792,5 +793,49 @@ describe('consumer index', () => {
     for (const token of javascriptTokens('a=>b', 0, 2)) {
       expect(token.end).toBeLessThanOrEqual(2);
     }
+  });
+
+  it('guards prototype properties, class/function keys, semicolon classes, path normalization, and unterminated block comments', async () => {
+    // Object.prototype keys in route placeholders and HTML tag names.
+    const protoRoutes = routesFromDebug(JSON.stringify({
+      docs: { path: '/docs/{constructor}/{toString}', method: 'GET', defaults: { _controller: 'App\\Controller\\Docs::show' } },
+    }));
+    expect(protoRoutes?.[0]?.parameters).toEqual([
+      { name: 'constructor', required: true },
+      { name: 'toString', required: true },
+    ]);
+    const actionRef = scanFrontend('<constructor data-action="modal#open"></constructor>', true).references.find((r) => r.kind === 'action');
+    expect(actionRef?.defaultEvent).toBeUndefined();
+
+    // Object key / property named `class` must not swallow the next Stimulus controller method.
+    const ctrl = stimulusSource(`export default class ModalController extends Controller {
+      static targets = ['panel']
+      static values = { url: String }
+      a() { const opts = { class: 'open' }; const c = opts.class; }
+      b() { this.panelTarget.show(); this.dispatch('opened'); }
+    }`);
+    expect(ctrl.accesses.map((a) => a.name)).toContain('panelTarget');
+    expect(ctrl.dispatches.map((d) => d.name)).toEqual(['opened']);
+    expect(ctrl.valuesRange).toBeDefined();
+
+    // Semicolon class stub must not hijack the next class's methods.
+    const actions = endpointActions(`<?php
+namespace App\\Controller;
+class Broken;
+class RealController {
+  public function index() { return $this->json(['ok' => true]); }
+}`);
+    expect(actions.map((a) => `${a.className}::${a.methodName}`)).toEqual(['App\\Controller\\RealController::index']);
+
+    // FrontendIndex normalizes Windows backslash paths consistently across update/get/remove.
+    const index = new FrontendIndex();
+    index.update('templates\\home.html.twig', '<div data-controller="modal"></div>');
+    expect(index.get('templates/home.html.twig')?.projectPath).toBe('templates/home.html.twig');
+    expect(index.remove('templates/home.html.twig')).toBe(true);
+    expect(index.sourcePaths()).toEqual([]);
+
+    // Unterminated block comments do not trigger O(N^2) backtracking in sourceMappingUrl.
+    const mapped = await typescriptSourceForJavascript('a.js', '/*a'.repeat(10_000), () => Promise.resolve(undefined));
+    expect(mapped).toBeUndefined();
   });
 });

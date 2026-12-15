@@ -47,12 +47,24 @@ function parseSource(source: string): LiveComponentSource {
   const props: LiveMember[] = [], actions: LiveMember[] = [];
   if (source.length > 512 * 1024) { return { props, actions }; }
   const tokens = tokenizePhp(source).filter((token) => token.kind !== 'comment');
+  const pairs = buildPairs(tokens);
   for (let at = 0; at < tokens.length; at++) {
     if (tokens[at]!.kind !== 'attribute-open') { continue; }
-    const close = paired(tokens, at);
-    if (close === undefined) { break; }
-    const attributes = attributesIn(tokens.slice(at + 1, close));
-    const member = memberAfter(tokens, close + 1);
+    // Collect consecutive stacked `#[...]` attribute groups once so `memberAfter`
+    // is never rescanned quadratically across stacked attributes.
+    const attributes: { name: string; writable: boolean }[] = [];
+    let cursor = at;
+    while (cursor < tokens.length && tokens[cursor]!.kind === 'attribute-open') {
+      const close = pairs[cursor] ?? -1;
+      if (close === -1) { cursor = tokens.length; break; }
+      for (const attribute of attributesIn(tokens, cursor + 1, close, pairs)) {
+        attributes.push(attribute);
+      }
+      cursor = close + 1;
+    }
+    at = cursor - 1;
+    if (attributes.length === 0) { continue; }
+    const member = memberAfter(tokens, cursor, pairs);
     if (member === undefined) { continue; }
     for (const attribute of attributes) {
       if (attribute.name === 'LiveProp' && member.kind === 'property' && !props.some((entry) => entry.name === member.name)) {
@@ -66,35 +78,47 @@ function parseSource(source: string): LiveComponentSource {
 }
 
 /** Each attribute in one `#[...]` group, by its last name segment, with whether it says `writable`. */
-function attributesIn(tokens: readonly PhpToken[]): { name: string; writable: boolean }[] {
+function attributesIn(
+  tokens: readonly PhpToken[],
+  start: number,
+  end: number,
+  pairs: Int32Array,
+): { name: string; writable: boolean }[] {
   const found: { name: string; writable: boolean }[] = [];
-  for (let at = 0; at < tokens.length; at++) {
+  for (let at = start; at < end; at++) {
     if (tokens[at]!.kind !== 'identifier') { continue; }
     let name = tokens[at]!.text;
-    while (tokens[at + 1]?.text === '\\' && tokens[at + 2]?.kind === 'identifier') { name = tokens[at + 2]!.text; at += 2; }
+    while (at + 2 < end && tokens[at + 1]?.text === '\\' && tokens[at + 2]?.kind === 'identifier') {
+      name = tokens[at + 2]!.text;
+      at += 2;
+    }
     let writable = false;
-    if (tokens[at + 1]?.text === '(') {
-      const close = paired(tokens, at + 1, '(', ')');
-      if (close === undefined) { break; }
-      const args = tokens.slice(at + 2, close);
-      writable = args.some((token, index) => token.text === 'writable' && args[index + 1]?.text === ':' &&
-        args[index + 2]?.text.toLowerCase() !== 'false');
+    if (at + 1 < end && tokens[at + 1]?.text === '(') {
+      const close = pairs[at + 1] ?? -1;
+      if (close === -1 || close >= end) { break; }
+      for (let index = at + 2; index < close; index++) {
+        if (tokens[index]!.text === 'writable' && tokens[index + 1]?.text === ':' &&
+          tokens[index + 2]?.text.toLowerCase() !== 'false') {
+          writable = true;
+          break;
+        }
+      }
       at = close;
     }
     found.push({ name: name.split('\\').at(-1) ?? name, writable });
-    while (at + 1 < tokens.length && tokens[at + 1]?.text !== ',') { at++; }
+    while (at + 1 < end && tokens[at + 1]?.text !== ',') { at++; }
   }
   return found;
 }
 
 /** The property or method the attributes above it decorate, past any further attribute groups and modifiers. */
-function memberAfter(tokens: readonly PhpToken[], from: number):
+function memberAfter(tokens: readonly PhpToken[], from: number, pairs: Int32Array):
 { kind: 'property' | 'method'; name: string; range: OffsetRange } | undefined {
   for (let at = from; at < tokens.length; at++) {
     const token = tokens[at]!;
     if (token.kind === 'attribute-open') {
-      const close = paired(tokens, at);
-      if (close === undefined) { return undefined; }
+      const close = pairs[at] ?? -1;
+      if (close === -1) { return undefined; }
       at = close;
     } else if (token.kind === 'identifier' && ['public', 'protected', 'private'].includes(token.text.toLowerCase()) &&
       tokens[at + 1]?.text === '(' && tokens[at + 2]?.text.toLowerCase() === 'set' && tokens[at + 3]?.text === ')') {
@@ -112,14 +136,19 @@ function memberAfter(tokens: readonly PhpToken[], from: number):
   return undefined;
 }
 
-function paired(tokens: readonly PhpToken[], at: number, open = '[', close = ']'): number | undefined {
-  let depth = 0;
-  for (let index = at; index < tokens.length; index++) {
-    const text = tokens[index]!.text;
-    if (text === open || (open === '[' && tokens[index]!.kind === 'attribute-open')) { depth++; }
-    else if (text === close && --depth === 0) { return index; }
+/** Precomputes matching `(` -> `)` and `[`/`#[` -> `]` positions in O(N). */
+function buildPairs(tokens: readonly PhpToken[]): Int32Array {
+  const pairs = new Int32Array(tokens.length).fill(-1);
+  const parens: number[] = [];
+  const squares: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.text === '(') { parens.push(i); }
+    else if (token.text === ')') { const open = parens.pop(); if (open !== undefined) { pairs[open] = i; } }
+    else if (token.text === '[' || token.kind === 'attribute-open') { squares.push(i); }
+    else if (token.text === ']') { const open = squares.pop(); if (open !== undefined) { pairs[open] = i; } }
   }
-  return undefined;
+  return pairs;
 }
 
 const NAME = /^[A-Za-z_][\w]*/;

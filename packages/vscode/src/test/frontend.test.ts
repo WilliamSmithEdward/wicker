@@ -1626,6 +1626,34 @@ export default class extends Controller {
         tree.dispose();
         sessions.dispose();
       }
+
+      // Quick Fix adding a second Stimulus value to `static values = { ... }` must insert valid JS syntax.
+      const valueCtrlUri = uri('assets/controllers/wicker_values_controller.js');
+      try {
+        await vscode.workspace.fs.writeFile(valueCtrlUri, Buffer.from(
+          "import { Controller } from '@hotwired/stimulus';\nexport default class extends Controller {\n  static values = { url: String };\n}\n",
+        ));
+        await vscode.commands.executeCommand('wicker.reindex');
+        const valueTpl = `<div data-controller="wicker-values" data-wicker-values-count-value="1"></div>`;
+        await replace(page, valueTpl);
+        const pos = page.positionAt(valueTpl.indexOf('count-value') + 2);
+        let actions: vscode.CodeAction[] = [];
+        await eventually(async () => {
+          actions = await vscode.commands.executeCommand<vscode.CodeAction[]>(
+            'vscode.executeCodeActionProvider', page.uri, new vscode.Range(pos, pos),
+          ) ?? [];
+          return actions.some((action) => action.title === 'Add count to static values');
+        });
+        const addValue = actions.find((action) => action.title === 'Add count to static values');
+        assert.ok(addValue?.edit, 'expected Quick Fix to add second static value');
+        assert.equal(await vscode.workspace.applyEdit(addValue.edit), true);
+        const updatedCtrl = await vscode.workspace.openTextDocument(valueCtrlUri);
+        assert.match(updatedCtrl.getText(), /static values = \{ url: String, count: String \};/);
+        await vscode.window.showTextDocument(updatedCtrl);
+        await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+      } finally {
+        try { await vscode.workspace.fs.delete(valueCtrlUri); } catch { /* already gone */ }
+      }
     } finally {
       await replace(page, pageSource);
       for (const file of [cycleA, cycleB, pngUri]) {

@@ -1,6 +1,7 @@
 import type { TwigTemplateIndex } from '../twig/templateIndex.js';
 import { contentFingerprint } from '../util/fingerprint.js';
 import { normalizeProjectPath } from '../util/paths.js';
+import { detachOptionalString, detachString } from '../util/strings.js';
 
 import { scanTemplateReferences, type TemplateReference } from './templateReferences.js';
 
@@ -56,10 +57,7 @@ export class RenderSiteIndex {
     this.remove(path);
     this.fingerprints.set(path, fp);
     const references = preScanned ?? scanTemplateReferences(source).references;
-    const sites = references.map((reference) => ({
-      ...reference,
-      projectPath: path,
-    }));
+    const sites = references.map((reference) => detachRenderSite(reference, path));
     if (sites.length === 0) {
       return this.revision !== before;
     }
@@ -151,11 +149,37 @@ export class RenderSiteIndex {
     const sites: RenderSite[] = [];
     for (const name of templates.namesForProjectPath(path)) {
       if (templates.lookup(name)?.projectPath === path) {
-        sites.push(...(this.byTemplateName.get(name) ?? []));
+        const entries = this.byTemplateName.get(name);
+        if (entries !== undefined) {
+          for (const entry of entries) {
+            sites.push(entry);
+          }
+        }
       }
     }
     return sites.sort((a, b) =>
       a.projectPath.localeCompare(b.projectPath) || a.nameRange.start - b.nameRange.start,
     );
   }
+}
+
+/** Breaks V8 SlicedString parent references so raw PHP sources can be GC'd. */
+function detachRenderSite(reference: TemplateReference, projectPath: string): RenderSite {
+  const receiver = detachOptionalString(reference.receiver);
+  const className = detachOptionalString(reference.className);
+  const methodName = detachOptionalString(reference.methodName);
+  const blockName = detachOptionalString(reference.blockName);
+  return {
+    kind: reference.kind,
+    templateName: detachString(reference.templateName),
+    range: { start: reference.range.start, end: reference.range.end },
+    nameRange: { start: reference.nameRange.start, end: reference.nameRange.end },
+    contextKeys: reference.contextKeys.map(detachString),
+    contextIsDynamic: reference.contextIsDynamic,
+    receiver,
+    className,
+    methodName,
+    ...(blockName === undefined ? {} : { blockName }),
+    projectPath,
+  };
 }

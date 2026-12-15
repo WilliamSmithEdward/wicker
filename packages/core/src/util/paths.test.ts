@@ -176,5 +176,12 @@ describe('ancestorDirectories', () => {
   it('is empty at a root', () => {
     expect(ancestorDirectories('/')).toEqual([]);
   });
+
+  it('rejects NUL bytes and drive-prefixed segments after dot normalization, and handles Unicode case folding in Windows roots', () => {
+    expect(normalizeProjectPath('templates/a\0b.twig')).toBeUndefined();
+    expect(normalizeProjectPath('./C:/outside.twig')).toBeUndefined();
+    expect(toProjectPath('F:/\u0130stanbul/app', 'F:/\u0130stanbul/app/templates/home.twig')).toBe('templates/home.twig');
+    expect(toProjectPath('F:/\u0130stanbul/app', 'f:/i\u0307stanbul/app/templates/home.twig')).toBe('templates/home.twig');
+  });
 });
 

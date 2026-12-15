@@ -4,7 +4,7 @@ import { RenderSiteIndex, type TemplateReference } from '@wicker/core';
 
 import { readInBatches, type KnownSources, type VsCodeFileSystem } from './fileSystem.js';
 import { inIgnoredDirectory, IGNORED_GLOB } from './paths.js';
-import { SourceTracker } from './sourceTracker.js';
+import { SourceTracker, MAX_TRACKED_BYTES } from './sourceTracker.js';
 
 export interface PreScannedRenderSites {
   readonly references: readonly TemplateReference[];
@@ -34,7 +34,7 @@ export class RenderSiteTracker extends SourceTracker {
     // Include old paths so a rebuild also removes deleted sources, and open
     // buffers so an unsaved file is never replaced by its older disk contents.
     const paths = new Set(this.index.sourcePaths());
-    const searched = found ?? await vscode.workspace.findFiles(new vscode.RelativePattern(this.rootUri, '**/*.php'), IGNORED_GLOB);
+    const searched = found ?? await vscode.workspace.findFiles(new vscode.RelativePattern(this.rootUri, '**/*.php'), IGNORED_GLOB, 20000);
     for (const uri of [...searched, ...vscode.workspace.textDocuments.filter((document) => !document.isClosed).map((document) => document.uri)]) {
       const path = this.pathOf(uri);
       if (path !== undefined) { paths.add(path); }
@@ -65,6 +65,10 @@ export class RenderSiteTracker extends SourceTracker {
   }
 
   protected set(path: string, source: string): void {
+    if (source.length > MAX_TRACKED_BYTES) {
+      this.remove(path);
+      return;
+    }
     if (this.index.update(path, source)) { this.changed.fire(); }
   }
 

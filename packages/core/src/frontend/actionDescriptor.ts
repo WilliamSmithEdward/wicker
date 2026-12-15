@@ -34,10 +34,13 @@ export interface ActionDescriptor {
 }
 
 /** Events Stimulus attaches by default, keyed by the element they appear on. */
-export const DEFAULT_EVENTS: Readonly<Record<string, string>> = {
-  a: 'click', button: 'click', details: 'toggle', form: 'submit',
-  input: 'input', select: 'change', textarea: 'input',
-};
+export const DEFAULT_EVENTS: Readonly<Record<string, string>> = Object.assign(
+  Object.create(null) as Record<string, string>,
+  {
+    a: 'click', button: 'click', details: 'toggle', form: 'submit',
+    input: 'input', select: 'change', textarea: 'input',
+  },
+);
 
 /** Commonly bound DOM events, offered for completion only. */
 export const COMMON_EVENTS: readonly string[] = [

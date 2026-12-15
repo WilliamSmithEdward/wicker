@@ -4,7 +4,7 @@ import { anonymousComponentProps, classToProjectPaths, componentClassSource, com
   type ComponentProp, type ComponentReference, type OffsetRange, type TwigComponent } from '@wicker/core';
 
 import type { ProjectSession, SessionManager } from './session.js';
-import { MAX_ANALYZED_BYTES, readSourceText } from './frontendProject.js';
+import { readDocumentText, readSourceText } from './frontendProject.js';
 import { rangeInSource, rangeOf } from './ranges.js';
 
 interface Source { readonly uri: vscode.Uri; readonly text: string; readonly path: string }
@@ -13,10 +13,11 @@ interface PropSource extends Source { readonly props: readonly ComponentProp[]; 
 export class TwigComponentProvider implements vscode.CompletionItemProvider, vscode.DefinitionProvider, vscode.HoverProvider {
   constructor(private readonly sessions: SessionManager) {}
 
-  async provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): Promise<vscode.CompletionItem[] | undefined> {
+  async provideCompletionItems(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<vscode.CompletionItem[] | undefined> {
+    if (token?.isCancellationRequested) { return undefined; }
     const session = this.sessions.sessionFor(document);
-    const text = document.getText();
-    if (!session || text.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const text = session === undefined ? undefined : readDocumentText(document);
+    if (!session || text === undefined) { return undefined; }
     const reference = componentReferenceAt(text, document.offsetAt(position));
     if (!reference) { return undefined; }
     const range = rangeOf(document, reference.range);
@@ -32,8 +33,8 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
     const component = session.components.components.find((entry) => entry.name === reference.name);
     if (!component) { return undefined; }
     const version = document.version;
-    const source = await this.props(session, component);
-    if (!source || !this.current(document, version, session, component)) { return undefined; }
+    const source = await this.props(session, component, token);
+    if (!source || token?.isCancellationRequested || !this.current(document, version, session, component)) { return undefined; }
     return source.props.filter((prop) => !reference.usedProps?.includes(prop.name)).map((prop) => {
       const item = new vscode.CompletionItem(prop.name, vscode.CompletionItemKind.Property);
       item.detail = 'Wicker · Component prop';
@@ -44,9 +45,9 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
     });
   }
 
-  async provideDefinition(document: vscode.TextDocument, position: vscode.Position): Promise<vscode.LocationLink[] | undefined> {
-    const found = await this.locate(document, position);
-    if (found === undefined) { return undefined; }
+  async provideDefinition(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<vscode.LocationLink[] | undefined> {
+    const found = await this.locate(document, position, token);
+    if (found === undefined || token?.isCancellationRequested) { return undefined; }
     const { session, reference, component, version, source } = found;
     const links: vscode.LocationLink[] = [];
     if (reference.kind === 'prop') {
@@ -57,6 +58,7 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
       const template = session.lookup(component.template);
       if (template && this.sessions.owns(session, template.projectPath)) {
         const stat = await session.fileSystem.stat(joinProjectPath(session.project.root, template.projectPath));
+        if (token?.isCancellationRequested) { return undefined; }
         if (stat?.type === 'file') {
           const zero = new vscode.Range(0, 0, 0, 0);
           links.push({ originSelectionRange: rangeOf(document, reference.range),
@@ -67,9 +69,9 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
     return this.current(document, version, session, component) ? links : undefined;
   }
 
-  async provideHover(document: vscode.TextDocument, position: vscode.Position): Promise<vscode.Hover | undefined> {
-    const found = await this.locate(document, position);
-    if (found === undefined) { return undefined; }
+  async provideHover(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<vscode.Hover | undefined> {
+    const found = await this.locate(document, position, token);
+    if (found === undefined || token?.isCancellationRequested) { return undefined; }
     const { session, reference, component, version, source } = found;
     const prop = source?.props.find((entry) => entry.name === reference.prop);
     if (!this.current(document, version, session, component) || (reference.kind === 'prop' && !prop)) { return undefined; }
@@ -86,17 +88,18 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
    * document version they were read at, so the answer can be dropped if the
    * text or the index moved on while the props were being read.
    */
-  private async locate(document: vscode.TextDocument, position: vscode.Position): Promise<{
+  private async locate(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<{
     session: ProjectSession; reference: ComponentReference; component: TwigComponent; version: number; source: PropSource | undefined;
   } | undefined> {
+    if (token?.isCancellationRequested) { return undefined; }
     const session = this.sessions.sessionFor(document);
-    const text = document.getText();
-    if (!session || text.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const text = session === undefined ? undefined : readDocumentText(document);
+    if (!session || text === undefined) { return undefined; }
     const reference = componentReferenceAt(text, document.offsetAt(position));
     const component = session.components.components.find((entry) => entry.name === reference?.name);
     if (!reference || !component) { return undefined; }
     const version = document.version;
-    return { session, reference, component, version, source: await this.props(session, component) };
+    return { session, reference, component, version, source: await this.props(session, component, token) };
   }
 
   private current(document: vscode.TextDocument, version: number, session: ProjectSession, component: TwigComponent): boolean {
@@ -115,7 +118,8 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
     return template ? this.source(session, template.projectPath) : undefined;
   }
 
-  private async props(session: ProjectSession, component: TwigComponent): Promise<PropSource | undefined> {
+  private async props(session: ProjectSession, component: TwigComponent, token?: vscode.CancellationToken): Promise<PropSource | undefined> {
+    if (token?.isCancellationRequested) { return undefined; }
     if (!component.className) {
       const source = await this.template(session, component);
       return source ? { ...source, range: { start: 0, end: 0 }, props: anonymousComponentProps(source.text) } : undefined;
@@ -123,6 +127,7 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
     const manifest = session.components.manifest;
     if (!manifest) { return undefined; }
     for (const path of classToProjectPaths(manifest, component.className)) {
+      if (token?.isCancellationRequested) { return undefined; }
       const source = await this.source(session, path);
       if (!source) { continue; }
       const declaration = componentClassSource(source.text, component.className);

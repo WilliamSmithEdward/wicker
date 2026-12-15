@@ -80,7 +80,9 @@ export function parseTwigConfig(raw: string): TwigConfig {
       fileNamePatterns.push(pattern);
     }
 
-    entries.push(...readPaths(twig['paths']));
+    for (const entry of readPaths(twig['paths'])) {
+      entries.push(entry);
+    }
   }
 
   return { entries, fileNamePatterns };
@@ -162,10 +164,11 @@ function resolveConfiguredPath(
     return undefined;
   }
 
-  const projectDirPattern = /^%kernel\.project_dir%\/?/;
+  const projectDirPattern = /^%kernel\.project_dir%[\\/]*/;
   if (projectDirPattern.test(value)) {
     value = value.replace(projectDirPattern, bindings.projectDir);
-  } else if (value.includes('%')) {
+  }
+  if (value.includes('%')) {
     // Some other container parameter; not resolvable without the container.
     return undefined;
   }

@@ -1,7 +1,7 @@
 import { stimulusDeclarationRanges, stimulusIdentifier, stimulusSource } from '@wicker/core';
 import * as vscode from 'vscode';
 
-import { MAX_ANALYZED_BYTES } from './frontendProject.js';
+import { readDocumentText } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
 import { rangeOf } from './ranges.js';
 import type { SessionManager } from './session.js';
@@ -29,16 +29,20 @@ export class StimulusMemberDecorator implements vscode.Disposable {
     rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed,
   });
 
+  private disposed = false;
+
   constructor(private readonly sessions: SessionManager) {}
 
   /** Repaints every visible editor. Cheap enough: only controllers are parsed. */
   refresh(editors: readonly vscode.TextEditor[] = vscode.window.visibleTextEditors): void {
+    if (this.disposed) { return; }
     for (const editor of editors) {
       editor.setDecorations(this.decoration, this.rangesFor(editor.document));
     }
   }
 
   dispose(): void {
+    this.disposed = true;
     this.decoration.dispose();
   }
 
@@ -50,7 +54,7 @@ export class StimulusMemberDecorator implements vscode.Disposable {
    * everything else rather than leaving stray colour behind.
    */
   private rangesFor(document: vscode.TextDocument): vscode.Range[] {
-    if (document.uri.scheme !== 'file' || !/\.[jt]s$/.test(document.uri.path)) {
+    if (!/\.[jt]s$/.test(document.uri.path)) {
       return [];
     }
     const session = this.sessions.sessionFor(document);
@@ -59,8 +63,8 @@ export class StimulusMemberDecorator implements vscode.Disposable {
       return [];
     }
 
-    const text = document.getText();
-    if (text.length > MAX_ANALYZED_BYTES) {
+    const text = readDocumentText(document);
+    if (text === undefined) {
       return [];
     }
     return stimulusDeclarationRanges(stimulusSource(text))

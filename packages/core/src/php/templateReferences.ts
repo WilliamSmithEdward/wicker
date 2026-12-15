@@ -118,6 +118,9 @@ export function scanTemplateReferences(source: string): TemplateReferenceScan {
   }
 
   const references: TemplateReference[] = [];
+  const brackets = buildPhpBrackets(tokens);
+  const decoratedMethods = new Map<number, string | undefined>();
+  const decoratedClasses = new Map<number, string | undefined>();
 
   let namespaceName: string | undefined;
   let depth = 0;
@@ -175,9 +178,14 @@ export function scanTemplateReferences(source: string): TemplateReferenceScan {
       }
 
       if (TYPE_KEYWORDS.has(keyword)) {
+        const prev = tokens[index - 1]?.text;
         const next = tokens[index + 1];
-        // `Foo::class` is not a declaration; a real one is followed by a name.
-        if (next?.kind === 'identifier' && tokens[index - 1]?.text !== '::') {
+        const isAnonymousClass = keyword === 'class' && (
+          prev?.toLowerCase() === 'new' ||
+          (prev?.toLowerCase() === 'readonly' && tokens[index - 2]?.text.toLowerCase() === 'new')
+        );
+        // `Foo::class` and `new class extends Base` are not named declarations.
+        if (!isAnonymousClass && next?.kind === 'identifier' && prev !== '::') {
           pendingClass =
             namespaceName === undefined ? next.text : `${namespaceName}\\${next.text}`;
           index += 1;
@@ -203,8 +211,8 @@ export function scanTemplateReferences(source: string): TemplateReferenceScan {
       if (method?.kind === 'identifier' && open?.text === '(') {
         const kind = RENDER_METHODS.get(method.text.toLowerCase());
         if (kind !== undefined) {
-          const { receiver, rangeStart } = readReceiver(tokens, index);
-          const reference = readCall(tokens, index + 2, {
+          const { receiver, rangeStart } = readReceiver(tokens, index, brackets);
+          const reference = readCall(tokens, index + 2, brackets, {
             kind,
             receiver,
             className: currentClass(),
@@ -220,7 +228,12 @@ export function scanTemplateReferences(source: string): TemplateReferenceScan {
     }
 
     if (token.kind === 'attribute-open') {
-      references.push(...readAttributes(tokens, index, namespaceName, currentClass(), currentMethod()));
+      const found = readAttributes(
+        tokens, index, brackets, namespaceName, currentClass(), currentMethod(), decoratedMethods, decoratedClasses,
+      );
+      for (const reference of found) {
+        references.push(reference);
+      }
       continue;
     }
   }
@@ -245,6 +258,7 @@ interface CallContext {
 function readReceiver(
   tokens: readonly PhpToken[],
   arrowIndex: number,
+  brackets: PhpBrackets,
 ): { receiver: string | undefined; rangeStart: number } {
   const prev = tokens[arrowIndex - 1];
   if (prev === undefined) {
@@ -259,7 +273,7 @@ function readReceiver(
   while (cursor > 0) {
     const current = tokens[cursor];
     if (current?.text === ')') {
-      const open = findMatchingBackward(tokens, cursor, '(', ')');
+      const open = brackets.backward[cursor] ?? -1;
       if (open <= 0) { break; }
       cursor = open - 1;
       continue;
@@ -277,41 +291,21 @@ function readReceiver(
   return { receiver, rangeStart: tokens[cursor]?.start ?? prev.start };
 }
 
-function findMatchingBackward(
-  tokens: readonly PhpToken[],
-  closeIndex: number,
-  open: string,
-  close: string,
-): number {
-  let depth = 0;
-  for (let index = closeIndex; index >= 0; index -= 1) {
-    const text = tokens[index]?.text ?? '';
-    if (text === close) {
-      depth += 1;
-    } else if (text === open) {
-      depth -= 1;
-      if (depth === 0) {
-        return index;
-      }
-    }
-  }
-  return -1;
-}
-
 /** Reads a call's arguments, starting at the index of its opening paren. */
 function readCall(
   tokens: readonly PhpToken[],
   openIndex: number,
+  brackets: PhpBrackets,
   context: CallContext,
 ): TemplateReference | undefined {
-  const closeIndex = findMatching(tokens, openIndex, '(', ')');
+  const closeIndex = brackets.forward[openIndex] ?? -1;
   if (closeIndex === -1) {
     return undefined;
   }
 
   const args = splitArguments(tokens, openIndex + 1, closeIndex);
   const takesBlock = context.kind === 'renderBlock' || context.kind === 'renderBlockView';
-  const read = readTemplateArguments(tokens, args, takesBlock);
+  const read = readTemplateArguments(tokens, args, brackets, takesBlock);
   if (read === undefined) {
     return undefined;
   }
@@ -345,6 +339,7 @@ function readCall(
 function readTemplateArguments(
   tokens: readonly PhpToken[],
   args: readonly Argument[],
+  brackets: PhpBrackets,
   takesBlock: boolean,
 ): { literal: PhpToken; contextInfo: ContextInfo; blockName?: string } | undefined {
   const templateArg = selectArgument(args, 0, TEMPLATE_ARGUMENT_NAMES);
@@ -368,7 +363,7 @@ function readTemplateArguments(
   const contextInfo =
     contextArg === undefined
       ? { keys: [], dynamic: false }
-      : readContextKeys(tokens, contextArg.start, contextArg.end);
+      : readContextKeys(tokens, contextArg.start, contextArg.end, brackets);
   return { literal, contextInfo, ...(blockName === undefined ? {} : { blockName }) };
 }
 
@@ -380,11 +375,14 @@ function readTemplateArguments(
 function readAttributes(
   tokens: readonly PhpToken[],
   openIndex: number,
+  brackets: PhpBrackets,
   namespaceName: string | undefined,
   className: string | undefined,
   methodName: string | undefined,
+  decoratedMethods: Map<number, string | undefined>,
+  decoratedClasses: Map<number, string | undefined>,
 ): TemplateReference[] {
-  const closeIndex = findMatching(tokens, openIndex, '[', ']');
+  const closeIndex = brackets.forward[openIndex] ?? -1;
   if (closeIndex === -1) {
     return [];
   }
@@ -409,7 +407,7 @@ function readAttributes(
     if (tokens[parenIndex]?.text !== '(') {
       continue;
     }
-    const argsClose = findMatching(tokens, parenIndex, '(', ')');
+    const argsClose = brackets.forward[parenIndex] ?? -1;
     if (argsClose === -1 || argsClose >= segment.end) {
       continue;
     }
@@ -420,7 +418,7 @@ function readAttributes(
       : { start: tokens[segment.start]?.start ?? 0, end: tokens[argsClose]?.end ?? 0 };
 
     if (isTemplate) {
-      const read = readTemplateArguments(tokens, args, false);
+      const read = readTemplateArguments(tokens, args, brackets, false);
       if (read === undefined) {
         continue;
       }
@@ -436,7 +434,7 @@ function readAttributes(
         className,
         // An attribute is written above the method it decorates, so that method
         // has not been entered yet. Look ahead for it instead.
-        methodName: findDecoratedMethod(tokens, closeIndex + 1) ?? methodName,
+        methodName: findDecoratedMethod(tokens, closeIndex + 1, brackets, decoratedMethods) ?? methodName,
       });
     } else {
       // AsTwigComponent / AsLiveComponent take `(?string $name = null, string|FromMethod|null $template = null, ...)`.
@@ -453,7 +451,7 @@ function readAttributes(
         contextKeys: [],
         contextIsDynamic: false,
         receiver: undefined,
-        className: findDecoratedClass(tokens, closeIndex + 1, namespaceName) ?? className,
+        className: findDecoratedClass(tokens, closeIndex + 1, namespaceName, brackets, decoratedClasses) ?? className,
         methodName: undefined,
       });
     }
@@ -467,17 +465,29 @@ function findDecoratedClass(
   tokens: readonly PhpToken[],
   start: number,
   namespaceName: string | undefined,
+  brackets: PhpBrackets,
+  memo: Map<number, string | undefined>,
 ): string | undefined {
+  if (memo.has(start)) {
+    return memo.get(start);
+  }
+  const visited: number[] = [start];
+  let resolved: string | undefined;
   for (let index = start; index < tokens.length; index += 1) {
+    if (memo.has(index)) {
+      resolved = memo.get(index);
+      break;
+    }
     const token = tokens[index];
     if (token === undefined) {
-      return undefined;
+      break;
     }
     if (token.kind === 'attribute-open') {
-      const close = findMatching(tokens, index, '[', ']');
+      const close = brackets.forward[index] ?? -1;
       if (close === -1) {
-        return undefined;
+        break;
       }
+      visited.push(close + 1);
       index = close;
       continue;
     }
@@ -488,14 +498,18 @@ function findDecoratedClass(
       }
       if (keyword === 'class') {
         const name = tokens[index + 1];
-        if (name?.kind !== 'identifier') { return undefined; }
-        return namespaceName === undefined ? name.text : `${namespaceName}\\${name.text}`;
+        if (name?.kind === 'identifier') {
+          resolved = namespaceName === undefined ? name.text : `${namespaceName}\\${name.text}`;
+        }
       }
-      return undefined;
+      break;
     }
-    return undefined;
+    break;
   }
-  return undefined;
+  for (const position of visited) {
+    memo.set(position, resolved);
+  }
+  return resolved;
 }
 
 /** Modifiers that may sit between an attribute and the `function` it decorates. */
@@ -516,18 +530,33 @@ const METHOD_MODIFIERS: ReadonlySet<string> = new Set([
  * Returns undefined when the attribute decorates something that is not a
  * method, such as a class or a property, so those do not borrow a name.
  */
-function findDecoratedMethod(tokens: readonly PhpToken[], start: number): string | undefined {
+function findDecoratedMethod(
+  tokens: readonly PhpToken[],
+  start: number,
+  brackets: PhpBrackets,
+  memo: Map<number, string | undefined>,
+): string | undefined {
+  if (memo.has(start)) {
+    return memo.get(start);
+  }
+  const visited: number[] = [start];
+  let resolved: string | undefined;
   for (let index = start; index < tokens.length; index += 1) {
+    if (memo.has(index)) {
+      resolved = memo.get(index);
+      break;
+    }
     const token = tokens[index];
     if (token === undefined) {
-      return undefined;
+      break;
     }
 
     if (token.kind === 'attribute-open') {
-      const close = findMatching(tokens, index, '[', ']');
+      const close = brackets.forward[index] ?? -1;
       if (close === -1) {
-        return undefined;
+        break;
       }
+      visited.push(close + 1);
       index = close;
       continue;
     }
@@ -539,14 +568,17 @@ function findDecoratedMethod(tokens: readonly PhpToken[], start: number): string
       }
       if (keyword === 'function') {
         const name = tokens[index + 1];
-        return name?.kind === 'identifier' ? name.text : undefined;
+        resolved = name?.kind === 'identifier' ? name.text : undefined;
       }
-      return undefined;
+      break;
     }
 
-    return undefined;
+    break;
   }
-  return undefined;
+  for (const position of visited) {
+    memo.set(position, resolved);
+  }
+  return resolved;
 }
 
 interface Argument {
@@ -579,10 +611,10 @@ function splitArguments(
 
   for (let index = start; index < end; index += 1) {
     const text = tokens[index]?.text ?? '';
-    if (text === '(' || text === '[' || text === '{') {
+    if (text === '(' || text === '[' || text === '{' || text === '#[') {
       depth += 1;
     } else if (text === ')' || text === ']' || text === '}') {
-      depth -= 1;
+      depth = Math.max(0, depth - 1);
     } else if (text === ',' && depth === 0) {
       push(index);
     }
@@ -661,9 +693,10 @@ function readContextKeys(
   tokens: readonly PhpToken[],
   start: number,
   end: number,
+  brackets: PhpBrackets,
 ): ContextInfo {
   const open = tokens[start];
-  if (open?.text !== '[' || findMatching(tokens, start, '[', ']') !== end - 1) {
+  if (open?.text !== '[' || (brackets.forward[start] ?? -1) !== end - 1) {
     // Not a literal array: `$params`, `array(...)`, a method call, anything.
     return { keys: [], dynamic: true };
   }
@@ -722,27 +755,36 @@ function readQualifiedName(
   return { text, nextIndex: index };
 }
 
-/** Index of the bracket closing the one at `openIndex`, or -1. */
-function findMatching(
-  tokens: readonly PhpToken[],
-  openIndex: number,
-  open: string,
-  close: string,
-): number {
-  let depth = 0;
+interface PhpBrackets {
+  readonly forward: Int32Array;
+  readonly backward: Int32Array;
+}
 
-  for (let index = openIndex; index < tokens.length; index += 1) {
+/** Precomputes matching `(`, `[`, `#[`, `{` bracket pairs in strictly O(N). */
+function buildPhpBrackets(tokens: readonly PhpToken[]): PhpBrackets {
+  const forward = new Int32Array(tokens.length).fill(-1);
+  const backward = new Int32Array(tokens.length).fill(-1);
+  const parens: number[] = [];
+  const squares: number[] = [];
+  const braces: number[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
     const text = tokens[index]?.text ?? '';
-    // `#[` opens an attribute and is closed by `]`, so it counts as a square
-    // bracket here even though the lexer keeps it as its own token.
-    if (text === open || (open === '[' && text === '#[')) {
-      depth += 1;
-    } else if (text === close) {
-      depth -= 1;
-      if (depth === 0) {
-        return index;
-      }
+    if (text === '(') {
+      parens.push(index);
+    } else if (text === ')') {
+      const open = parens.pop();
+      if (open !== undefined) { forward[open] = index; backward[index] = open; }
+    } else if (text === '[' || text === '#[') {
+      squares.push(index);
+    } else if (text === ']') {
+      const open = squares.pop();
+      if (open !== undefined) { forward[open] = index; backward[index] = open; }
+    } else if (text === '{') {
+      braces.push(index);
+    } else if (text === '}') {
+      const open = braces.pop();
+      if (open !== undefined) { forward[open] = index; backward[index] = open; }
     }
   }
-  return -1;
+  return { forward, backward };
 }

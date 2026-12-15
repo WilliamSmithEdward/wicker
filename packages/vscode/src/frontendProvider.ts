@@ -5,9 +5,9 @@ import { ACTION_OPTIONS, COMMON_EVENTS, EVENT_TARGETS, KEY_FILTERS,
   type FrontendReference, type OffsetRange, type ResponseField, type StimulusMember, type StimulusValue,
   type SymfonyRoute } from '@wicker/core';
 import { basename, enginePathOf } from './paths.js';
-import { rangeInSource, rangeOf } from './ranges.js';
+import { LineIndex, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
-import { MAX_ANALYZED_BYTES, fetchValuesOf, frontendIndex, generatedAliasPath, readSourceText, resolveSpecifier, routeAction, routeConsumers, scanOf, stimulusMemberName } from './frontendProject.js';
+import { fetchValuesOf, frontendIndex, generatedAliasPath, readDocumentText, readSourceText, resolveSpecifier, routeAction, routeConsumers, scanOf, stimulusMemberName } from './frontendProject.js';
 import { OutletQueries } from './outletQueries.js';
 import type { FrontendTarget as Target, FrontendCandidate as Candidate, FrontendQuery as Query } from './frontendQueries.js';
 
@@ -15,8 +15,10 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
   private readonly outlets: OutletQueries;
   constructor(private readonly sessions: SessionManager) { this.outlets = new OutletQueries(sessions); }
 
-  async provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): Promise<vscode.CompletionItem[] | undefined> {
+  async provideCompletionItems(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<vscode.CompletionItem[] | undefined> {
+    if (token?.isCancellationRequested) { return undefined; }
     const query = await this.query(document, position);
+    if (token?.isCancellationRequested) { return undefined; }
     return query && [...new Map(query.candidates.map((candidate) => [candidate.name, candidate])).values()].map((candidate) => {
       const item = new vscode.CompletionItem(candidate.name, candidate.kind);
       item.range = rangeOf(document, query.range);
@@ -25,16 +27,17 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
       return item;
     });
   }
-  provideDefinition(document: vscode.TextDocument, position: vscode.Position): Promise<vscode.LocationLink[] | undefined> {
-    return this.answer(document, position, async (session, query) => {
+  provideDefinition(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<vscode.LocationLink[] | undefined> {
+    return this.answer(document, position, token, async (session, query) => {
       // An empty path marks a candidate that exists only to be completed: an
       // event name or an action option is Stimulus vocabulary, not a project
       // symbol, so there is nowhere to go.
       const matches = [...query.candidates.filter((candidate) => candidate.name === query.name && candidate.projectPath !== ''),
         ...query.targets ?? []];
       const links: vscode.LocationLink[] = [];
-      const sourceCache = new Map<string, string | undefined>();
+      const lineCache = new Map<string, LineIndex | undefined>();
       for (const target of matches) {
+        if (token?.isCancellationRequested) { return undefined; }
         const uri = session.uriOf(target.projectPath);
         if (!this.sessions.owns(session, target.projectPath)) { continue; }
         // File-level links (assets, stylesheets, Stimulus controllers, templates)
@@ -47,24 +50,26 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
             targetRange: zero, targetSelectionRange: zero });
           continue;
         }
-        let text: string | undefined;
-        if (sourceCache.has(target.projectPath)) {
-          text = sourceCache.get(target.projectPath);
+        let lineIndex: LineIndex | undefined;
+        if (lineCache.has(target.projectPath)) {
+          lineIndex = lineCache.get(target.projectPath);
         } else {
-          text = await readSourceText(session, target.projectPath);
-          sourceCache.set(target.projectPath, text);
+          const text = await readSourceText(session, target.projectPath);
+          lineIndex = text === undefined ? undefined : new LineIndex(text);
+          lineCache.set(target.projectPath, lineIndex);
         }
-        if (text === undefined) { continue; }
-        const targetRange = rangeInSource(text, target.range);
+        if (lineIndex === undefined) { continue; }
+        const targetRange = lineIndex.rangeOf(target.range);
         links.push({ originSelectionRange: rangeOf(document, query.range), targetUri: uri,
           targetRange, targetSelectionRange: targetRange });
       }
       return links;
     });
   }
-  async provideHover(document: vscode.TextDocument, position: vscode.Position): Promise<vscode.Hover | undefined> {
+  async provideHover(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<vscode.Hover | undefined> {
+    if (token?.isCancellationRequested) { return undefined; }
     const query = await this.query(document, position);
-    if (!query) { return undefined; }
+    if (!query || token?.isCancellationRequested) { return undefined; }
     const candidates = query.candidates.filter((candidate) => candidate.name === query.name);
     if (!candidates.length && !query.routes?.length && !query.documentation) { return undefined; }
     const content = new vscode.MarkdownString();
@@ -73,7 +78,8 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     const explanation = query.documentation ?? candidates.find((candidate) => candidate.documentation)?.documentation;
     if (explanation) { content.appendMarkdown(`${content.value ? '\n\n' : ''}${outletDocumentation(explanation).value}`); }
     if (query.routes?.length) {
-      const session = this.sessions.sessionFor(document)!;
+      const session = this.sessions.sessionFor(document);
+      if (session === undefined) { return undefined; }
       for (const route of query.routes) {
         const action = routeAction(this.sessions, session, route)?.action;
         if (action?.fields.length) { content.appendText(`\n\nJSON fields: ${action.fields.map((field) => field.name).join(', ')}`); }
@@ -89,26 +95,28 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     }
     return new vscode.Hover(content, rangeOf(document, query.range));
   }
-  provideReferences(document: vscode.TextDocument, position: vscode.Position, context: vscode.ReferenceContext): Promise<vscode.Location[] | undefined> {
-    return this.answer(document, position, async (session, query) => {
+  provideReferences(document: vscode.TextDocument, position: vscode.Position, context: vscode.ReferenceContext, token?: vscode.CancellationToken): Promise<vscode.Location[] | undefined> {
+    return this.answer(document, position, token, async (session, query) => {
       if (!query.routes?.length && !query.outlet) { return undefined; }
       const targets: Target[] = query.outlet ? this.outlets.references(session, query.outlet)
         : query.routes!.flatMap((route) => routeConsumers(this.sessions, session, route).map((use) => ({ ...use, label: '' })));
       if (context.includeDeclaration) { targets.push(...query.declarations ?? query.candidates.filter((candidate) => candidate.name === query.name)); }
       const locations = new Map<string, vscode.Location>();
-      const sourceCache = new Map<string, string | undefined>();
+      const lineCache = new Map<string, LineIndex | undefined>();
       for (const target of targets) {
+        if (token?.isCancellationRequested) { return undefined; }
         if (!this.sessions.owns(session, target.projectPath)) { continue; }
-        let text: string | undefined;
-        if (sourceCache.has(target.projectPath)) {
-          text = sourceCache.get(target.projectPath);
+        let lineIndex: LineIndex | undefined;
+        if (lineCache.has(target.projectPath)) {
+          lineIndex = lineCache.get(target.projectPath);
         } else {
-          text = await readSourceText(session, target.projectPath);
-          sourceCache.set(target.projectPath, text);
+          const text = await readSourceText(session, target.projectPath);
+          lineIndex = text === undefined ? undefined : new LineIndex(text);
+          lineCache.set(target.projectPath, lineIndex);
         }
-        if (text === undefined) { continue; }
+        if (lineIndex === undefined) { continue; }
         const uri = session.uriOf(target.projectPath);
-        const location = new vscode.Location(uri, rangeInSource(text, target.range));
+        const location = new vscode.Location(uri, lineIndex.rangeOf(target.range));
         locations.set(`${uri.toString()}:${target.range.start}`, location);
       }
       return [...locations.values()];
@@ -121,22 +129,24 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
    * opening a file can reindex, and a stale answer would point into text that
    * is no longer there.
    */
-  private async answer<T>(document: vscode.TextDocument, position: vscode.Position,
+  private async answer<T>(document: vscode.TextDocument, position: vscode.Position, token: vscode.CancellationToken | undefined,
     read: (session: ProjectSession, query: Query) => Promise<T | undefined>): Promise<T | undefined> {
+    if (token?.isCancellationRequested) { return undefined; }
     const session = this.sessions.sessionFor(document), version = document.version;
     if (!session) { return undefined; }
     const query = await this.query(document, position);
-    if (!query) { return undefined; }
+    if (!query || token?.isCancellationRequested) { return undefined; }
     const result = await read(session, query);
-    return this.sessions.sessionFor(document) === session && document.version === version ? result : undefined;
+    return !token?.isCancellationRequested && this.sessions.sessionFor(document) === session && document.version === version ? result : undefined;
   }
 
   private async query(document: vscode.TextDocument, position: vscode.Position): Promise<Query | undefined> {
     const session = this.sessions.sessionFor(document);
     const path = session?.relativePathOf(enginePathOf(document.uri));
     if (!session || !path) { return undefined; }
-    const version = document.version, offset = document.offsetAt(position), source = document.getText();
-    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const source = readDocumentText(document);
+    if (source === undefined) { return undefined; }
+    const version = document.version, offset = document.offsetAt(position);
     const twig = path.endsWith('.twig');
     const scan = scanOf(session, path, source, twig);
     const refs = scan.references.filter((ref) => offset >= ref.range.start && offset <= ref.range.end ||

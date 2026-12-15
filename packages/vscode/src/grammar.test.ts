@@ -32,11 +32,29 @@ const HTML_STUB: textmate.IRawGrammar = {
       contentName: 'source.js',
       patterns: [{ match: '\\bvar\\b', name: 'storage.type.js' }],
     },
-    // Modelled as begin/end, not a single match, because that is what the real
-    // HTML grammar does and it is the difference that decides whether an
-    // injection can reach inside the attribute value at all.
-    { begin: '"', end: '"', name: 'string.quoted.double.html' },
-    { match: '</?[a-zA-Z][a-zA-Z0-9-]*', name: 'entity.name.tag.html' },
+    {
+      begin: '(<)(style)(>)',
+      end: '(</)(style)(>)',
+      contentName: 'source.css',
+      patterns: [{ begin: '"', end: '"', name: 'string.quoted.double.css' }],
+    },
+    // Model HTML opening tags as begin/end meta.tag rules just like VS Code's
+    // built-in html.tmLanguage.json so tag-level Twig injection is verified.
+    {
+      begin: '(<)([a-zA-Z][a-zA-Z0-9:-]*)',
+      end: '(/?>)',
+      name: 'meta.tag.structure.start.html',
+      beginCaptures: {
+        '1': { name: 'punctuation.definition.tag.begin.html' },
+        '2': { name: 'entity.name.tag.html' },
+      },
+      endCaptures: { '1': { name: 'punctuation.definition.tag.end.html' } },
+      patterns: [
+        { begin: '"', end: '"', name: 'string.quoted.double.html' },
+        { match: '\\b[a-zA-Z_-]+(?==)', name: 'entity.other.attribute-name.html' },
+      ],
+    },
+    { match: '</[a-zA-Z][a-zA-Z0-9:-]*>', name: 'entity.name.tag.html' },
   ],
 } as unknown as textmate.IRawGrammar;
 
@@ -203,14 +221,14 @@ describe('comments', () => {
 
 describe('HTML alongside Twig', () => {
   it('hands markup to the HTML grammar', () => {
-    const scopes = scopesOf('<h1>Tasks</h1>', '<h1');
+    const scopes = scopesOf('<h1>Tasks</h1>', 'h1');
     expect(hasScope(scopes, 'entity.name.tag.html')).toBe(true);
   });
 
   it('keeps Twig highlighted when it sits inside markup', () => {
     const line = '<h1>{{ title }}</h1>';
     expect(hasScope(scopesOf(line, 'title'), 'variable.other.twig')).toBe(true);
-    expect(hasScope(scopesOf(line, '<h1'), 'entity.name.tag.html')).toBe(true);
+    expect(hasScope(scopesOf(line, 'h1'), 'entity.name.tag.html')).toBe(true);
   });
 });
 
@@ -292,5 +310,82 @@ describe('verbatim', () => {
     const variableToken = inside.find((token) => token.text.includes('notATwigVariable'));
     expect(variableToken).toBeDefined();
     expect(hasScope((variableToken as Token).scopes, 'variable.other.twig')).toBe(false);
+  });
+
+  it('suppresses Twig inside attributes, scripts, styles, and ~ modifiers within verbatim', () => {
+    const lines = [
+      '{%~ verbatim ~%}',
+      '<div title="{{ notTwig }}">{#</div>',
+      '<div title="{#">',
+      '<script>var x = {{ notTwig }};</script>',
+      '{%~ endverbatim ~%}',
+      '{{ liveAfter }}',
+    ];
+    let state = textmate.INITIAL;
+    const perLine: Token[][] = [];
+    for (const line of lines) {
+      const result = grammar.tokenizeLine(line, state);
+      state = result.ruleStack;
+      perLine.push(result.tokens.map((t) => ({ text: line.slice(t.startIndex, t.endIndex), scopes: t.scopes })));
+    }
+    const attrTok = perLine[1]!.find((t) => t.text.includes('notTwig'));
+    expect(hasScope(attrTok!.scopes, 'variable.other.twig')).toBe(false);
+    const scriptTok = perLine[3]!.find((t) => t.text.includes('notTwig'));
+    expect(hasScope(scriptTok!.scopes, 'variable.other.twig')).toBe(false);
+    const liveTok = perLine[5]!.find((t) => t.text.includes('liveAfter'));
+    expect(hasScope(liveTok!.scopes, 'variable.other.twig')).toBe(true);
+  });
+
+  it('does not self-inject into Twig strings, highlights Twig inside HTML opening tags, and handles nested braces and word operators', () => {
+    // Self-injection guard: Twig strings holding `{#` or `{{` stay strings.
+    const commentInString = "{% if str starts with '{#' %}{{ after }}";
+    expect(hasScope(scopesOf(commentInString, 'after'), 'variable.other.twig')).toBe(true);
+    expect(hasScope(scopesOf(commentInString, 'after'), 'comment.block.twig')).toBe(false);
+
+    // Twig inside HTML opening tags (Stimulus helpers and conditional attributes).
+    const htmlTagHelper = "<div {{ stimulus_controller('search') }}></div>";
+    expect(hasScope(scopesOf(htmlTagHelper, 'stimulus_controller'), 'support.function.twig')).toBe(true);
+    const htmlTagIf = '<div {% if count > 0 %}class="active"{% endif %}></div>';
+    expect(hasScope(scopesOf(htmlTagIf, 'if'), 'keyword.control.twig')).toBe(true);
+    expect(hasScope(scopesOf(htmlTagIf, 'active'), 'string.quoted.double.html')).toBe(true);
+
+    // Nested hashes do not close `{{ ... }}` or `"#{...}"` early.
+    expect(hasScope(scopesOf('{{ {a: {b: 1}}|json_encode }}', 'json_encode'), 'support.function.filter.twig')).toBe(true);
+    expect(hasScope(scopesOf('{{ "#{ {a: 1}|length }" }}', 'length'), 'support.function.filter.twig')).toBe(true);
+
+    // Word operators before parentheses stay operators, while `is_granted()` stays a function.
+    expect(hasScope(scopesOf('{% if not (a or b) and (c or d) %}', 'not'), 'keyword.operator.twig')).toBe(true);
+    expect(hasScope(scopesOf('{% if not (a or b) and (c or d) %}', 'and'), 'keyword.operator.twig')).toBe(true);
+    expect(hasScope(scopesOf("{{ is_granted('ROLE_USER') }}", 'is_granted'), 'support.function.twig')).toBe(true);
+  });
+
+  it('keeps language-configuration indentation and folding rules linear and accurate', async () => {
+    const config = JSON.parse(
+      await readFile(path.resolve(__dirname, '../language-configuration.json'), 'utf8'),
+    ) as {
+      folding: { markers: { start: string; end: string } };
+      indentationRules: { increaseIndentPattern: string; decreaseIndentPattern: string };
+    };
+    const inc = new RegExp(config.indentationRules.increaseIndentPattern);
+    const dec = new RegExp(config.indentationRules.decreaseIndentPattern);
+    const foldStart = new RegExp(config.folding.markers.start);
+
+    expect(inc.test('  <twig:Alert>')).toBe(true);
+    expect(dec.test('  </twig:Alert>')).toBe(true);
+    expect(inc.test('  <input type="text">')).toBe(false);
+    expect(inc.test('  {% form_theme form "a.html.twig" %}')).toBe(false);
+    expect(inc.test('  {% set x = 1 %}')).toBe(false);
+    expect(inc.test('  {% set body %}')).toBe(true);
+    expect(inc.test('  {%~ if ok ~%}')).toBe(true);
+    expect(dec.test('  {%~ endif ~%}')).toBe(true);
+
+    expect(foldStart.test('  {% set x = 1 %}')).toBe(false);
+    expect(foldStart.test('  {% types { a: "int" } %}')).toBe(false);
+    expect(foldStart.test('  {% block a %}{% if b %}{% endif %}')).toBe(true);
+
+    // ReDoS guard: 60 KB adversarial line completes in milliseconds.
+    const started = performance.now();
+    expect(inc.test('<a '.repeat(20_000))).toBe(false);
+    expect(performance.now() - started).toBeLessThan(50);
   });
 });

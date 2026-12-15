@@ -110,6 +110,7 @@ describe('parseTemplateName', () => {
   describe('rejects', () => {
     it.each([
       ['', 'empty'],
+      ['foo\0bar.html.twig', 'null-byte'],
       ['@', 'namespace-without-path'],
       ['@Maker', 'namespace-without-path'],
       ['@Maker/', 'namespace-without-path'],

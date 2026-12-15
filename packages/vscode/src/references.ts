@@ -5,7 +5,7 @@ import {
   scanTwigTemplateReferences,
   type OffsetRange,
 } from '@wicker/core';
-import { MAX_ANALYZED_BYTES } from './frontendProject.js';
+import { readDocumentText } from './frontendProject.js';
 import { rangeOf } from './ranges.js';
 
 /** A template reference found in a document, in editor coordinates. */
@@ -113,8 +113,8 @@ function scanDocument(document: vscode.TextDocument): readonly DocumentTemplateR
   if (origin === undefined) {
     return [];
   }
-  const text = document.getText();
-  if (text.length > MAX_ANALYZED_BYTES) {
+  const text = readDocumentText(document);
+  if (text === undefined) {
     return [];
   }
   const toRange = (range: OffsetRange): vscode.Range => rangeOf(document, range);

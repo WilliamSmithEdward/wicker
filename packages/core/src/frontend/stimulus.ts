@@ -50,6 +50,7 @@ export interface StimulusSource {
   readonly classes: readonly StimulusMember[];
   /** Events the controller emits through `this.dispatch(...)`. */
   readonly dispatches: readonly StimulusDispatch[];
+  readonly valuesRange?: OffsetRange;
   readonly outletsRange?: OffsetRange;
   readonly outletCallbacks: readonly StimulusMember[];
   /** Methods Stimulus calls by name: xValueChanged, xTargetConnected and the like. */
@@ -135,8 +136,12 @@ export function stimulusSource(source: string): StimulusSource {
   // so an object type inside `<...>` is never mistaken for the class body.
   let cursor = klass + 1;
   let superClass: string | undefined;
+  let headerAngleUnclosed = false;
   if (tokens[cursor]?.kind === 'name' && !['extends', 'implements'].includes(tokens[cursor]!.text)) { cursor++; }
-  cursor = skipAngleBrackets(tokens, cursor, tokens.length);
+  if (tokens[cursor]?.text === '<') {
+    const next = skipAngleBrackets(tokens, cursor, tokens.length);
+    if (next > cursor) { cursor = next; } else { headerAngleUnclosed = true; }
+  }
   while (cursor < tokens.length && tokens[cursor]?.text !== '{') {
     const text = tokens[cursor]!.text;
     if (text === 'extends' && tokens[cursor + 1]?.kind === 'name') {
@@ -145,8 +150,12 @@ export function stimulusSource(source: string): StimulusSource {
       continue;
     }
     if (text === '<') {
-      const next = skipAngleBrackets(tokens, cursor, tokens.length);
-      cursor = next > cursor ? next : cursor + 1;
+      if (!headerAngleUnclosed) {
+        const next = skipAngleBrackets(tokens, cursor, tokens.length);
+        if (next > cursor) { cursor = next; continue; }
+        headerAngleUnclosed = true;
+      }
+      cursor++;
       continue;
     }
     if (text === '(' || text === '[') {
@@ -162,6 +171,7 @@ export function stimulusSource(source: string): StimulusSource {
   const outlets: StimulusMember[] = [], classes: StimulusMember[] = [], outletCallbacks: StimulusMember[] = [];
   const memberCallbacks: StimulusMember[] = [];
   const staticBodies: OffsetRange[] = [];
+  let valuesRange: OffsetRange | undefined;
   let outletsRange: OffsetRange | undefined;
   const lifecycle = new Set(['constructor', 'initialize', 'connect', 'disconnect']);
   for (let i = open + 1; i < close; i++) {
@@ -183,6 +193,7 @@ export function stimulusSource(source: string): StimulusSource {
         const kind = tokens[i + 1]!.text;
         const from = eq + 1, end = closingToken(tokens, from);
         if (end < 0) { continue; }
+        if (kind === 'values' && tokens[from]?.text === '{') { valuesRange = { start: tokens[from].end, end: tokens[end]!.start }; }
         if (kind === 'outlets' && tokens[from]?.text === '[') { outletsRange = { start: tokens[from].end, end: tokens[end]!.start }; }
         for (let j = from + 1; j < end; j++) {
           const member = tokens[j]!;
@@ -193,7 +204,8 @@ export function stimulusSource(source: string): StimulusSource {
           }
           if (kind === 'values' && ['name', 'string'].includes(member.kind) && tokens[j + 1]?.text === ':' &&
             ['{', ','].includes(tokens[j - 1]?.text ?? '')) {
-            values.push({ name: member.value ?? member.text, range: member.kind === 'string' ? stringRange(member) : member,
+            values.push({ name: member.value ?? member.text,
+              range: member.kind === 'string' ? stringRange(member) : { start: member.start, end: member.end },
               ...valueShape(source, tokens, j + 2, end) });
           }
           if (['{', '[', '('].includes(member.text)) { const nested = closingToken(tokens, j); if (nested >= 0) { j = nested; } }
@@ -208,6 +220,7 @@ export function stimulusSource(source: string): StimulusSource {
       // Return type annotations may precede a method body, including inline object types.
       if (tokens[body]?.text === ':') {
         body++;
+        let returnAngleUnclosed = false;
         while (body < close && ![';', '='].includes(tokens[body]?.text ?? '')) {
           if (tokens[body]?.text === '{') {
             const nested = closingToken(tokens, body);
@@ -219,8 +232,11 @@ export function stimulusSource(source: string): StimulusSource {
             break;
           }
           if (tokens[body]?.text === '<') {
-            const next = skipAngleBrackets(tokens, body, close);
-            if (next > body) { body = next; continue; }
+            if (!returnAngleUnclosed) {
+              const next = skipAngleBrackets(tokens, body, close);
+              if (next > body) { body = next; continue; }
+              returnAngleUnclosed = true;
+            }
           }
           if (['(', '['].includes(tokens[body]?.text ?? '')) {
             const nested = closingToken(tokens, body);
@@ -240,13 +256,14 @@ export function stimulusSource(source: string): StimulusSource {
           break;
         }
         const instance = !modifiers.some((m) => ['#', 'private', 'protected', 'static', '=', 'function'].includes(m));
-        if (instance && /(?:OutletConnected|OutletDisconnected)$/.test(t.text)) { outletCallbacks.push({ name: t.text, range: t }); }
+        const tokenRange = { start: t.start, end: t.end };
+        if (instance && /(?:OutletConnected|OutletDisconnected)$/.test(t.text)) { outletCallbacks.push({ name: t.text, range: tokenRange }); }
         if (instance && /(?:TargetConnected|TargetDisconnected|ValueChanged)$/.test(t.text)) {
-          memberCallbacks.push({ name: t.text, range: t });
+          memberCallbacks.push({ name: t.text, range: tokenRange });
         }
         if (!lifecycle.has(t.text) && !/(?:TargetConnected|TargetDisconnected|ValueChanged|OutletConnected|OutletDisconnected)$/.test(t.text) &&
           !modifiers.some((m) => ['#', 'private', 'protected', 'static', 'get', 'set', '=', 'function'].includes(m))) {
-          actions.push({ name: t.text, range: t });
+          actions.push({ name: t.text, range: tokenRange });
         }
         const end = closingToken(tokens, body);
         if (end >= 0 && modifiers.includes('static')) { staticBodies.push({ start: tokens[body]!.start, end: tokens[end]!.end }); }
@@ -258,39 +275,61 @@ export function stimulusSource(source: string): StimulusSource {
   }
   const accesses: StimulusAccess[] = [];
   const dispatches: StimulusDispatch[] = [];
+  let staticCursor = 0;
   for (let i = open + 1; i < close; i++) {
     const token = tokens[i]!;
-    if (staticBodies.some((range) => token.start >= range.start && token.end <= range.end)) { continue; }
-    // A nested ordinary function or class has its own `this`. Arrow functions
-    // retain the controller's `this` and remain useful connections.
-    if (['function', 'class'].includes(token.text)) {
+    while (staticCursor < staticBodies.length && staticBodies[staticCursor]!.end < token.end) {
+      staticCursor++;
+    }
+    if (staticCursor < staticBodies.length &&
+      token.start >= staticBodies[staticCursor]!.start && token.end <= staticBodies[staticCursor]!.end) {
+      continue;
+    }
+    // A nested ordinary function or class has its own `this`. Property accesses
+    // (`el.class`) and object keys (`{ class: 'open' }`) are not declarations.
+    const prevText = tokens[i - 1]?.text;
+    const nextText = tokens[i + 1]?.text;
+    if (
+      (token.text === 'function' || token.text === 'class') &&
+      prevText !== '.' && prevText !== '?.' &&
+      nextText !== ':'
+    ) {
       let body = i + 1;
-      while (body < close && tokens[body]?.text !== '{') { body++; }
-      const end = closingToken(tokens, body);
-      if (end >= 0) { i = end; continue; }
+      while (body < close && tokens[body]!.text !== '{' && tokens[body]!.text !== ';' && tokens[body]!.text !== '}') {
+        body++;
+      }
+      if (tokens[body]?.text === '{') {
+        const end = closingToken(tokens, body);
+        if (end >= 0) { i = end; continue; }
+      }
     }
     if (token.text !== 'this' || !['.', '?.'].includes(tokens[i + 1]?.text ?? '')) { continue; }
     const property = tokens[i + 2];
-    accesses.push(property?.kind === 'name' ? { name: property.text, range: property }
+    accesses.push(property?.kind === 'name'
+      ? { name: property.text, range: { start: property.start, end: property.end } }
       : { name: '', range: { start: tokens[i + 1]!.end, end: tokens[i + 1]!.end } });
     if (property?.text === 'dispatch' && tokens[i + 3]?.text === '(') {
       const emitted = tokens[i + 4];
       const args = closingToken(tokens, i + 3);
       if (emitted?.kind === 'string' && emitted.value !== undefined && args > 0) {
-        const options = tokens.slice(i + 5, args);
-        dispatches.push({ name: emitted.value, range: stringRange(emitted),
-          defaultPrefix: !options.some((option) => option.text === 'prefix') });
+        let hasPrefix = false;
+        for (let k = i + 5; k < args; k++) {
+          if (tokens[k]!.text === 'prefix') { hasPrefix = true; break; }
+        }
+        dispatches.push({ name: emitted.value, range: stringRange(emitted), defaultPrefix: !hasPrefix });
       }
     }
     if (property?.kind === 'name' && ['.', '?.'].includes(tokens[i + 3]?.text ?? '')) {
       const member = tokens[i + 4];
-      accesses.push({ receiver: property.text, ...(member?.kind === 'name' ? { name: member.text, range: member }
+      accesses.push({ receiver: property.text, ...(member?.kind === 'name'
+        ? { name: member.text, range: { start: member.start, end: member.end } }
         : { name: '', range: { start: tokens[i + 3]!.end, end: tokens[i + 3]!.end } }) });
     }
   }
-  return { range: tokens[klass], bodyRange: { start: tokens[open]!.start, end: tokens[close]!.end },
+  const klassToken = tokens[klass];
+  return { range: { start: klassToken.start, end: klassToken.end }, bodyRange: { start: tokens[open]!.start, end: tokens[close]!.end },
     ...(superClass === undefined ? {} : { superClass }), actions, targets, values,
-    outlets, classes, dispatches, ...(outletsRange ? { outletsRange } : {}), outletCallbacks, memberCallbacks, accesses };
+    outlets, classes, dispatches, ...(valuesRange ? { valuesRange } : {}), ...(outletsRange ? { outletsRange } : {}), outletCallbacks, memberCallbacks, accesses };
 }
 
 /** Stimulus removes namespace separators when generating outlet accessors. */

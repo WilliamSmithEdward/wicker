@@ -87,5 +87,21 @@ abstract class C {
 
     const nested = `<?php ${'namespace A { '.repeat(200)}class Deep {}${' }'.repeat(200)}`;
     expect(() => phpTypeDeclarations(nested)).not.toThrow();
+
+    const afterStub = phpTypeDeclarations(`<?php
+namespace App;
+class Broken;
+class Real { public function run(Foo $foo) {} }`);
+    expect(afterStub.map((d) => d.name)).toEqual(['App\\Real']);
+
+    const braced = phpTypeDeclarations(`<?php
+namespace App {
+  class Broken {
+    public function a(Foo $f) {}
+}
+class Real {
+  public function b(Bar $b) {}
+}`);
+    expect(braced.map((d) => d.name)).toContain('App\\Real');
   });
 });

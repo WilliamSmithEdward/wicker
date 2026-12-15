@@ -245,16 +245,23 @@ function parseTemplate(projectPath: string, source: string): TemplateRecord {
         }
       }
     }
+    let parens: Int32Array | undefined;
     for (let i = 0; i < tokens.length; i++) {
       if (tokens[i]?.value !== 'include' || tokens[i + 1]?.value !== '(' ||
           ['.', '?.', '|', 'is'].includes(tokens[i - 1]?.value ?? '')) { continue; }
-      let depth = 1;
-      let end = i + 2;
-      for (; end < tokens.length; end++) {
-        if (tokens[end]?.value === '(') { depth++; }
-        else if (tokens[end]?.value === ')' && --depth === 0) { break; }
+      if (parens === undefined) {
+        parens = new Int32Array(tokens.length).fill(-1);
+        const stack: number[] = [];
+        for (let k = 0; k < tokens.length; k++) {
+          if (tokens[k]?.value === '(') { stack.push(k); }
+          else if (tokens[k]?.value === ')' && stack.length > 0) { parens[stack.pop()!] = k; }
+        }
       }
-      if (depth !== 0) { continue; }
+      const end = parens[i + 1] ?? -1;
+      if (end === -1) { continue; }
+      const head = tokens[i + 2];
+      const headIsNamed = head?.kind === 'name' && [':', '='].includes(tokens[i + 3]?.value ?? '');
+      if (head === undefined || (head.kind !== 'string' && !headIsNamed)) { continue; }
       const args = new Map<string, readonly Token[]>();
       splitTwigTokens(tokens.slice(i + 2, end), ',').forEach((argument, index) => {
         if (argument[0]?.kind === 'name' && [':', '='].includes(argument[1]?.value ?? '')) {

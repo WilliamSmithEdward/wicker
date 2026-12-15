@@ -2,9 +2,10 @@
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "name": "Twig in HTML strings",
   "scopeName": "twig.injection",
-  "comment": "Sub-grammars swallow Twig. The HTML grammar consumes an entire attribute value as one string, so `href=\"{{ path('x') }}\"` loses its highlighting, and the JavaScript and CSS grammars do the same inside <script> and <style>. This injects the Twig constructs back into all three.",
-  "injectionSelector": "L:text.html.twig string.quoted -comment, L:text.html.twig source.js -comment, L:text.html.twig source.css -comment",
+  "comment": "Sub-grammars swallow Twig. The HTML grammar consumes opening tags and attribute values, and the JavaScript and CSS grammars do the same inside <script> and <style>. This injects Twig constructs back while excluding Twig's own tags, verbatim blocks, and comments.",
+  "injectionSelector": "L:text.html.twig string.quoted -meta.tag.twig -meta.verbatim.twig -comment, L:text.html.twig meta.tag -meta.tag.twig -meta.verbatim.twig -comment, L:text.html.twig source.js -meta.tag.twig -meta.verbatim.twig -comment, L:text.html.twig source.css -meta.tag.twig -meta.verbatim.twig -comment",
   "patterns": [
+    { "include": "text.html.twig#twig-verbatim" },
     { "include": "text.html.twig#twig-comment" },
     { "include": "text.html.twig#twig-statement" },
     { "include": "text.html.twig#twig-expression" }

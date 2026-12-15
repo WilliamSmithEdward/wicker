@@ -12,21 +12,36 @@ import type * as vscode from 'vscode';
  */
 export class Deferred<T> implements vscode.Disposable {
   private readonly pending = new Map<string, { timer: ReturnType<typeof setTimeout>; run: () => void; value: T }>();
+  private disposed = false;
 
   constructor(private readonly delay: number) {}
 
   /** Replaces whatever was pending for the key; the latest value wins. */
   schedule(key: string, value: T, run: (value: T) => void): void {
+    if (this.disposed) { return; }
     const waiting = this.pending.get(key);
     if (waiting !== undefined) { clearTimeout(waiting.timer); }
-    const entry = { value, run: () => { this.pending.delete(key); run(value); }, timer: setTimeout(() => entry.run(), this.delay) };
+    const entry = {
+      value,
+      run: () => {
+        if (this.disposed) { return; }
+        this.pending.delete(key);
+        run(value);
+      },
+      timer: setTimeout(() => entry.run(), this.delay),
+    };
     this.pending.set(key, entry);
   }
 
   /** Runs everything pending now, in the order it was scheduled. */
   flush(): void {
-    for (const entry of [...this.pending.values()]) {
+    if (this.disposed) { return; }
+    const entries = [...this.pending.values()];
+    for (const entry of entries) {
       clearTimeout(entry.timer);
+    }
+    this.pending.clear();
+    for (const entry of entries) {
       entry.run();
     }
   }
@@ -41,6 +56,7 @@ export class Deferred<T> implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const entry of this.pending.values()) { clearTimeout(entry.timer); }
     this.pending.clear();
   }

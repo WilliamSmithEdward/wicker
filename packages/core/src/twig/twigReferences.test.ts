@@ -255,5 +255,8 @@ describe('a realistic template', () => {
   it('caps expression recursion depth and unwraps deep parentheses without crashing', () => {
     expect(() => scan(`{% include ${'['.repeat(5000)}${']'.repeat(5000)} %}`)).not.toThrow();
     expect(names(`{% include ${'('.repeat(200)}'deep.html.twig'${')'.repeat(200)} %}`)).toEqual(['deep.html.twig']);
+    expect(names(`{% include 'spaced.html.twig'${' '.repeat(20_000)} %}`)).toEqual(['spaced.html.twig']);
+    expect(names(`{{ ${'include('.repeat(2000)} }}`)).toEqual([]);
+    expect(names(`{{ ${'include('.repeat(500)}'nested.html.twig'${')'.repeat(500)} }}`)).toEqual(['nested.html.twig']);
   });
 });

@@ -57,14 +57,26 @@ export function parseComposerManifest(raw: string): ComposerManifest | undefined
     }
   }
 
-  const psr4: Psr4Mapping[] = [];
+  const psr4ByPrefix = new Map<string, string[]>();
   for (const key of ['autoload', 'autoload-dev']) {
     const section = root[key];
     if (typeof section !== 'object' || section === null) {
       continue;
     }
-    psr4.push(...readPsr4((section as Record<string, unknown>)['psr-4']));
+    for (const mapping of readPsr4((section as Record<string, unknown>)['psr-4'])) {
+      let dirs = psr4ByPrefix.get(mapping.prefix);
+      if (dirs === undefined) {
+        dirs = [];
+        psr4ByPrefix.set(mapping.prefix, dirs);
+      }
+      for (const directory of mapping.directories) {
+        if (!dirs.includes(directory)) {
+          dirs.push(directory);
+        }
+      }
+    }
   }
+  const psr4: Psr4Mapping[] = [...psr4ByPrefix.entries()].map(([prefix, directories]) => ({ prefix, directories }));
 
   return {
     ...EMPTY_MANIFEST,

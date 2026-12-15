@@ -167,4 +167,21 @@ describe('TwigLoaderPaths malformed input', () => {
     expect(paths.resolveCandidates(name('@Good/x.html.twig'))).toEqual(['templates/good/x.html.twig']);
     expect(paths.hasNamespace('Bad')).toBe(false);
   });
+
+  it('rejects escaping, absolute, and empty-after-normalization loader directories', () => {
+    const paths = TwigLoaderPaths.fromDebugTwigJson({
+      loader_paths: {
+        '@Escape': ['../../outside', '/etc', 'C:\\shared', './/templates'],
+        '@OnlyBad': ['../../outside', '/etc'],
+        '@Empty': ['///'],
+      },
+    });
+    expect(paths.directoriesFor('Escape')).toEqual(['templates']);
+    expect(paths.hasNamespace('OnlyBad')).toBe(false);
+    expect(paths.hasNamespace('Empty')).toBe(false);
+
+    const allBad = TwigLoaderPaths.fromDebugTwigJson({ loader_paths: { '@Empty': ['///'] } });
+    expect(allBad.hasNamespace('Empty')).toBe(false);
+    expect(allBad.resolveCandidates(name('home/index.html.twig'))).toEqual(['templates/home/index.html.twig']);
+  });
 });

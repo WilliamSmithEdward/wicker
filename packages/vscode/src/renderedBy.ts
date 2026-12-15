@@ -78,7 +78,13 @@ export class RenderedByProvider implements vscode.CodeLensProvider, vscode.Dispo
   }
 
   private async openRenderSite(templateUri: vscode.Uri, requested: RenderSite): Promise<void> {
-    const template = await vscode.workspace.openTextDocument(templateUri);
+    let template: vscode.TextDocument;
+    try {
+      template = await vscode.workspace.openTextDocument(templateUri);
+    } catch {
+      this.refresh();
+      return;
+    }
     const session = this.sessions.sessionFor(template);
     if (session === undefined) {
       return;
@@ -94,7 +100,13 @@ export class RenderedByProvider implements vscode.CodeLensProvider, vscode.Dispo
       return;
     }
     const uri = session.uriOf(requested.projectPath);
-    const source = await vscode.workspace.openTextDocument(uri);
+    let source: vscode.TextDocument;
+    try {
+      source = await vscode.workspace.openTextDocument(uri);
+    } catch {
+      this.refresh();
+      return;
+    }
     // Opening the source may have refreshed its offsets. A stale lens must
     // refresh instead of navigating to unrelated text at its former offset.
     const site = currentSite();

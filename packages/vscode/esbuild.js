@@ -23,6 +23,14 @@ const problemReporter = {
             : `error: ${error.text}\n    at ${where.file}:${where.line}:${where.column}`,
         );
       }
+      for (const warning of result.warnings) {
+        const where = warning.location;
+        console.warn(
+          where === null || where === undefined
+            ? `warning: ${warning.text}`
+            : `warning: ${warning.text}\n    at ${where.file}:${where.line}:${where.column}`,
+        );
+      }
       console.log(`[${new Date().toLocaleTimeString()}] build ${result.errors.length === 0 ? 'succeeded' : 'failed'}`);
     });
   },
@@ -30,7 +38,7 @@ const problemReporter = {
 
 async function main() {
   const context = await esbuild.context({
-    entryPoints: ['src/extension.ts', 'src/test/extension.test.ts'],
+    entryPoints: production ? ['src/extension.ts'] : ['src/extension.ts', 'src/test/extension.test.ts'],
     bundle: true,
     format: 'cjs',
     platform: 'node',

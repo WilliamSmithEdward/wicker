@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { scanTemplateReferences } from '../php/templateReferences.js';
 
-import { templateContextVariables, twigVariableContextAt } from './contextVariables.js';
+import { templateContextVariables, twigScopeAt, twigVariableContextAt } from './contextVariables.js';
 
 function at(marked: string) {
   const offset = marked.indexOf('§');
@@ -140,5 +140,11 @@ describe('controller context evidence', () => {
     ]);`);
     expect(templateContextVariables(scan.references.map((reference) => ({ ...reference, projectPath: 'src/Test.php' })))
       .map((variable) => variable.name)).toEqual(['café']);
+  });
+
+  it('does not treat incomplete from/import keywords as local variables', () => {
+    expect(twigScopeAt("{% from 'macros.twig' %}{{ x }}", 27).localNames.has('from')).toBe(false);
+    expect(twigScopeAt('{% import foo %}{{ x }}', 19).localNames.has('import')).toBe(false);
+    expect(twigScopeAt('{% import foo %}{{ x }}', 19).localNames.has('foo')).toBe(false);
   });
 });

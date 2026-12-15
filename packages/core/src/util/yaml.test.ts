@@ -178,4 +178,12 @@ describe('input it cannot read', () => {
   it('does not throw on an unterminated quote', () => {
     expect(() => parseYaml("a: 'unterminated\n")).not.toThrow();
   });
+
+  it('treats __proto__ as an own property without mutating the mapping prototype', () => {
+    const parsed = parseYaml('__proto__:\n  polluted: true\nnormal: 1\n') as Record<string, unknown>;
+    expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+    expect(parsed['polluted']).toBeUndefined();
+    expect(parsed['normal']).toBe(1);
+    expect(Object.hasOwn(parsed, '__proto__')).toBe(true);
+  });
 });

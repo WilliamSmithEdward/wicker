@@ -110,4 +110,7 @@ describe('component reference context', () => {
   it('continues across Twig expressions without treating their text as attributes', () => {
     expect(at('<twig:Alert message="{{ text }}" §/>')).toMatchObject({ kind: 'prop', usedProps: ['message'] });
   });
+  it('stops at > after an incomplete dynamic : prop prefix instead of reading body text as props', () => {
+    expect(at('<twig:Alert :>he§llo world</div>')).toBeUndefined();
+  });
 });

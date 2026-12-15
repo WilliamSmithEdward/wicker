@@ -68,8 +68,9 @@ export function routeParameters(path: string, host: string, defaults: Readonly<R
   for (const match of `${host} ${path}`.matchAll(/\{!?(\w+)(?:<([^>]*)>)?(?:\?([^}]*))?\}/g)) {
     const [, name, inlineRequirement, inlineDefault] = match;
     if (name === undefined || parameters.some((parameter) => parameter.name === name)) { continue; }
-    const fallback = inlineDefault ?? (name in defaults ? defaults[name] : undefined);
-    const requirement = inlineRequirement ?? (typeof requirements[name] === 'string' ? requirements[name] : undefined);
+    const fallback = inlineDefault ?? (Object.hasOwn(defaults, name) ? defaults[name] : undefined);
+    const requirement = inlineRequirement ?? (Object.hasOwn(requirements, name) && typeof requirements[name] === 'string'
+      ? requirements[name] : undefined);
     parameters.push({ name, required: fallback === undefined,
       ...(requirement === undefined ? {} : { requirement }),
       ...(fallback === undefined ? {} : { default: typeof fallback === 'string' ? fallback : JSON.stringify(fallback) }) });
@@ -127,7 +128,9 @@ export function endpointActions(source: string, preScannedRenders?: readonly Tem
       CLASS_CLAUSES.has(next.text.toLowerCase())
     ) { continue; }
     const className = [namespace, next.text].filter(Boolean).join('\\');
-    const open = tokens.findIndex((t, j) => j > i && t.text === '{');
+    let open = i + 2;
+    while (open < tokens.length && tokens[open]!.text !== '{' && tokens[open]!.text !== ';') { open++; }
+    if (tokens[open]?.text !== '{') { continue; }
     const close = closingToken(tokens, open);
     if (close < 0) { continue; }
     for (let j = open + 1; j < close; j++) {
@@ -170,7 +173,7 @@ export function endpointActions(source: string, preScannedRenders?: readonly Tem
           if (tokens[array]?.text === 'data' && tokens[array + 1]?.text === ':') { array += 2; }
           responses.push(array >= 0 ? responseFields(tokens, array, 0) : []);
         }
-        actions.push({ className, methodName: name.text, range: name,
+        actions.push({ className, methodName: name.text, range: { start: name.start, end: name.end },
           bodyRange: { start: tokens[body]!.start, end: tokens[end]!.end }, json,
           fields: intersectFields(responses), templates: [...new Set(renders.filter((r) => r.className === className && r.methodName === name.text).map((r) => r.templateName))] });
         j = end;
@@ -238,7 +241,7 @@ function responseFields(tokens: readonly PhpToken[], open: number, depth: number
       fields.push({ name: token.value, range: { start: token.contentStart!, end: token.contentEnd! }, fields: responseFields(tokens, i + 2, depth + 1) });
       i += 2;
     } else if (i === open + 1 && token.text === '[') {
-      fields.push({ name: '[]', range: token, fields: responseFields(tokens, i, depth + 1) });
+      fields.push({ name: '[]', range: { start: token.start, end: token.end }, fields: responseFields(tokens, i, depth + 1) });
     }
     if (tokens[i]?.text === '...') { return []; }
     if (['[', '(', '{'].includes(tokens[i]?.text ?? '')) { const close = closingToken(tokens, i); if (close < 0) { return []; } i = close; }

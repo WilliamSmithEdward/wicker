@@ -132,6 +132,14 @@ describe('classToProjectPaths', () => {
     expect(classToProjectPaths(rootMapped, 'App\\Kernel')).toEqual(['Kernel.php']);
   });
 
+  it('merges autoload and autoload-dev directories sharing the same PSR-4 prefix', () => {
+    const merged = parse({
+      autoload: { 'psr-4': { 'App\\': 'src/' } },
+      'autoload-dev': { 'psr-4': { 'App\\': 'tests/' } },
+    });
+    expect(classToProjectPaths(merged, 'App\\Foo')).toEqual(['src/Foo.php', 'tests/Foo.php']);
+  });
+
   it.each([
     ['a vendor class outside every prefix', 'Symfony\\Component\\HttpFoundation\\Response'],
     ['the bare prefix itself', 'App\\'],

@@ -2,9 +2,11 @@ import { scanTemplateReferences, type OffsetRange, type TemplateReference } from
 import { phpTypeDeclarations, type PhpTypeDeclaration } from '../php/dependencies.js';
 import { scanTwigTemplateReferences, type TwigTemplateReference } from '../twig/twigReferences.js';
 import { contentFingerprint } from '../util/fingerprint.js';
+import { normalizeProjectPath } from '../util/paths.js';
+import { detachOptionalString, detachString } from '../util/strings.js';
 import { javascriptTokens } from './javascript.js';
 import { scanFrontend, scanPhpStimulusAttributes, stimulusHtmlName, type FrontendReference, type FrontendScan } from './references.js';
-import { endpointActions, literalUrlPath, type EndpointAction, type SymfonyRoute } from './routes.js';
+import { endpointActions, literalUrlPath, type EndpointAction, type ResponseField, type SymfonyRoute } from './routes.js';
 import { stimulusSource, type StimulusController, type StimulusSource } from './stimulus.js';
 
 export interface FrontendFile {
@@ -85,7 +87,11 @@ export class FrontendIndex {
 
   /** Returns true when the indexed content changed; unchanged text is a no-op. */
   update(projectPath: string, source: string): boolean {
-    const isPhp = projectPath.endsWith('.php');
+    const path = normalizeProjectPath(projectPath);
+    if (path === undefined) {
+      return false;
+    }
+    const isPhp = path.endsWith('.php');
     // Ordinary PHP files are fully summarized into actions, types, render
     // sites and Stimulus attributes during update, so discarding their raw text
     // keeps large Symfony/PrestaShop/Shopware codebases from exhausting the
@@ -93,7 +99,7 @@ export class FrontendIndex {
     // prop/action reads.
     const retainSource = !isPhp || source.includes('AsLiveComponent') || source.includes('LiveProp') || source.includes('LiveAction');
     const fp = isPhp ? contentFingerprint(source) : undefined;
-    const existing = this.files.get(projectPath);
+    const existing = this.files.get(path);
     if (existing !== undefined && (existing.sourceRetained ? existing.source === source : existing.sourceFingerprint === fp)) {
       return false;
     }
@@ -104,46 +110,56 @@ export class FrontendIndex {
     // and a project this large is past the point where holding all of it in
     // the editor's process is the right thing to do.
     if (retainedSource.length > 0 && this.sourceSize - held + retainedSource.length > MAX_RETAINED_BYTES) {
-      return this.remove(projectPath);
+      return this.remove(path);
     }
-    const isTwig = projectPath.endsWith('.twig');
-    const isScript = /\.[jt]s$/.test(projectPath);
-    const scan: FrontendScan = isTwig || isScript
+    const isTwig = path.endsWith('.twig');
+    const isScript = /\.[jt]s$/.test(path);
+    const rawScan: FrontendScan = isTwig || isScript
       ? scanFrontend(source, isTwig)
       : { references: isPhp ? scanPhpStimulusAttributes(source) : [], requests: [], bindings: [], scripts: [], routeCalls: [] };
-    const renderReferences = isPhp ? scanTemplateReferences(source).references : [];
+    const rawRenderReferences = isPhp ? scanTemplateReferences(source).references : [];
+    const rawActions = isPhp ? endpointActions(source, rawRenderReferences) : [];
+    const rawTypes = isPhp ? phpTypeDeclarations(source) : [];
+    // Detach extracted strings when raw PHP source is discarded so V8
+    // SlicedStrings cannot keep tens of megabytes of discarded PHP alive.
+    const scan = retainSource ? rawScan : detachScan(rawScan);
+    const renderReferences = retainSource ? rawRenderReferences : rawRenderReferences.map(detachTemplateReference);
+    const actions = retainSource ? rawActions : rawActions.map(detachEndpointAction);
+    const types = retainSource ? rawTypes : rawTypes.map(detachTypeDeclaration);
     const hadFrontend = existing !== undefined && hasFrontendData(existing.scan);
-    this.files.set(projectPath, {
-      projectPath,
+    this.files.set(path, {
+      projectPath: path,
       source: retainedSource,
       sourceRetained: retainSource,
       ...(fp === undefined ? {} : { sourceFingerprint: fp }),
       scan,
-      actions: isPhp ? endpointActions(source, renderReferences) : [],
-      types: isPhp ? phpTypeDeclarations(source) : [],
+      actions,
+      types,
       renderReferences,
       templateReferences: isTwig ? scanTwigTemplateReferences(source) : [],
       fetchValues: fetchValueReferences(source, scan.scripts),
       ...(isScript ? { stimulus: stimulusSource(source) } : {}),
     });
     if (isPhp && source.includes(IMPORTMAP_READER_SERVICE)) {
-      this.importMapReaders.add(projectPath);
+      this.importMapReaders.add(path);
     } else {
-      this.importMapReaders.delete(projectPath);
+      this.importMapReaders.delete(path);
     }
     this.sourceSize += retainedSource.length - held;
-    this.bumpRevision(projectPath, hadFrontend || hasFrontendData(scan));
+    this.bumpRevision(path, hadFrontend || hasFrontendData(scan));
     return true;
   }
 
   /** Returns true when an indexed file was removed. */
   remove(projectPath: string): boolean {
-    const found = this.files.get(projectPath);
+    const path = normalizeProjectPath(projectPath);
+    if (path === undefined) { return false; }
+    const found = this.files.get(path);
     if (found === undefined) { return false; }
     this.sourceSize -= found.sourceRetained ? found.source.length : 0;
-    this.files.delete(projectPath);
-    this.importMapReaders.delete(projectPath);
-    this.bumpRevision(projectPath, hasFrontendData(found.scan));
+    this.files.delete(path);
+    this.importMapReaders.delete(path);
+    this.bumpRevision(path, hasFrontendData(found.scan));
     return true;
   }
 
@@ -167,7 +183,10 @@ export class FrontendIndex {
   }
   sourcePaths(): string[] { return [...this.files.keys()]; }
   all(): readonly FrontendFile[] { return [...this.files.values()]; }
-  get(projectPath: string): FrontendFile | undefined { return this.files.get(projectPath); }
+  get(projectPath: string): FrontendFile | undefined {
+    const path = normalizeProjectPath(projectPath);
+    return path === undefined ? undefined : this.files.get(path);
+  }
   filtered(owns: (path: string) => boolean): FrontendIndex {
     const result = new FrontendIndex();
     for (const [path, file] of this.files) {
@@ -449,21 +468,117 @@ function hasFrontendData(scan: FrontendScan): boolean {
   return scan.references.length > 0 || scan.requests.length > 0 || scan.bindings.length > 0;
 }
 
-const FETCH_VALUE_CALL = /\bfetch\s*\(\s*this\.\w+Value\b/g;
+const FETCH_VALUE_CALL = /\bfetch\s*\(\s*this\.\w+Value\b/;
 
 export function fetchValueReferences(source: string, scripts: readonly OffsetRange[]): readonly { name: string; range: OffsetRange }[] {
   if (scripts.length === 0 || !source.includes('fetch')) { return []; }
   return scripts.flatMap((script) => {
     const hit = source.indexOf('fetch', script.start);
     if (hit === -1 || hit >= script.end) { return []; }
-    FETCH_VALUE_CALL.lastIndex = hit;
-    const candidate = FETCH_VALUE_CALL.exec(source);
-    if (candidate === null || candidate.index >= script.end) { return []; }
+    if (!FETCH_VALUE_CALL.test(source.slice(hit, script.end))) { return []; }
     const tokens = javascriptTokens(source, script.start, script.end);
     return tokens.flatMap((token, i) => token.text === 'fetch' && tokens[i + 1]?.text === '(' &&
       (!['.', '?.'].includes(tokens[i - 1]?.text ?? '') || ['window', 'globalThis'].includes(tokens[i - 2]?.text ?? '')) &&
       tokens[i + 2]?.text === 'this' && tokens[i + 3]?.text === '.' && tokens[i + 4]?.text.endsWith('Value') &&
       [')', ','].includes(tokens[i + 5]?.text ?? '')
-      ? [{ name: tokens[i + 4]!.text.slice(0, -5), range: tokens[i + 4]! }] : []);
+      ? [{ name: tokens[i + 4]!.text.slice(0, -5), range: { start: tokens[i + 4]!.start, end: tokens[i + 4]!.end } }] : []);
   });
+}
+
+function detachReference(reference: FrontendReference): FrontendReference {
+  const controller = detachOptionalString(reference.controller);
+  const route = detachOptionalString(reference.route);
+  const event = detachOptionalString(reference.event);
+  const defaultEvent = detachOptionalString(reference.defaultEvent);
+  return {
+    kind: reference.kind,
+    name: detachString(reference.name),
+    range: { start: reference.range.start, end: reference.range.end },
+    ...(controller === undefined ? {} : { controller }),
+    ...(route === undefined ? {} : { route }),
+    ...(reference.selector === undefined
+      ? {}
+      : {
+          selector: {
+            name: detachString(reference.selector.name),
+            range: { start: reference.selector.range.start, end: reference.selector.range.end },
+          },
+        }),
+    ...(event === undefined ? {} : { event }),
+    ...(defaultEvent === undefined ? {} : { defaultEvent }),
+  };
+}
+
+function detachScan(scan: FrontendScan): FrontendScan {
+  return {
+    references: scan.references.map(detachReference),
+    requests: scan.requests.map(detachReference),
+    bindings: scan.bindings.map((binding) => ({
+      controller: detachString(binding.controller),
+      value: detachString(binding.value),
+      endpoint: detachReference(binding.endpoint),
+    })),
+    scripts: scan.scripts.map((range) => ({ start: range.start, end: range.end })),
+    routeCalls: scan.routeCalls.map((call) => ({
+      name: detachString(call.name),
+      nameRange: { start: call.nameRange.start, end: call.nameRange.end },
+      ...(call.arguments === undefined ? {} : { arguments: { start: call.arguments.start, end: call.arguments.end } }),
+      ...(call.keys === undefined ? {} : { keys: call.keys.map(detachString) }),
+    })),
+  };
+}
+
+function detachTemplateReference(reference: TemplateReference): TemplateReference {
+  const receiver = detachOptionalString(reference.receiver);
+  const className = detachOptionalString(reference.className);
+  const methodName = detachOptionalString(reference.methodName);
+  const blockName = detachOptionalString(reference.blockName);
+  return {
+    kind: reference.kind,
+    templateName: detachString(reference.templateName),
+    range: { start: reference.range.start, end: reference.range.end },
+    nameRange: { start: reference.nameRange.start, end: reference.nameRange.end },
+    contextKeys: reference.contextKeys.map(detachString),
+    contextIsDynamic: reference.contextIsDynamic,
+    receiver,
+    className,
+    methodName,
+    ...(blockName === undefined ? {} : { blockName }),
+  };
+}
+
+function detachResponseField(field: ResponseField): ResponseField {
+  return {
+    name: detachString(field.name),
+    range: { start: field.range.start, end: field.range.end },
+    fields: field.fields.map(detachResponseField),
+  };
+}
+
+function detachEndpointAction(action: EndpointAction): EndpointAction {
+  return {
+    className: detachString(action.className),
+    methodName: detachString(action.methodName),
+    range: { start: action.range.start, end: action.range.end },
+    bodyRange: { start: action.bodyRange.start, end: action.bodyRange.end },
+    json: action.json,
+    fields: action.fields.map(detachResponseField),
+    templates: action.templates.map(detachString),
+  };
+}
+
+function detachTypeDeclaration(declaration: PhpTypeDeclaration): PhpTypeDeclaration {
+  return {
+    name: detachString(declaration.name),
+    kind: declaration.kind,
+    range: { start: declaration.range.start, end: declaration.range.end },
+    dependencies: declaration.dependencies.map((dependency) => {
+      const methodName = detachOptionalString(dependency.methodName);
+      return {
+        typeName: detachString(dependency.typeName),
+        variable: detachString(dependency.variable),
+        ...(methodName === undefined ? {} : { methodName }),
+      };
+    }),
+  };
 }

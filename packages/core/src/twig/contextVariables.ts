@@ -341,7 +341,9 @@ function updateScopes(scopes: Scope[], tokens: readonly Token[], tag: string): v
     if (tokens[1]?.kind === 'name' && tokens[2]?.value === '=') { assign([tokens[1].value]); }
   } else if (tag === 'import' || tag === 'from') {
     const separator = tokens.findIndex((token) => token.value === (tag === 'import' ? 'as' : 'import'));
-    assign(tokens.slice(separator + 1).filter((token, i, rest) => token.kind === 'name' &&
-      token.value !== 'as' && rest[i + 1]?.value !== 'as').map((token) => token.value), 'import');
+    if (separator !== -1) {
+      assign(tokens.slice(separator + 1).filter((token, i, rest) => token.kind === 'name' &&
+        token.value !== 'as' && rest[i + 1]?.value !== 'as').map((token) => token.value), 'import');
+    }
   }
 }

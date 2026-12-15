@@ -16,9 +16,9 @@ import {
   type TwigUseClause,
 } from '@wicker/core';
 
-import { MAX_ANALYZED_BYTES, frontendIndex } from './frontendProject.js';
+import { frontendIndex, readDocumentText } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
-import { rangeInSource, rangeOf } from './ranges.js';
+import { LineIndex, rangeInSource, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
 import { severityFromSettings } from './severity.js';
 
@@ -68,6 +68,7 @@ function blocksOf(index: FrontendIndex, projectPath: string): ParsedBlocks | und
 /** The block under the cursor, and the chain it is read against. */
 interface Located {
   readonly session: ProjectSession;
+  readonly source: string;
   readonly template: IndexedTemplate | undefined;
   readonly block: TwigBlock;
   readonly origin: vscode.Range;
@@ -113,7 +114,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
       content.appendText(`Extends a template named at runtime, so what {% block ${at.block.name} %} overrides cannot be known.`);
     } else if (at.root.name !== undefined && chain.referenced.has(at.block.name)) {
       content.appendText(`Provides optional {% block ${at.block.name} %}, queried via block('${at.block.name}') in an ancestor.`);
-    } else if (at.root.name !== undefined && chain.complete && !chain.hasDynamicBlockCall && !hasDynamicBlockCall(document.getText())) {
+    } else if (at.root.name !== undefined && chain.complete && !chain.hasDynamicBlockCall && !hasDynamicBlockCall(at.source)) {
       content.appendText(`No ancestor of this template defines a block named "${at.block.name}", so Twig never renders it.`);
     } else {
       content.appendText(`Defines {% block ${at.block.name} %}.`);
@@ -125,9 +126,18 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
   provideReferences(document: vscode.TextDocument, position: vscode.Position): vscode.Location[] | undefined {
     const at = this.locate(document, position);
     if (!at) { return undefined; }
+    const lineIndices = new Map<string, LineIndex>();
+    const rangeFor = (entry: Definition): vscode.Range => {
+      let index = lineIndices.get(entry.template.projectPath);
+      if (index === undefined) {
+        index = new LineIndex(entry.source);
+        lineIndices.set(entry.template.projectPath, index);
+      }
+      return index.rangeOf(entry.block.nameRange);
+    };
     return [new vscode.Location(document.uri, rangeOf(document, at.block.nameRange)),
       ...[...this.above(at), ...this.below(at)].map((entry) =>
-        new vscode.Location(at.session.uriFor(entry.template), rangeInSource(entry.source, entry.block.nameRange)))];
+        new vscode.Location(at.session.uriFor(entry.template), rangeFor(entry)))];
   }
 
   /** Inside `{% block`, the names the ancestors declare and this template has not overridden yet. */
@@ -135,8 +145,9 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     const session = this.sessions.sessionFor(document);
     const path = session?.relativePathOf(enginePathOf(document.uri));
     if (!session || path === undefined) { return undefined; }
-    const source = document.getText(), offset = document.offsetAt(position);
-    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const source = readDocumentText(document);
+    if (source === undefined) { return undefined; }
+    const offset = document.offsetAt(position);
     const region = lexTwigRegions(source).find((entry) => entry.kind === 'statement' && offset >= entry.innerStart && offset <= entry.innerEnd);
     const typed = region && /^\s*block\s+(\w*)$/.exec(source.slice(region.innerStart, offset));
     if (!region || !typed) { return undefined; }
@@ -165,8 +176,9 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     const session = this.sessions.sessionFor(document);
     const path = session?.relativePathOf(enginePathOf(document.uri));
     if (!session || path === undefined || !path.endsWith('.twig')) { return undefined; }
-    const source = document.getText(), offset = document.offsetAt(position);
-    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const source = readDocumentText(document);
+    if (source === undefined) { return undefined; }
+    const offset = document.offsetAt(position);
     const blocks = twigBlocks(source);
     let block = blocks.find((entry) => offset >= entry.nameRange.start && offset <= entry.nameRange.end);
     let origin = block && rangeOf(document, block.nameRange);
@@ -180,7 +192,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     if (block === undefined || origin === undefined) { return undefined; }
     const template = session.index.namesForProjectPath(path).map((name) => session.lookup(name))
       .find((entry) => entry?.projectPath === path);
-    return { session, template, block, origin, root: block.embed === undefined ? parentOf(source) : embedParent(block.embed) };
+    return { session, source, template, block, origin, root: block.embed === undefined ? parentOf(source) : embedParent(block.embed) };
   }
 
   /** Definitions of the block above this one, nearest first. */
@@ -231,8 +243,8 @@ export function twigBlockDiagnostics(sessions: SessionManager, session: ProjectS
   const severity = severityFromSettings('unknownBlock', 'warning');
   const path = session.relativePathOf(enginePathOf(document.uri));
   if (severity === undefined || path === undefined || !path.endsWith('.twig')) { return []; }
-  const source = document.getText();
-  if (source.length > MAX_ANALYZED_BYTES) { return []; }
+  const source = readDocumentText(document);
+  if (source === undefined) { return []; }
   const parent = parentOf(source);
   if (parent.name === undefined || parent.dynamic || hasSelfFormTheme(source) || hasDynamicBlockCall(source)) { return []; }
   const chain = ancestorsOf(sessions, session, parent);

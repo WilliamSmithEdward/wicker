@@ -4,6 +4,43 @@
 
 ### Fixed
 
+- **Twig grammar, indentation, folding, and packaging:** Removed the
+  `"text.html": "html"` embedded-language override that shadowed Wicker's
+  `language-configuration.json` (restoring `{# ... #}` comment toggling, Twig
+  auto-indentation, brackets, and snippets); prevented `twig-injection` from
+  self-injecting into Twig string literals (`'{#'`, `'{{'`); enabled Twig
+  highlighting inside HTML opening tags (`<div {{ stimulus_controller(...) }}>`,
+  `<div {% if count > 0 %}>`); scoped `{% verbatim %}` across HTML attributes,
+  `<script>`, and `<style>`; added paired `{ ... }` hash handling and `~`
+  whitespace modifiers; kept word operators like `not (...)` scoped as
+  operators; eliminated quadratic ReDoS and broken `set`/`types`/void-tag
+  rules in `language-configuration.json`; fixed `vscode:prepublish` to ship
+  minified production bundles; replaced recursive glob `activationEvents` with
+  O(1) root checks; added `resource` scope on `wicker.diagnostics.unknownCallable`
+  and integer bounds on `wicker.index.maxFiles`; and wired up virtual-workspace
+  scheme support end to end.
+- **V8 `SlicedString` heap leak and core parser hardening:** Detached strings
+  retained from discarded PHP sources in `FrontendIndex` and `RenderSiteIndex`
+  so raw PHP buffers can actually be garbage-collected; rejected NUL bytes in
+  paths, template names, and `NodeFileSystem`; validated `debug:twig` loader
+  directories against escaping/absolute paths; eliminated `O(N^2)` and ReDoS
+  hot spots in `twigReferences`, `sourceMaps`, `frontend/references`,
+  `stimulus`, `templateReferences`, `componentReferences`, `blocks`,
+  `templateContextIndex`, and `liveComponents`; fixed `#[` balancing in PHP
+  `splitArguments`, `{ class: ... }` swallowing Stimulus methods, `class Foo;`
+  recovery, `autoload-dev` PSR-4 merging, Windows Unicode case-folding in
+  `toProjectPath`, prototype-key lookups, and YAML `__proto__` safety.
+- **Extension lifecycle, giant-file guards, and sidebar scaling:** Prevented
+  disposed `ProjectSession` instances from spawning orphaned console runs or
+  `findFiles` scans; fixed `SessionManager.removeFolder()` dropping quick
+  remove+re-add folders; validated `wicker.console.command` and added Windows
+  process-tree termination; kept `refresh()` errors from wedging
+  `discoveryPending`; avoided pre-guard `document.getText()` allocations on
+  oversized open files; split presentation settings from indexing settings in
+  `onDidChangeConfiguration` and serialized `rebuildIndexes()` / watcher reload
+  drains; fixed the Stimulus `static values` Quick Fix insertion offset;
+  memoized sidebar route/controller/script lookups with short-circuiting
+  collapsible checks; and respected `CancellationToken` across async providers.
 - **Sidebar crashes, import cycles, and TreeView performance:** Fixed an
   exponential `O(2^depth)` string blowup in `nodeId()` for deep loading chains,
   stopped 2+ file JS/CSS import cycles from expanding infinitely in the

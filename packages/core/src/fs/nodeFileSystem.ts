@@ -13,6 +13,9 @@ const MAX_READ_BYTES = 16 * 1024 * 1024;
 
 export class NodeFileSystem implements WickerFileSystem {
   async readFile(absolutePath: string): Promise<string | undefined> {
+    if (absolutePath.includes('\0')) {
+      return undefined;
+    }
     let handle: fs.FileHandle | undefined;
     try {
       handle = await fs.open(absolutePath, 'r');
@@ -36,6 +39,9 @@ export class NodeFileSystem implements WickerFileSystem {
   }
 
   async stat(absolutePath: string): Promise<FileStat | undefined> {
+    if (absolutePath.includes('\0')) {
+      return undefined;
+    }
     try {
       const stats = await fs.stat(absolutePath);
       if (stats.isDirectory()) {
@@ -55,6 +61,9 @@ export class NodeFileSystem implements WickerFileSystem {
   }
 
   async readDirectory(absolutePath: string): Promise<readonly DirectoryEntry[]> {
+    if (absolutePath.includes('\0')) {
+      return [];
+    }
     let entries;
     try {
       entries = await fs.readdir(absolutePath, { withFileTypes: true });
@@ -103,6 +112,8 @@ function isMissingOrUnreadable(error: unknown): boolean {
     code === 'ENFILE' ||
     code === 'ELOOP' ||
     code === 'ENAMETOOLONG' ||
+    code === 'EINVAL' ||
+    code === 'ERR_INVALID_ARG_VALUE' ||
     code === 'ERR_FS_FILE_TOO_LARGE' ||
     code === 'ERR_STRING_TOO_LONG'
   );

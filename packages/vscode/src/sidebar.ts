@@ -108,15 +108,17 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
   readonly onDidChangeTreeData = this.changed.event;
   private readonly subscriptions: vscode.Disposable[];
   private renderRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  private disposed = false;
 
   constructor(private readonly sessions: SessionManager, private showBundles = false) {
     this.subscriptions = [
       sessions.onDidChange(() => this.refresh()),
       sessions.onDidChangeRenderSites(() => {
+        if (this.disposed) { return; }
         if (this.renderRefreshTimer === undefined) {
           this.renderRefreshTimer = setTimeout(() => {
             this.renderRefreshTimer = undefined;
-            this.refresh();
+            if (!this.disposed) { this.refresh(); }
           }, 50);
         }
       }),
@@ -131,6 +133,7 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
   }
 
   refresh(): void {
+    if (this.disposed) { return; }
     this.changed.fire(undefined);
   }
 
@@ -737,7 +740,12 @@ Extends ${node.name}.`;
       const nested = node.kind === 'route' && route !== undefined && routeHierarchyOn();
       const label = node.kind === 'route' ? `${route?.methods ?? ''} ${route === undefined ? node.name : nested ? leafName(route.path) : route.path}` :
         node.kind === 'routeTemplate' ? node.templateName : node.projectPath;
-      const item = new vscode.TreeItem(label, (node.kind === 'route' || node.kind === 'routeTemplate') && (await this.getChildren(node)).length
+      const collapsible = node.kind === 'route'
+        ? (await this.getChildren(node)).length > 0
+        : node.kind === 'routeTemplate'
+          ? await this.hasScriptOwnerChildren(session, node)
+          : false;
+      const item = new vscode.TreeItem(label, collapsible
         ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
       item.iconPath = sidebarIcon(node.kind === 'route' ? rowIcon : node.kind === 'routeTemplate' ? 'template' :
         /\.[jt]s$/.test(node.projectPath) ? scriptIcon(node.projectPath) : node.projectPath.endsWith('.twig') ? 'template' : 'consumer');
@@ -792,12 +800,18 @@ Extends ${node.name}.`;
       const routes = node.kind === 'controllerMethod' ? controllerRoutes(this.sessions, session, node) : [];
       const routeLabels = [...new Set(routes.map((route) => `${route.methods} ${route.path}`))];
       const templateNames = [...new Set(sites.map((site) => site.templateName))];
+      const actionMethods = controller ? controllerActionMethods(this.sessions, session, node) : [];
+      const hasChildren = template
+        ? true
+        : controller
+          ? actionMethods.length > 0 || controllerDependencies(this.sessions, session, node).length > 0 ||
+            (await controllerScripts(this.sessions, session, node)).length > 0
+          : false;
       const item = new vscode.TreeItem(template ? node.name : controller ? node.className.split('\\').at(-1)! :
         routeLabels.length ? routeLabels.join(' · ') : `${node.methodName}()`,
         // A controller holds its actions whether or not any renders; an
         // action holds only what it renders.
-        (await this.getChildren(node)).length === 0
-          ? vscode.TreeItemCollapsibleState.None : vscode.TreeItemCollapsibleState.Collapsed);
+        hasChildren ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
       // An action wears what it produces: the object for JSON, the leaf for
       // Twig, and the plain method icon for one that does neither. Read from
       // the action itself rather than from its route, so a row does not
@@ -808,7 +822,7 @@ Extends ${node.name}.`;
       if (!template) {
         // The number of actions listed beneath it, rendering or not. An
         // action names its method; what it renders is the row above it.
-        item.description = controller ? String(controllerActionMethods(this.sessions, session, node).length)
+        item.description = controller ? String(actionMethods.length)
           : routes.length ? `${node.methodName}()` : '';
         if (routes.length) {
           item.tooltip += `\n\nRoutes:\n${routes.map((route) => `${route.methods} ${route.path} (${route.name})`).join('\n')}`;
@@ -950,7 +964,7 @@ Extends ${node.name}.`;
       return opens(item, session.uriOf(node.projectPath), 'Open file');
     }
     const template = session.lookup(node.name);
-    const item = new vscode.TreeItem(basename(templatePath(node.name)), (await this.getChildren(node)).length
+    const item = new vscode.TreeItem(basename(templatePath(node.name)), await this.hasScriptOwnerChildren(session, node)
       ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
     item.iconPath = sidebarIcon('template');
     if (template !== undefined) {
@@ -967,9 +981,21 @@ Extends ${node.name}.`;
     return item;
   }
 
+  /** Short-circuiting check so unexpanded template rows avoid async style/script work when sync rows exist. */
+  private async hasScriptOwnerChildren(session: ProjectSession, node: ScriptOwner): Promise<boolean> {
+    if (node.kind === 'controllerTemplate') { return true; }
+    if (incomingTemplateRows(this.sessions, session, node).length > 0) { return true; }
+    if (entrypointsForOwner(this.sessions, session, node).length > 0) { return true; }
+    if (templateControllers(this.sessions, session, templatesForOwner(this.sessions, session, node)).length > 0) { return true; }
+    if ((await scriptsForOwner(this.sessions, session, node)).length > 0) { return true; }
+    return (await stylesForOwner(this.sessions, session, node)).length > 0;
+  }
+
   dispose(): void {
+    this.disposed = true;
     if (this.renderRefreshTimer !== undefined) {
       clearTimeout(this.renderRefreshTimer);
+      this.renderRefreshTimer = undefined;
     }
     for (const subscription of this.subscriptions) {
       subscription.dispose();
@@ -983,6 +1009,7 @@ export class WickerSidebar implements vscode.Disposable {
   private readonly provider: ProjectTreeProvider;
   private readonly view: vscode.TreeView<SidebarNode>;
   private readonly subscriptions: vscode.Disposable[];
+  private disposed = false;
 
   constructor(private readonly sessions: SessionManager, private readonly workspaceState: vscode.Memento) {
     const showBundles = workspaceState.get<unknown>(SHOW_BUNDLES_KEY) === true;
@@ -1054,6 +1081,7 @@ export class WickerSidebar implements vscode.Disposable {
   }
 
   finishLoading(): void {
+    if (this.disposed) { return; }
     this.view.message = '';
     this.provider.refresh();
   }
@@ -1073,7 +1101,13 @@ export class WickerSidebar implements vscode.Disposable {
     if (session === undefined) { return; }
     const found = await target(session);
     if (found === undefined || !this.sessions.owns(session, found.projectPath)) { return; }
-    const document = await vscode.workspace.openTextDocument(session.uriOf(found.projectPath));
+    let document: vscode.TextDocument;
+    try {
+      document = await vscode.workspace.openTextDocument(session.uriOf(found.projectPath));
+    } catch {
+      this.provider.refresh();
+      return;
+    }
     // Opening a file can reindex. Resolved again, so a row built before an
     // edit above its target goes nowhere rather than to the old offset, and a
     // target that has moved to another file or gone is not opened at all.
@@ -1158,7 +1192,8 @@ export class WickerSidebar implements vscode.Disposable {
   }
 
   /** The row's own open, in the editor group beside the active one. */
-  private async openToSide(node: SidebarNode): Promise<void> {
+  private async openToSide(node: SidebarNode | undefined): Promise<void> {
+    if (node === undefined) { return; }
     const command = (await this.provider.getTreeItem(node)).command;
     if (command === undefined || !OPENERS.has(command.command)) { return; }
     const beside: OpenOptions = { beside: true };
@@ -1167,7 +1202,8 @@ export class WickerSidebar implements vscode.Disposable {
       command.command === 'vscode.open' ? vscode.ViewColumn.Beside : beside);
   }
 
-  private async revealInExplorer(node: SidebarNode): Promise<void> {
+  private async revealInExplorer(node: SidebarNode | undefined): Promise<void> {
+    if (node === undefined) { return; }
     const uri = (await this.provider.getTreeItem(node)).resourceUri;
     if (uri !== undefined) { await vscode.commands.executeCommand('revealInExplorer', uri); }
   }
@@ -1269,11 +1305,16 @@ export class WickerSidebar implements vscode.Disposable {
     if (node.kind === 'template' && !this.provider.isTemplateVisible(node.root, node.name)) {
       await this.setShowBundleTemplates(true);
     }
-    await this.view.reveal(node, { select: true, focus: true });
-    return true;
+    try {
+      await this.view.reveal(node, { select: true, focus: true });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const subscription of this.subscriptions) {
       subscription.dispose();
     }
@@ -1560,13 +1601,46 @@ function controllerSites(sessions: SessionManager, session: ProjectSession, node
     (site.methodName === node.methodName && (node.kind !== 'controllerTemplate' || site.templateName === node.name))) ?? [];
 }
 
+interface ControllerRouteLookup {
+  readonly phpVersion: number;
+  readonly routes: readonly SymfonyRoute[];
+  readonly byController: ReadonlyMap<string, readonly string[]>;
+  readonly byMethod: ReadonlyMap<string, readonly SymfonyRoute[]>;
+}
+
+const controllerRouteMemo = new WeakMap<object, ControllerRouteLookup>();
+
+function controllerRouteLookup(sessions: SessionManager, session: ProjectSession): ControllerRouteLookup {
+  const index = frontendIndex(sessions, session);
+  const existing = controllerRouteMemo.get(index);
+  if (existing !== undefined && existing.phpVersion === index.phpVersion && existing.routes === session.frontend.routes) {
+    return existing;
+  }
+  const byControllerSets = new Map<string, Set<string>>();
+  const byMethod = new Map<string, SymfonyRoute[]>();
+  for (const route of session.frontend.routes) {
+    const target = routeAction(sessions, session, route);
+    if (target === undefined) { continue; }
+    const ctrlKey = `${target.projectPath}\u0000${target.action.className}`;
+    let methods = byControllerSets.get(ctrlKey);
+    if (methods === undefined) { methods = new Set(); byControllerSets.set(ctrlKey, methods); }
+    methods.add(target.action.methodName);
+    const methodKey = `${ctrlKey}\u0000${target.action.methodName}`;
+    const list = byMethod.get(methodKey);
+    if (list === undefined) { byMethod.set(methodKey, [route]); }
+    else { list.push(route); }
+  }
+  const byController = new Map<string, readonly string[]>();
+  for (const [key, set] of byControllerSets) { byController.set(key, [...set]); }
+  for (const list of byMethod.values()) { list.sort(compareRoutePaths); }
+  const lookup: ControllerRouteLookup = { phpVersion: index.phpVersion, routes: session.frontend.routes, byController, byMethod };
+  controllerRouteMemo.set(index, lookup);
+  return lookup;
+}
+
 function controllerRoutes(sessions: SessionManager, session: ProjectSession,
   node: ControllerIdentity & { readonly methodName: string }): readonly SymfonyRoute[] {
-  return session.frontend.routes.filter((route) => {
-    const target = routeAction(sessions, session, route);
-    return target?.projectPath === node.projectPath && target.action.className === node.className &&
-      target.action.methodName === node.methodName;
-  }).sort(compareRoutePaths);
+  return controllerRouteLookup(sessions, session).byMethod.get(`${node.projectPath}\u0000${node.className}\u0000${node.methodName}`) ?? [];
 }
 
 /**
@@ -1580,11 +1654,7 @@ function controllerRoutes(sessions: SessionManager, session: ProjectSession,
 function controllerActionMethods(sessions: SessionManager, session: ProjectSession,
   node: ControllerNode): readonly string[] {
   const rendering = controllerSites(sessions, session, node).map((site) => site.methodName!);
-  const routed = session.frontend.routes.flatMap((route) => {
-    const target = routeAction(sessions, session, route);
-    return target?.projectPath === node.projectPath && target.action.className === node.className
-      ? [target.action.methodName] : [];
-  });
+  const routed = controllerRouteLookup(sessions, session).byController.get(`${node.projectPath}\u0000${node.className}`) ?? [];
   return [...new Set([...rendering, ...routed])];
 }
 

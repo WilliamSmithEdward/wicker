@@ -46,6 +46,11 @@ const LAYOUT_TEMPLATE = 'base.html.twig';
 /** Trees that are generated or installed rather than written. */
 const GENERATED_DIRECTORIES = ['var', 'node_modules', '.git'];
 
+/** Max single source-map file size cached on demand (matches core's sourceMaps cap). */
+const MAX_SOURCE_MAP_BYTES = 1_000_000;
+/** Max total source-map bytes held per session across on-demand reads. */
+const MAX_SOURCE_MAPS_TOTAL_BYTES = 8 * 1024 * 1024;
+
 /**
  * How many times a refresh may rebuild before handing back to the debounce.
  *
@@ -123,8 +128,11 @@ export class ProjectSession implements vscode.Disposable {
   private consoleAnswered = false;
   /** How long the console took over each command, the last time it was asked. */
   private readonly timings = new Map<string, ConsoleTiming>();
-  /** Files read from disk on demand, cleared whenever the project is rebuilt. */
+  /** Files read from disk on demand, bounded by size and cleared on rebuild or dispose. */
   private readonly sourceMaps = new Map<string, string | undefined>();
+  private sourceMapsBytes = 0;
+  private sourceMapRevision = 0;
+  private consoleRunner: ProcessConsoleRunner | undefined;
   private disposed = false;
 
   /** Fires after the index has been rebuilt. */
@@ -165,6 +173,9 @@ export class ProjectSession implements vscode.Disposable {
   }
 
   get components(): ComponentDiscovery { return this.componentInfo; }
+
+  /** Bumped whenever on-demand source maps are cleared or invalidated on disk. */
+  get sourceMapVersion(): number { return this.sourceMapRevision; }
 
   /**
    * Applies every buffer edit the trackers are still holding.
@@ -269,7 +280,7 @@ export class ProjectSession implements vscode.Disposable {
    */
   async rebuildIndexes(templates: TwigTemplateIndex, force = false): Promise<void> {
     // A map read before this point described files as they were then.
-    this.sourceMaps.clear();
+    this.clearSourceMaps();
     const found = await this.frontendSources.refresh();
     const known: KnownSources = (path) => {
       const file = this.frontendSources.index.get(path);
@@ -305,10 +316,43 @@ export class ProjectSession implements vscode.Disposable {
     const indexed = this.frontendSources.index.get(projectPath);
     if (indexed?.sourceRetained) { return indexed.source; }
     if (!this.sourceMaps.has(projectPath)) {
-      this.sourceMaps.set(projectPath,
-        await this.fileSystem.readFile(joinProjectPath(this.project.root, projectPath)));
+      const content = await this.fileSystem.readFile(joinProjectPath(this.project.root, projectPath), MAX_SOURCE_MAP_BYTES);
+      if (this.disposed) { return undefined; }
+      this.rememberSourceMap(projectPath, content);
     }
     return this.sourceMaps.get(projectPath);
+  }
+
+  private rememberSourceMap(projectPath: string, content: string | undefined): void {
+    const previous = this.sourceMaps.get(projectPath);
+    if (previous !== undefined) {
+      this.sourceMapsBytes -= previous.length;
+      this.sourceMaps.delete(projectPath);
+    }
+    const added = content?.length ?? 0;
+    while (this.sourceMaps.size > 0 && (this.sourceMapsBytes + added > MAX_SOURCE_MAPS_TOTAL_BYTES || this.sourceMaps.size >= 256)) {
+      const oldest = this.sourceMaps.entries().next().value;
+      if (oldest === undefined) { break; }
+      this.sourceMaps.delete(oldest[0]);
+      if (oldest[1] !== undefined) { this.sourceMapsBytes -= oldest[1].length; }
+    }
+    this.sourceMaps.set(projectPath, content);
+    this.sourceMapsBytes += added;
+  }
+
+  private forgetSourceMap(projectPath: string): boolean {
+    if (!this.sourceMaps.has(projectPath)) { return false; }
+    const existing = this.sourceMaps.get(projectPath);
+    this.sourceMaps.delete(projectPath);
+    if (existing !== undefined) { this.sourceMapsBytes -= existing.length; }
+    this.sourceMapRevision++;
+    return true;
+  }
+
+  private clearSourceMaps(): void {
+    this.sourceMaps.clear();
+    this.sourceMapsBytes = 0;
+    this.sourceMapRevision++;
   }
 
   get index(): TwigTemplateIndex {
@@ -472,9 +516,25 @@ export class ProjectSession implements vscode.Disposable {
     if (SCOPE_WIDTH[scope] > SCOPE_WIDTH[this.pendingScope]) { this.pendingScope = scope; }
   }
 
+  /** Shared runner per session, recreated only when settings change and disposed on teardown. */
+  private activeRunner(): ProcessConsoleRunner | undefined {
+    const fresh = ProcessConsoleRunner.create(this.project.root);
+    if (fresh === undefined) {
+      this.consoleRunner?.dispose();
+      this.consoleRunner = undefined;
+      return undefined;
+    }
+    if (this.consoleRunner !== undefined && this.consoleRunner.configurationKey() === fresh.configurationKey()) {
+      return this.consoleRunner;
+    }
+    this.consoleRunner?.dispose();
+    this.consoleRunner = fresh;
+    return fresh;
+  }
+
   /** The console, answering configuration questions from the last time it was asked. */
   private rememberingRunner(): ConsoleRunner | undefined {
-    const inner = ProcessConsoleRunner.create(this.project.root);
+    const inner = this.activeRunner();
     return inner === undefined ? undefined
       : new RememberingRunner({ run: (args) => this.timed(inner, args) }, this.consoleAnswers, this.memory, this.project.root);
   }
@@ -499,7 +559,7 @@ export class ProjectSession implements vscode.Disposable {
   private async confirmRememberedConfiguration(): Promise<boolean> {
     const unconfirmed = CONFIGURATION_COMMANDS.filter((command) =>
       this.consoleAnswers.get(JSON.stringify(command))?.remembered === true);
-    const inner = ProcessConsoleRunner.create(this.project.root);
+    const inner = this.activeRunner();
     if (unconfirmed.length === 0 || inner === undefined || this.loaderPathInfo.source !== 'console') { return false; }
     const answers = await Promise.all(unconfirmed.map(async (command) => ({ command, now: await this.timed(inner, command) })));
     if (this.disposed) { return false; }
@@ -579,12 +639,15 @@ export class ProjectSession implements vscode.Disposable {
 
   private installWatchers(): void {
     const watch = (pattern: string, onAny: (uri: vscode.Uri) => void): void => {
+      // Ignore change events so VS Code does not stream edit IPC traffic for
+      // templates/scripts when only creation and deletion affect discovery.
       const watcher = vscode.workspace.createFileSystemWatcher(
         new vscode.RelativePattern(this.rootUri, pattern),
+        false,
+        true,
+        false,
       );
-      watcher.onDidCreate(onAny);
-      watcher.onDidDelete(onAny);
-      this.watchers.push(watcher);
+      this.watchers.push(watcher, watcher.onDidCreate(onAny), watcher.onDidDelete(onAny));
     };
 
     // Template files: creation and deletion change what resolves. Edits do not,
@@ -607,7 +670,7 @@ export class ProjectSession implements vscode.Disposable {
     const mapWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(this.rootUri, '**/*.map'));
     const forgetMap = (uri: vscode.Uri): void => {
       const path = this.relativePathOf(enginePathOf(uri));
-      if (path !== undefined && this.sourceMaps.delete(path)) { this.changed.fire(); }
+      if (path !== undefined && this.forgetSourceMap(path)) { this.changed.fire(); }
     };
     this.watchers.push(mapWatcher, mapWatcher.onDidCreate(forgetMap),
       mapWatcher.onDidChange(forgetMap), mapWatcher.onDidDelete(forgetMap));
@@ -625,10 +688,12 @@ export class ProjectSession implements vscode.Disposable {
       const scope = this.scopeOfChange(uri);
       if (scope !== undefined) { this.scheduleRefresh(scope); }
     };
-    configWatcher.onDidCreate(refreshEnvironment);
-    configWatcher.onDidDelete(refreshEnvironment);
-    configWatcher.onDidChange(refreshEnvironment);
-    this.watchers.push(configWatcher);
+    this.watchers.push(
+      configWatcher,
+      configWatcher.onDidCreate(refreshEnvironment),
+      configWatcher.onDidDelete(refreshEnvironment),
+      configWatcher.onDidChange(refreshEnvironment),
+    );
     const dirty = new Set(vscode.workspace.textDocuments.filter((document) =>
       document.isDirty && this.affectsTwigEnvironment(document.uri)).map((document) => document.uri.toString()));
     const dirtyStateChanged = (document: vscode.TextDocument): void => {
@@ -646,8 +711,12 @@ export class ProjectSession implements vscode.Disposable {
       vscode.workspace.onDidChangeTextDocument((event) => dirtyStateChanged(event.document)),
       vscode.workspace.onDidSaveTextDocument((document) => refreshEnvironment(document.uri)),
       vscode.workspace.onDidCloseTextDocument((document) => {
-        dirty.delete(document.uri.toString());
-        refreshEnvironment(document.uri);
+        // Only refresh when closing a document that actually discarded unsaved
+        // edits; closing an unmodified preview or GC'd document changed nothing.
+        if (dirty.delete(document.uri.toString())) {
+          this.changed.fire();
+          refreshEnvironment(document.uri);
+        }
       }),
     );
   }
@@ -656,7 +725,12 @@ export class ProjectSession implements vscode.Disposable {
     this.disposed = true;
     if (this.refreshTimer !== undefined) {
       clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
     }
+    this.consoleRunner?.dispose();
+    this.consoleRunner = undefined;
+    this.clearSourceMaps();
+    this.consoleAnswers.clear();
     for (const watcher of this.watchers) {
       watcher.dispose();
     }
@@ -834,9 +908,13 @@ async function indexTemplates(
  */
 export class SessionManager implements vscode.Disposable {
   private readonly sessions = new Map<string, ProjectSession>();
+  /** In-flight creations keyed by folder URI, preventing duplicate sessions or post-dispose leaks. */
+  private readonly pending = new Map<string, Promise<ProjectSession | undefined>>();
+  private readonly generations = new Map<string, number>();
   private readonly changed = new vscode.EventEmitter<void>();
   private readonly renderSitesChanged = new vscode.EventEmitter<void>();
   private layout = 0;
+  private disposed = false;
 
   /**
    * What the set of open projects is on.
@@ -887,21 +965,42 @@ export class SessionManager implements vscode.Disposable {
 
   /** Detects a folder's project, indexes its files and puts it in the tree. */
   private async publish(folder: vscode.WorkspaceFolder): Promise<ProjectSession | undefined> {
+    if (this.disposed) { return undefined; }
     const key = folder.uri.toString();
     if (this.sessions.has(key)) {
       return undefined;
     }
-    const session = await ProjectSession.create(folder, this.memory);
-    if (session === undefined) {
-      return undefined;
+    const inFlight = this.pending.get(key);
+    if (inFlight !== undefined) {
+      return inFlight;
     }
-    session.onDidChange(() => this.changed.fire());
-    session.renderSites.onDidChange(() => this.renderSitesChanged.fire());
-    session.frontendSources.onDidChange(() => this.renderSitesChanged.fire());
-    this.sessions.set(key, session);
-    this.layout++;
-    this.changed.fire();
-    return session;
+    const generation = (this.generations.get(key) ?? 0) + 1;
+    this.generations.set(key, generation);
+    const creation = (async (): Promise<ProjectSession | undefined> => {
+      const session = await ProjectSession.create(folder, this.memory);
+      if (session === undefined) {
+        return undefined;
+      }
+      // If the manager was disposed or the folder was removed/re-added while
+      // indexing was in flight, tear down immediately so watchers never leak.
+      if (this.disposed || this.generations.get(key) !== generation || this.sessions.has(key)) {
+        session.dispose();
+        return undefined;
+      }
+      session.onDidChange(() => { if (!this.disposed) { this.changed.fire(); } });
+      session.renderSites.onDidChange(() => { if (!this.disposed) { this.renderSitesChanged.fire(); } });
+      session.frontendSources.onDidChange(() => { if (!this.disposed) { this.renderSitesChanged.fire(); } });
+      this.sessions.set(key, session);
+      this.layout++;
+      this.changed.fire();
+      return session;
+    })().finally(() => {
+      if (this.pending.get(key) === creation) {
+        this.pending.delete(key);
+      }
+    });
+    this.pending.set(key, creation);
+    return creation;
   }
 
   /**
@@ -914,16 +1013,18 @@ export class SessionManager implements vscode.Disposable {
    * alongside everything else.
    */
   private async ask(session: ProjectSession): Promise<void> {
-    if (!session.consolePending) { return; }
+    if (this.disposed || !session.consolePending) { return; }
     await session.refresh('php');
   }
 
   removeFolder(folder: vscode.WorkspaceFolder): void {
     const key = folder.uri.toString();
+    // Bump generation so any in-flight publish() disposes on completion instead of registering.
+    this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
     this.sessions.get(key)?.dispose();
     if (this.sessions.delete(key)) {
       this.layout++;
-      this.changed.fire();
+      if (!this.disposed) { this.changed.fire(); }
     }
   }
 
@@ -1039,6 +1140,8 @@ export class SessionManager implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.pending.clear();
     for (const session of this.sessions.values()) {
       session.dispose();
     }

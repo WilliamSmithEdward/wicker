@@ -7,6 +7,9 @@ import { enginePathOf } from './paths.js';
 
 const decoder = new TextDecoder('utf-8');
 
+/** Hard ceiling on a single file decoded into extension-host memory. */
+const DEFAULT_MAX_READ_BYTES = 16 * 1024 * 1024;
+
 /**
  * Text already read during this rebuild, if any.
  *
@@ -68,9 +71,17 @@ export class VsCodeFileSystem implements WickerFileSystem {
     this.rootPath = enginePathOf(rootUri);
   }
 
-  async readFile(absolutePath: string): Promise<string | undefined> {
+  async readFile(absolutePath: string, maxBytes = DEFAULT_MAX_READ_BYTES): Promise<string | undefined> {
     try {
-      const bytes = await vscode.workspace.fs.readFile(this.toUri(absolutePath));
+      const uri = this.toUri(absolutePath);
+      const stat = await vscode.workspace.fs.stat(uri);
+      if ((stat.type & vscode.FileType.File) === 0 || stat.size > maxBytes) {
+        return undefined;
+      }
+      const bytes = await vscode.workspace.fs.readFile(uri);
+      if (bytes.byteLength > maxBytes) {
+        return undefined;
+      }
       return decoder.decode(bytes);
     } catch {
       // Missing, unreadable, or a directory. All mean "nothing to read here",
@@ -104,7 +115,9 @@ export class VsCodeFileSystem implements WickerFileSystem {
 
     const result: DirectoryEntry[] = [];
     for (const [name, type] of entries) {
-      if ((type & vscode.FileType.Directory) !== 0) {
+      // Skip symlinked directories to prevent cyclic directory walks from
+      // looping indefinitely; matches NodeFileSystem.readDirectory().
+      if ((type & vscode.FileType.Directory) !== 0 && (type & vscode.FileType.SymbolicLink) === 0) {
         result.push({ name, type: 'directory' });
       } else if ((type & vscode.FileType.File) !== 0) {
         result.push({ name, type: 'file' });

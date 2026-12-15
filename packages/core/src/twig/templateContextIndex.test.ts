@@ -203,4 +203,11 @@ describe('Twig rendering context', () => {
     const extra = vars.find((v) => v.name === 'extra')!;
     expect(extra.origins[0]?.label).toBe('Twig types (\\App\\Dto\\Extra)');
   });
+
+  it('normalizes project paths in remove() and variablesFor() so entries and sourceSize never leak', async () => {
+    const f = await fixture({ 'page.twig': '{% set local = 1 %}{{ § }}' });
+    expect(names(f.contexts.variablesFor('templates\\page.twig', 20, f.templates, f.renders))).toContain('local');
+    f.contexts.remove('./templates\\page.twig');
+    expect(f.contexts.sourcePaths()).not.toContain('templates/page.twig');
+  });
 });

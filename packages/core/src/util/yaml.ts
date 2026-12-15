@@ -88,21 +88,30 @@ interface Cursor {
   index: number;
 }
 
+const MAX_YAML_DEPTH = 64;
+
 /** Parses the block of lines at or below the given indentation. */
-function parseBlock(lines: readonly Line[], cursor: Cursor, indent: number): YamlValue {
+function parseBlock(lines: readonly Line[], cursor: Cursor, indent: number, depth = 0): YamlValue {
   const first = lines[cursor.index];
   if (first === undefined) {
     return null;
   }
+  if (depth >= MAX_YAML_DEPTH) {
+    while (cursor.index < lines.length && lines[cursor.index]!.indent >= indent) {
+      cursor.index += 1;
+    }
+    return null;
+  }
   return first.content.startsWith('- ') || first.content === '-'
-    ? parseSequence(lines, cursor, indent)
-    : parseMapping(lines, cursor, indent);
+    ? parseSequence(lines, cursor, indent, depth)
+    : parseMapping(lines, cursor, indent, depth);
 }
 
 function parseMapping(
   lines: readonly Line[],
   cursor: Cursor,
   indent: number,
+  depth = 0,
 ): Record<string, YamlValue> {
   const result: Record<string, YamlValue> = {};
 
@@ -127,19 +136,19 @@ function parseMapping(
     const { key, rest } = split;
 
     if (rest.length > 0) {
-      result[key] = parseScalar(rest);
+      result[key] = parseScalar(rest, depth + 1);
       continue;
     }
 
     // No inline value: the value is the nested block, if one follows.
     const next = lines[cursor.index];
-    result[key] = next !== undefined && next.indent > indent ? parseBlock(lines, cursor, next.indent) : null;
+    result[key] = next !== undefined && next.indent > indent ? parseBlock(lines, cursor, next.indent, depth + 1) : null;
   }
 
   return result;
 }
 
-function parseSequence(lines: readonly Line[], cursor: Cursor, indent: number): YamlValue[] {
+function parseSequence(lines: readonly Line[], cursor: Cursor, indent: number, depth = 0): YamlValue[] {
   const result: YamlValue[] = [];
 
   while (cursor.index < lines.length) {
@@ -154,7 +163,7 @@ function parseSequence(lines: readonly Line[], cursor: Cursor, indent: number): 
     if (rest.length > 0) {
       const entry = splitKey(rest);
       if (entry === undefined) {
-        result.push(parseScalar(rest));
+        result.push(parseScalar(rest, depth + 1));
         continue;
       }
 
@@ -164,22 +173,22 @@ function parseSequence(lines: readonly Line[], cursor: Cursor, indent: number): 
       const item: Record<string, YamlValue> = {};
 
       if (entry.rest.length > 0) {
-        item[entry.key] = parseScalar(entry.rest);
+        item[entry.key] = parseScalar(entry.rest, depth + 1);
       } else {
         const nested = lines[cursor.index];
         item[entry.key] =
           nested !== undefined && nested.indent > keyColumn
-            ? parseBlock(lines, cursor, nested.indent)
+            ? parseBlock(lines, cursor, nested.indent, depth + 1)
             : null;
       }
 
-      Object.assign(item, parseMapping(lines, cursor, keyColumn));
+      Object.assign(item, parseMapping(lines, cursor, keyColumn, depth + 1));
       result.push(item);
       continue;
     }
 
     const next = lines[cursor.index];
-    result.push(next !== undefined && next.indent > indent ? parseBlock(lines, cursor, next.indent) : null);
+    result.push(next !== undefined && next.indent > indent ? parseBlock(lines, cursor, next.indent, depth + 1) : null);
   }
 
   return result;
@@ -219,11 +228,11 @@ function splitKey(content: string): { key: string; rest: string } | undefined {
   return undefined;
 }
 
-function parseScalar(raw: string): YamlValue {
+function parseScalar(raw: string, depth = 0): YamlValue {
   const value = raw.trim();
 
   if (value.startsWith('[')) {
-    return parseFlowSequence(value);
+    return depth >= MAX_YAML_DEPTH ? [] : parseFlowSequence(value, depth + 1);
   }
   if (value.startsWith("'") || value.startsWith('"')) {
     return unquote(value);
@@ -258,18 +267,21 @@ function parseScalar(raw: string): YamlValue {
 }
 
 /** Reads `[a, 'b', c]`, splitting only at top level and outside quotes. */
-function parseFlowSequence(raw: string): YamlValue[] {
+function parseFlowSequence(raw: string, depth = 0): YamlValue[] {
+  if (depth >= MAX_YAML_DEPTH) {
+    return [];
+  }
   const inner = raw.slice(1, raw.endsWith(']') ? -1 : undefined);
   const items: YamlValue[] = [];
 
-  let depth = 0;
+  let nesting = 0;
   let quote: string | undefined;
   let start = 0;
 
   const push = (end: number): void => {
     const piece = inner.slice(start, end).trim();
     if (piece.length > 0) {
-      items.push(parseScalar(piece));
+      items.push(parseScalar(piece, depth + 1));
     }
     start = end + 1;
   };
@@ -287,10 +299,10 @@ function parseFlowSequence(raw: string): YamlValue[] {
     if (char === "'" || char === '"') {
       quote = char;
     } else if (char === '[') {
-      depth += 1;
+      nesting += 1;
     } else if (char === ']') {
-      depth -= 1;
-    } else if (char === ',' && depth === 0) {
+      nesting -= 1;
+    } else if (char === ',' && nesting === 0) {
       push(index);
     }
   }

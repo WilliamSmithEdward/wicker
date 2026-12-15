@@ -1,9 +1,14 @@
-import { cssImports, cssUrls, importSpecifiers } from '@wicker/core';
+import { cssImports, cssUrls, importSpecifiers, type FrontendFile } from '@wicker/core';
 
 import { frontendIndex, isStylesheet, referencedAssetPath, resolveSpecifier } from './frontendProject.js';
 import { walkTemplates } from './relatedScripts.js';
 import type { ProjectSession, SessionManager } from './session.js';
 import { basename } from './paths.js';
+
+/** Hard depth ceiling for expandable loading chains so cyclic or deep graphs cannot grow unboundedly. */
+export const MAX_CHAIN_DEPTH = 32;
+
+const parsedSpecifiers = new WeakMap<FrontendFile, readonly { readonly text: string; readonly how: string }[]>();
 
 export interface ChainEntry {
   readonly projectPath: string;
@@ -48,23 +53,29 @@ export function templateEntrypoints(sessions: SessionManager, session: ProjectSe
  * broken row: the import diagnostics already report it where it is written.
  */
 export function chainChildren(sessions: SessionManager, session: ProjectSession,
-  projectPath: string): readonly ChainEntry[] {
+  projectPath: string, ancestors: ReadonlySet<string> = new Set()): readonly ChainEntry[] {
+  if (ancestors.size >= MAX_CHAIN_DEPTH) { return []; }
   const index = frontendIndex(sessions, session);
-  const source = index.get(projectPath)?.source;
-  if (source === undefined) { return []; }
+  const indexed = index.get(projectPath);
+  if (indexed === undefined || !indexed.sourceRetained) { return []; }
 
-  const stylesheet = isStylesheet(projectPath);
-  const specifiers = stylesheet
-    ? [...cssImports(source), ...cssUrls(source)].map((entry) => ({ text: entry.specifier, how: 'imported by' }))
-    : importSpecifiers(source).map((entry) => ({ text: entry.specifier, how: entry.dynamic ? 'imported on demand by' : 'imported by' }));
+  let specifiers = parsedSpecifiers.get(indexed);
+  if (specifiers === undefined) {
+    const stylesheet = isStylesheet(projectPath);
+    specifiers = stylesheet
+      ? [...cssImports(indexed.source), ...cssUrls(indexed.source)].map((entry) => ({ text: entry.specifier, how: 'imported by' }))
+      : importSpecifiers(indexed.source).map((entry) => ({ text: entry.specifier, how: entry.dynamic ? 'imported on demand by' : 'imported by' }));
+    parsedSpecifiers.set(indexed, specifiers);
+  }
 
   const file = basename(projectPath);
   const found = new Map<string, string>();
   for (const specifier of specifiers) {
     const target = resolveSpecifier(sessions, session, projectPath, specifier.text);
     // A specifier resolving to nothing is reported where it is written, by the
-    // import diagnostics. A row here would say it twice and explain it less.
-    if (target === undefined || target === projectPath) { continue; }
+    // import diagnostics. Skip direct self-imports and ancestor paths so cyclic
+    // import graphs terminate instead of expanding forever.
+    if (target === undefined || target === projectPath || ancestors.has(target)) { continue; }
     found.set(target, `${specifier.how} ${file}`);
   }
 

@@ -1584,6 +1584,56 @@ export default class extends Controller {
       try { await vscode.workspace.fs.delete(formUri); } catch { /* Already absent. */ }
     }
   });
+
+  test('resolves Stimulus hover/actions and cyclic loading chains without opening background TextDocuments', async () => {
+    const cycleA = uri('assets/wicker_cycle_a.js');
+    const cycleB = uri('assets/wicker_cycle_b.js');
+    const pngUri = uri('assets/wicker_probe.png');
+    try {
+      await vscode.workspace.fs.writeFile(cycleA, Buffer.from("import './wicker_cycle_b.js';\n"));
+      await vscode.workspace.fs.writeFile(cycleB, Buffer.from("import './wicker_cycle_a.js';\n"));
+      await vscode.workspace.fs.writeFile(pngUri, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      await vscode.commands.executeCommand('wicker.reindex');
+
+      // Ctrl-click/Go to Definition on a binary asset resolves directly via stat without openTextDocument().
+      const assetTpl = `<img src="{{ asset('wicker_probe.png') }}">`;
+      await replace(page, assetTpl);
+      const links = await definitions(page, page.positionAt(assetTpl.indexOf('wicker_probe.png') + 3));
+      assert.equal(links.length, 1, 'binary asset should still resolve to a definition link');
+      assert.equal(links[0]!.targetUri.toString(), pngUri.toString());
+
+      // Cyclic JS imports in the sidebar loading chain must stop instead of expanding forever.
+      const sessions = memorySessions();
+      await sessions.initialize();
+      const tree = new ProjectTreeProvider(sessions);
+      try {
+        await replace(page, `<script src="{{ asset('wicker_cycle_a.js') }}"></script>`);
+        const root = (await tree.getChildren()).find((node) => node.root.toString() === uri('').toString())!;
+        const leaf = { kind: 'template' as const, root: root.root, name: TWIG.slice(10) };
+        let loadedA: SidebarNode | undefined;
+        await eventually(async () => {
+          loadedA = (await tree.getChildren(leaf))
+            .find((node) => node.kind === 'loaded' && node.projectPath === 'assets/wicker_cycle_a.js');
+          return loadedA !== undefined;
+        });
+        assert.ok(loadedA);
+        const childrenA = await tree.getChildren(loadedA);
+        assert.equal(childrenA.length, 1);
+        assert.equal((childrenA[0] as Extract<SidebarNode, { kind: 'loaded' }>).projectPath, 'assets/wicker_cycle_b.js');
+        const childrenB = await tree.getChildren(childrenA[0]);
+        assert.deepEqual(childrenB, [], 'cyclic import back to ancestor must terminate');
+      } finally {
+        tree.dispose();
+        sessions.dispose();
+      }
+    } finally {
+      await replace(page, pageSource);
+      for (const file of [cycleA, cycleB, pngUri]) {
+        try { await vscode.workspace.fs.delete(file); } catch { /* already gone */ }
+      }
+      await vscode.commands.executeCommand('wicker.reindex');
+    }
+  });
 });
 
 async function deleteDependencyFiles(files: readonly vscode.Uri[]): Promise<void> {

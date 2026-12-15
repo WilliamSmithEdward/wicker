@@ -3,8 +3,14 @@ import * as vscode from 'vscode';
 import { joinProjectPath, toProjectPath } from '@wicker/core';
 
 import { Deferred } from './debounce.js';
-import type { KnownSources, VsCodeFileSystem } from './fileSystem.js';
+import { readInBatches, type KnownSources, type VsCodeFileSystem } from './fileSystem.js';
 import { enginePathOf } from './paths.js';
+
+/** Hard per-file read ceiling for tracked sources, avoiding IPC/UTF-16 spikes on huge bundles. */
+const MAX_TRACKED_BYTES = 1_000_000;
+
+/** Short coalescing window for bursty watcher events (e.g. git checkout or composer install). */
+const WATCHER_BATCH_DELAY_MS = 25;
 
 /**
  * What the source trackers share.
@@ -21,25 +27,45 @@ export abstract class SourceTracker implements vscode.Disposable {
   protected disposed = false;
   private readonly subscriptions: vscode.Disposable[];
   private readonly pending = new Map<string, object>();
+  /** Watcher-triggered reloads, coalesced and drained in bounded batches. */
+  private readonly queuedReloads = new Set<string>();
+  private reloadTimer: ReturnType<typeof setTimeout> | undefined;
   /** Buffer edits, applied when typing pauses or a reader asks. */
   private readonly deferred = new Deferred<vscode.TextDocument>(300);
 
   protected constructor(protected readonly root: string, protected readonly fileSystem: VsCodeFileSystem, pattern: string) {
     this.rootUri = fileSystem.toUri(root);
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(this.rootUri, pattern));
-    const reload = (uri: vscode.Uri): void => {
+    const enqueueReload = (uri: vscode.Uri): void => {
       const path = this.pathOf(uri);
-      if (path !== undefined && this.watches(path)) { void this.load(path); }
+      if (path === undefined || !this.watches(path) || this.disposed) { return; }
+      this.queuedReloads.add(path);
+      if (this.reloadTimer === undefined) {
+        this.reloadTimer = setTimeout(() => {
+          this.reloadTimer = undefined;
+          const batch = [...this.queuedReloads];
+          this.queuedReloads.clear();
+          void readInBatches(batch, (item) => this.load(item), () => this.disposed);
+        }, WATCHER_BATCH_DELAY_MS);
+      }
     };
-    this.subscriptions = [watcher, watcher.onDidCreate(reload), watcher.onDidChange(reload),
+    this.subscriptions = [watcher, watcher.onDidCreate(enqueueReload), watcher.onDidChange(enqueueReload),
       watcher.onDidDelete((uri) => {
         const path = this.pathOf(uri);
-        if (path !== undefined) { this.drop(path); }
+        if (path !== undefined) {
+          this.queuedReloads.delete(path);
+          this.drop(path);
+        }
       }),
       vscode.workspace.onDidOpenTextDocument((document) => this.update(document)),
-      vscode.workspace.onDidChangeTextDocument((event) =>
-        this.deferred.schedule(event.document.uri.toString(), event.document, (document) => this.update(document))),
-      vscode.workspace.onDidCloseTextDocument((document) => reload(document.uri)),
+      vscode.workspace.onDidChangeTextDocument((event) => {
+        if (this.pathOf(event.document.uri) === undefined) { return; }
+        this.deferred.schedule(event.document.uri.toString(), event.document, (document) => this.update(document));
+      }),
+      vscode.workspace.onDidCloseTextDocument((document) => {
+        this.deferred.cancel(document.uri.toString());
+        enqueueReload(document.uri);
+      }),
     ];
   }
 
@@ -64,6 +90,11 @@ export abstract class SourceTracker implements vscode.Disposable {
 
   dispose(): void {
     this.disposed = true;
+    if (this.reloadTimer !== undefined) {
+      clearTimeout(this.reloadTimer);
+      this.reloadTimer = undefined;
+    }
+    this.queuedReloads.clear();
     this.pending.clear();
     this.deferred.dispose();
     for (const subscription of this.subscriptions) { subscription.dispose(); }
@@ -104,7 +135,7 @@ export abstract class SourceTracker implements vscode.Disposable {
     const request = {};
     this.pending.set(path, request);
     const absolute = joinProjectPath(this.root, path);
-    const disk = await this.fileSystem.readFile(absolute);
+    const disk = await this.fileSystem.readFile(absolute, MAX_TRACKED_BYTES);
     if (this.disposed || this.pending.get(path) !== request) { return; }
     this.pending.delete(path);
     const uri = this.fileSystem.toUri(absolute);

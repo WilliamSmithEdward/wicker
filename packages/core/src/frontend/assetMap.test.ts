@@ -159,4 +159,26 @@ describe('AssetMap', () => {
     expect(AssetMap.empty().logicalPaths()).toEqual([]);
     expect(AssetMap.empty().truncated).toBe(false);
   });
+
+  it('handles ? globs, multi-wildcard patterns without backtracking, and cyclic directory walks', async () => {
+    const withQuestion = { ...SETTINGS, excludedPatterns: ['?.map', 'foo/???.css', `${'*a'.repeat(10)}*b`] };
+    expect(assetExcluded(withQuestion, 'a.map')).toBe(true);
+    expect(assetExcluded(withQuestion, 'ab.map')).toBe(false);
+    expect(assetExcluded(withQuestion, 'foo/bar.css')).toBe(true);
+    expect(assetExcluded(withQuestion, 'foo/a/b.css')).toBe(false);
+    expect(assetExcluded(withQuestion, `${'a'.repeat(40)}c`)).toBe(false);
+
+    let reads = 0;
+    const cyclic = {
+      readFile: () => Promise.resolve(undefined),
+      stat: () => Promise.resolve({ type: 'directory' as const }),
+      readDirectory: () => {
+        reads++;
+        return Promise.resolve([{ name: 'loop', type: 'directory' as const }]);
+      },
+    };
+    const map = await AssetMap.build(cyclic, '/app', SETTINGS, { maxFiles: 10 });
+    expect(map.truncated).toBe(true);
+    expect(reads).toBeLessThan(100);
+  });
 });

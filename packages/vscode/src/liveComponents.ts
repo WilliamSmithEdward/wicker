@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { classToProjectPaths, liveComponentSource, liveReferences,
   type LiveComponentSource, type LiveMember, type LiveReference, type TwigComponent } from '@wicker/core';
 
-import { frontendIndex } from './frontendProject.js';
+import { MAX_ANALYZED_BYTES, frontendIndex } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
 import { rangeInSource, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
@@ -107,7 +107,7 @@ export function liveComponentDiagnostics(sessions: SessionManager, session: Proj
 function liveOf(sessions: SessionManager, document: vscode.TextDocument): Live | undefined {
   const session = sessions.sessionFor(document);
   const path = session?.relativePathOf(enginePathOf(document.uri));
-  if (!session || path === undefined || !path.endsWith('.twig')) { return undefined; }
+  if (!session || path === undefined || !path.endsWith('.twig') || document.getText().length > MAX_ANALYZED_BYTES) { return undefined; }
   const names = session.index.namesForProjectPath(path);
   const component = session.components.components.find((entry) => entry.live && entry.className !== undefined && names.includes(entry.template));
   const manifest = session.components.manifest;

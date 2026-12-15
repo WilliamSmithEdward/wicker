@@ -273,10 +273,22 @@ async function collectFiles(
    * once per level.
    */
   let level = [''];
+  let depth = 0;
+  let visitedDirs = 0;
   while (level.length > 0 && !truncated) {
+    if (depth > MAX_WALK_DEPTH) {
+      truncated = true;
+      break;
+    }
     const next: string[] = [];
     for (let at = 0; at < level.length && !truncated; at += LISTINGS_AT_ONCE) {
-      const listings = await Promise.all(level.slice(at, at + LISTINGS_AT_ONCE).map(
+      const batch = level.slice(at, at + LISTINGS_AT_ONCE);
+      visitedDirs += batch.length;
+      if (visitedDirs > MAX_WALK_DIRS) {
+        truncated = true;
+        break;
+      }
+      const listings = await Promise.all(batch.map(
         async (directory) => ({ directory, entries: await fileSystem.readDirectory(absoluteOf(directory)) })));
       for (const { directory, entries } of listings) {
         for (const entry of entries) {
@@ -286,7 +298,13 @@ async function collectFiles(
           }
           const relative = directory === '' ? entry.name : `${directory}/${entry.name}`;
           if (entry.type === 'directory') {
-            if (!skipDirectories.has(entry.name)) { next.push(relative); }
+            if (!skipDirectories.has(entry.name)) {
+              if (visitedDirs + next.length >= MAX_WALK_DIRS) {
+                truncated = true;
+                break;
+              }
+              next.push(relative);
+            }
           } else if (extensions.some((extension) => entry.name.endsWith(extension))) {
             files.push(relative);
           }
@@ -295,6 +313,7 @@ async function collectFiles(
       }
     }
     level = next;
+    depth++;
   }
   return { files, truncated };
 }
@@ -302,3 +321,5 @@ async function collectFiles(
 /** Directory listings to request together. Enough to hide the latency of one,
  * without opening an unbounded number of handles on a large tree. */
 const LISTINGS_AT_ONCE = 16;
+const MAX_WALK_DEPTH = 32;
+const MAX_WALK_DIRS = 20_000;

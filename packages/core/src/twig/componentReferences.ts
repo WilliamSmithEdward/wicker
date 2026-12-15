@@ -109,9 +109,12 @@ export function componentReferenceAt(source: string, offset: number): ComponentR
       return { ...selected, usedProps: attributes.filter((attr) => attr.range.start !== selected.range.start).map((attr) => attr.name) };
     }
     at = html[cursor] === '<' ? cursor - 1 : cursor;
-    if (!closing && ['script', 'style'].includes(tag.toLowerCase())) {
-      const end = html.toLowerCase().indexOf(`</${tag.toLowerCase()}`, at);
-      at = end < 0 ? html.length : end - 1;
+    const lowerTag = tag.toLowerCase();
+    if (!closing && (lowerTag === 'script' || lowerTag === 'style')) {
+      const pattern = lowerTag === 'script' ? /<\/script\b/gi : /<\/style\b/gi;
+      pattern.lastIndex = Math.max(0, at);
+      const endMatch = pattern.exec(html);
+      at = endMatch === null ? html.length : endMatch.index - 1;
     }
   }
   return undefined;

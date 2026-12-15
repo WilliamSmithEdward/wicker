@@ -258,16 +258,25 @@ function extractTemplateLiterals(source: string, from: number, to: number): Extr
   return { literals, isCandidateList };
 }
 
+const MAX_EXPR_DEPTH = 64;
+
 function collectValueLiterals(
   rawTokens: readonly TwigExpressionToken[],
   source: string,
   into: TwigStringLiteral[],
+  depth = 0,
 ): boolean {
-  let tokens = rawTokens;
-  // Unwrap enclosing balanced parentheses: `('base.html.twig')`.
-  while (tokens.length >= 2 && tokens[0]?.value === '(' && matchingBracket(tokens, 0) === tokens.length - 1) {
-    tokens = tokens.slice(1, -1);
+  if (depth >= MAX_EXPR_DEPTH) {
+    return false;
   }
+  // Unwrap enclosing balanced parentheses: `('base.html.twig')` in O(N) without quadratic slicing.
+  let lo = 0;
+  let hi = rawTokens.length;
+  while (hi - lo >= 2 && rawTokens[lo]?.value === '(' && matchingBracket(rawTokens, lo, hi) === hi - 1) {
+    lo++;
+    hi--;
+  }
+  const tokens = lo === 0 && hi === rawTokens.length ? rawTokens : rawTokens.slice(lo, hi);
   if (tokens.length === 0) {
     return false;
   }
@@ -285,12 +294,12 @@ function collectValueLiterals(
   const ternary = findTopLevelTernary(tokens);
   if (ternary !== undefined) {
     if (ternary.colon === -1) {
-      collectValueLiterals(tokens.slice(ternary.question + 1), source, into);
+      collectValueLiterals(tokens.slice(ternary.question + 1), source, into, depth + 1);
     } else {
       if (ternary.colon > ternary.question + 1) {
-        collectValueLiterals(tokens.slice(ternary.question + 1, ternary.colon), source, into);
+        collectValueLiterals(tokens.slice(ternary.question + 1, ternary.colon), source, into, depth + 1);
       }
-      collectValueLiterals(tokens.slice(ternary.colon + 1), source, into);
+      collectValueLiterals(tokens.slice(ternary.colon + 1), source, into, depth + 1);
     }
     return true;
   }
@@ -299,7 +308,7 @@ function collectValueLiterals(
   const coalesceParts = splitTopLevelTokens(tokens, '??');
   if (coalesceParts.length > 1) {
     for (const part of coalesceParts) {
-      collectValueLiterals(part, source, into);
+      collectValueLiterals(part, source, into, depth + 1);
     }
     return true;
   }
@@ -307,7 +316,7 @@ function collectValueLiterals(
   // Top-level bracketed candidate list `['a.twig', 'b.twig']`.
   if (tokens[0]?.value === '[' && matchingBracket(tokens, 0) === tokens.length - 1) {
     for (const element of splitTopLevelTokens(tokens.slice(1, -1), ',')) {
-      collectValueLiterals(element, source, into);
+      collectValueLiterals(element, source, into, depth + 1);
     }
     return true;
   }
@@ -316,12 +325,12 @@ function collectValueLiterals(
   return false;
 }
 
-function matchingBracket(tokens: readonly TwigExpressionToken[], openIndex: number): number {
+function matchingBracket(tokens: readonly TwigExpressionToken[], openIndex: number, limit = tokens.length): number {
   const open = tokens[openIndex]?.value;
   const close = open === '(' ? ')' : open === '[' ? ']' : open === '{' ? '}' : undefined;
   if (close === undefined) { return -1; }
   let depth = 0;
-  for (let i = openIndex; i < tokens.length; i++) {
+  for (let i = openIndex; i < limit; i++) {
     const val = tokens[i]!.value;
     if (val === open) { depth++; }
     else if (val === close && --depth === 0) { return i; }

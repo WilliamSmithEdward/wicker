@@ -84,7 +84,12 @@ export class TemplateNameDecorator implements vscode.Disposable {
     for (const editor of editors) {
       const ranges = this.rangesFor(editor.document);
       editor.setDecorations(this.decoration, ranges);
-      this.painted.set(editor.document.uri.toString(), ranges);
+      const key = editor.document.uri.toString();
+      if (ranges.length === 0) {
+        this.painted.delete(key);
+      } else {
+        this.painted.set(key, ranges);
+      }
     }
   }
 

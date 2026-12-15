@@ -71,17 +71,23 @@ async function discoverStimulus(fs: WickerFileSystem, root: string, runner: Cons
       }
     }
   }
-  let seen = 0, truncated = false;
+  let seen = 0, dirs = 0, truncated = false;
+  const maxDepth = 32;
+  const maxDirs = 20_000;
   for (const configured of stimulus['controller_paths']) {
     const path = projectPath(configured);
     if (!path) { continue; }
-    const visit = async (directory: string): Promise<void> => {
+    const visit = async (directory: string, depth: number): Promise<void> => {
+      if (truncated) { return; }
+      if (depth > maxDepth || ++dirs > maxDirs) { truncated = true; return; }
       const entries = [...await fs.readDirectory(joinProjectPath(root, directory))].sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of entries) {
         if (++seen > 20000) { truncated = true; return; }
         const child = `${directory}/${entry.name}`;
-        if (entry.type === 'directory' && !['node_modules', '.git'].includes(entry.name)) { await visit(child); }
-        else if (entry.type === 'file') {
+        if (entry.type === 'directory' && !['node_modules', '.git'].includes(entry.name)) {
+          await visit(child, depth + 1);
+          if (truncated) { return; }
+        } else if (entry.type === 'file') {
           const name = stimulusIdentifier(child.slice(path.length + 1));
           if (name && !(child.endsWith('.ts') && (await fs.stat(joinProjectPath(root, child.slice(0, -3) + '.js')))?.type === 'file')) {
             controllers.set(name, { name, projectPath: child });
@@ -89,7 +95,7 @@ async function discoverStimulus(fs: WickerFileSystem, root: string, runner: Cons
         }
       }
     };
-    await visit(path);
+    await visit(path, 0);
   }
   return { controllers: [...controllers.values()].sort((a, b) => a.name.localeCompare(b.name)),
     status: `Stimulus configuration from Symfony console${truncated ? '; controller scan limit reached' : ''}`,

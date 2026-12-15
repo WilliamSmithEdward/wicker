@@ -45,7 +45,12 @@ const EMPTY_CONFIG: TwigConfig = { entries: [], fileNamePatterns: [] };
  * hand and is routinely invalid mid-keystroke, which must not break the index.
  */
 export function parseTwigConfig(raw: string): TwigConfig {
-  const document: unknown = parseYaml(raw);
+  let document: unknown;
+  try {
+    document = parseYaml(raw);
+  } catch {
+    return EMPTY_CONFIG;
+  }
   if (typeof document !== 'object' || document === null || Array.isArray(document)) {
     return EMPTY_CONFIG;
   }

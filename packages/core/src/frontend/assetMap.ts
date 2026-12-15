@@ -38,6 +38,8 @@ export interface MappedAsset {
 }
 
 const DEFAULT_MAX_FILES = 20_000;
+const MAX_WALK_DEPTH = 32;
+const MAX_WALK_DIRS = 20_000;
 const SKIP_DIRECTORIES: readonly string[] = ['.git', 'node_modules'];
 
 /**
@@ -115,11 +117,16 @@ export class AssetMap {
     const assets: MappedAsset[] = [];
     const seen = new Set<string>();
     let count = 0;
+    let dirCount = 0;
     let truncated = false;
 
     for (const root of settings.roots) {
-      const visit = async (directory: string): Promise<void> => {
+      const visit = async (directory: string, depth: number): Promise<void> => {
         if (truncated) {
+          return;
+        }
+        if (depth > MAX_WALK_DEPTH || ++dirCount > MAX_WALK_DIRS) {
+          truncated = true;
           return;
         }
         const entries = [...await fileSystem.readDirectory(joinProjectPath(projectRoot, directory))]
@@ -128,7 +135,7 @@ export class AssetMap {
           const child = `${directory}/${entry.name}`;
           if (entry.type === 'directory') {
             if (SKIP_DIRECTORIES.includes(entry.name)) { continue; }
-            await visit(child);
+            await visit(child, depth + 1);
             if (truncated) { return; }
             continue;
           }
@@ -143,7 +150,7 @@ export class AssetMap {
           assets.push({ logicalPath, projectPath: child });
         }
       };
-      await visit(root.directory);
+      await visit(root.directory, 0);
     }
 
     return new AssetMap(assets, truncated);
@@ -179,39 +186,93 @@ export class AssetMap {
   }
 }
 
-/**
- * Compiled once per pattern.
- *
- * The asset walk asks every configured pattern about every file it finds, and
- * the patterns do not change, so building the expression per file was the same
- * work repeated for as many assets as a project has.
- */
-const globs = new Map<string, RegExp>();
+type GlobAtom =
+  | { readonly kind: 'any' }
+  | { readonly kind: 'seg' }
+  | { readonly kind: 'one' }
+  | { readonly kind: 'char'; readonly code: number };
 
-/** `*` within a segment, `**` across them. Nothing else is supported. */
-function globPattern(pattern: string): RegExp {
-  let compiled = globs.get(pattern);
-  if (compiled === undefined) {
-    const expression = pattern
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      // Both stars in one pass, so `**` is consumed before `*` can see it.
-      // This used to substitute a placeholder for `**` and put it back
-      // afterwards, and the placeholder was a literal NUL byte written into
-      // the source: invisible in a diff, and enough for git and grep to treat
-      // the whole file as binary.
-      .replace(/\*\*|\*/g, (star) => star === '**' ? '.*' : '[^/]*');
-    compiled = new RegExp(`^${expression}$`);
-    globs.set(pattern, compiled);
+function compileGlobAtoms(pattern: string): readonly GlobAtom[] {
+  const atoms: GlobAtom[] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        while (pattern[i + 1] === '*') { i++; }
+        if (atoms.at(-1)?.kind !== 'any') { atoms.push({ kind: 'any' }); }
+      } else if (atoms.at(-1)?.kind !== 'seg' && atoms.at(-1)?.kind !== 'any') {
+        atoms.push({ kind: 'seg' });
+      }
+    } else if (ch === '?') {
+      atoms.push({ kind: 'one' });
+    } else {
+      atoms.push({ kind: 'char', code: ch.charCodeAt(0) });
+    }
   }
-  return compiled;
+  return atoms;
+}
+
+/**
+ * Linear-time NFA glob matcher: `*` within a segment, `**` across segments,
+ * `?` for one non-slash character. Avoids dynamic RegExp compilation, syntax
+ * errors on metacharacters like `?`, exponential backtracking, and global caches.
+ */
+function matchGlobLinear(pattern: string, value: string): boolean {
+  const atoms = compileGlobAtoms(pattern);
+  const m = atoms.length;
+  let state = new Uint8Array(m + 1);
+  let next = new Uint8Array(m + 1);
+  state[0] = 1;
+  for (let j = 0; j < m; j++) {
+    if (state[j] === 1 && (atoms[j]!.kind === 'any' || atoms[j]!.kind === 'seg')) {
+      state[j + 1] = 1;
+    }
+  }
+
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    const isSlash = code === 47 /* / */;
+    next.fill(0);
+    let anyActive = false;
+    for (let j = 0; j < m; j++) {
+      if (state[j] === 0) { continue; }
+      const atom = atoms[j]!;
+      if (atom.kind === 'any') {
+        next[j] = 1;
+        anyActive = true;
+      } else if (atom.kind === 'seg') {
+        if (!isSlash) {
+          next[j] = 1;
+          anyActive = true;
+        }
+      } else if (atom.kind === 'one') {
+        if (!isSlash) {
+          next[j + 1] = 1;
+          anyActive = true;
+        }
+      } else if (atom.code === code) {
+        next[j + 1] = 1;
+        anyActive = true;
+      }
+    }
+    if (!anyActive) { return false; }
+    for (let j = 0; j < m; j++) {
+      if (next[j] === 1 && (atoms[j]!.kind === 'any' || atoms[j]!.kind === 'seg')) {
+        next[j + 1] = 1;
+      }
+    }
+    const swap = state;
+    state = next;
+    next = swap;
+  }
+  return state[m] === 1;
 }
 
 function globMatches(pattern: string, value: string): boolean {
-  const expression = globPattern(pattern);
   // Anchored, but a pattern with no slash matches a bare filename anywhere,
   // which is how "*.d.ts" is meant to read.
-  return expression.test(value) ||
-    (!pattern.includes('/') && expression.test(projectPathBasename(value)));
+  return matchGlobLinear(pattern, value) ||
+    (!pattern.includes('/') && matchGlobLinear(pattern, projectPathBasename(value)));
 }
 
 function asObject(value: unknown): Record<string, unknown> | undefined {

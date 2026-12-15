@@ -1,13 +1,13 @@
 import * as vscode from 'vscode';
 import { ACTION_OPTIONS, COMMON_EVENTS, EVENT_TARGETS, KEY_FILTERS,
-  cssImports, cssUrls, importSpecifiers, phpRouteCalls, resolveRelativeImport, responseAccessAt,
-  stimulusCallbackOwners, stimulusGeneratedMembers, stimulusHtmlName, stimulusSource,
+  cssImports, cssUrls, importSpecifiers, joinProjectPath, phpRouteCalls, resolveRelativeImport, responseAccessAt,
+  stimulusCallbackOwners, stimulusGeneratedMembers, stimulusHtmlName, stimulusIdentifier, stimulusSource,
   type FrontendReference, type OffsetRange, type ResponseField, type StimulusMember, type StimulusValue,
   type SymfonyRoute } from '@wicker/core';
 import { basename, enginePathOf } from './paths.js';
-import { rangeOf } from './ranges.js';
+import { rangeInSource, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
-import { fetchValuesOf, frontendIndex, generatedAliasPath, resolveSpecifier, routeAction, routeConsumers, scanOf, stimulusMemberName } from './frontendProject.js';
+import { MAX_ANALYZED_BYTES, fetchValuesOf, frontendIndex, generatedAliasPath, readSourceText, resolveSpecifier, routeAction, routeConsumers, scanOf, stimulusMemberName } from './frontendProject.js';
 import { OutletQueries } from './outletQueries.js';
 import type { FrontendTarget as Target, FrontendCandidate as Candidate, FrontendQuery as Query } from './frontendQueries.js';
 
@@ -33,14 +33,31 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
       const matches = [...query.candidates.filter((candidate) => candidate.name === query.name && candidate.projectPath !== ''),
         ...query.targets ?? []];
       const links: vscode.LocationLink[] = [];
+      const sourceCache = new Map<string, string | undefined>();
       for (const target of matches) {
         const uri = session.uriOf(target.projectPath);
         if (!this.sessions.owns(session, target.projectPath)) { continue; }
-        try {
-          const targetDoc = await vscode.workspace.openTextDocument(uri);
+        // File-level links (assets, stylesheets, Stimulus controllers, templates)
+        // need only a stat check, avoiding openTextDocument() on binary or huge assets.
+        if (target.range.start === 0 && target.range.end === 0) {
+          const stat = await session.fileSystem.stat(joinProjectPath(session.project.root, target.projectPath));
+          if (stat?.type !== 'file') { continue; }
+          const zero = new vscode.Range(0, 0, 0, 0);
           links.push({ originSelectionRange: rangeOf(document, query.range), targetUri: uri,
-            targetRange: rangeOf(targetDoc, target.range), targetSelectionRange: rangeOf(targetDoc, target.range) });
-        } catch { /* A source deleted during navigation is no longer a target. */ }
+            targetRange: zero, targetSelectionRange: zero });
+          continue;
+        }
+        let text: string | undefined;
+        if (sourceCache.has(target.projectPath)) {
+          text = sourceCache.get(target.projectPath);
+        } else {
+          text = await readSourceText(session, target.projectPath);
+          sourceCache.set(target.projectPath, text);
+        }
+        if (text === undefined) { continue; }
+        const targetRange = rangeInSource(text, target.range);
+        links.push({ originSelectionRange: rangeOf(document, query.range), targetUri: uri,
+          targetRange, targetSelectionRange: targetRange });
       }
       return links;
     });
@@ -79,13 +96,20 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
         : query.routes!.flatMap((route) => routeConsumers(this.sessions, session, route).map((use) => ({ ...use, label: '' })));
       if (context.includeDeclaration) { targets.push(...query.declarations ?? query.candidates.filter((candidate) => candidate.name === query.name)); }
       const locations = new Map<string, vscode.Location>();
+      const sourceCache = new Map<string, string | undefined>();
       for (const target of targets) {
-        try {
-          const doc = await vscode.workspace.openTextDocument(session.uriOf(target.projectPath));
-          if (!this.sessions.owns(session, target.projectPath)) { continue; }
-          const location = new vscode.Location(doc.uri, rangeOf(doc, target.range));
-          locations.set(`${doc.uri.toString()}:${target.range.start}`, location);
-        } catch { /* Ignore a consumer removed while reading. */ }
+        if (!this.sessions.owns(session, target.projectPath)) { continue; }
+        let text: string | undefined;
+        if (sourceCache.has(target.projectPath)) {
+          text = sourceCache.get(target.projectPath);
+        } else {
+          text = await readSourceText(session, target.projectPath);
+          sourceCache.set(target.projectPath, text);
+        }
+        if (text === undefined) { continue; }
+        const uri = session.uriOf(target.projectPath);
+        const location = new vscode.Location(uri, rangeInSource(text, target.range));
+        locations.set(`${uri.toString()}:${target.range.start}`, location);
       }
       return [...locations.values()];
     });
@@ -112,6 +136,7 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     const path = session?.relativePathOf(enginePathOf(document.uri));
     if (!session || !path) { return undefined; }
     const version = document.version, offset = document.offsetAt(position), source = document.getText();
+    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
     const twig = path.endsWith('.twig');
     const scan = scanOf(session, path, source, twig);
     const refs = scan.references.filter((ref) => offset >= ref.range.start && offset <= ref.range.end ||
@@ -182,7 +207,7 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
       if (!query && /\.[jt]s$/.test(path)) { query = this.importQuery(session, path, source, offset); }
       if (!query && /\.[jt]s$/.test(path)) { query = await this.outlets.javascript(session, path, source, offset); }
       if (!query && path.endsWith('.css')) { query = this.stylesheetQuery(session, path, source, offset); }
-      if (!query && /\.[jt]s$/.test(path)) { query = this.callbackQuery(path, source, offset); }
+      if (!query && /\.[jt]s$/.test(path) && stimulusIdentifier(path) !== undefined) { query = this.callbackQuery(path, source, offset); }
       if (/\.[jt]s$/.test(path)) { query = this.withGeneratedMembers(session, path, source, offset, query); }
     }
     return this.sessions.sessionFor(document) === session && document.version === version ? query : undefined;
@@ -501,18 +526,17 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     const controller = controllers.find((entry) => entry.name === controllerName);
     const candidates: Candidate[] = [];
     if (controller) {
-      const uri = session.uriOf(controller.projectPath);
-      if ((await session.fileSystem.stat(enginePathOf(uri)))?.type === 'file') {
-        try {
-          const doc = await vscode.workspace.openTextDocument(uri);
-          const info = stimulusSource(doc.getText());
-          const members = ref.kind === 'action' ? info.actions : ref.kind === 'target' ? info.targets
-            : ref.kind === 'class' ? info.classes : info.values;
-          candidates.push(...members.map((member) => ({ name: html ? stimulusHtmlName(member.name) : member.name,
-            projectPath: controller.projectPath, range: member.range, label: `Stimulus ${ref.kind} · ${controller.name}`,
-            kind: ref.kind === 'action' ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.Property,
-            ...explain(ref, controller.name, controller.projectPath, member) })));
-        } catch { /* A registration whose source vanished cannot offer members. */ }
+      const text = await readSourceText(session, controller.projectPath);
+      if (text !== undefined) {
+        const cached = session.frontendSources.index.get(controller.projectPath);
+        const info = cached?.sourceRetained && cached.source === text && cached.stimulus
+          ? cached.stimulus : stimulusSource(text);
+        const members = ref.kind === 'action' ? info.actions : ref.kind === 'target' ? info.targets
+          : ref.kind === 'class' ? info.classes : info.values;
+        candidates.push(...members.map((member) => ({ name: html ? stimulusHtmlName(member.name) : member.name,
+          projectPath: controller.projectPath, range: member.range, label: `Stimulus ${ref.kind} · ${controller.name}`,
+          kind: ref.kind === 'action' ? vscode.CompletionItemKind.Method : vscode.CompletionItemKind.Property,
+          ...explain(ref, controller.name, controller.projectPath, member) })));
       }
     }
     // A binding that resolves explains itself through the member it found.

@@ -335,8 +335,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     afterTyping,
     afterChange,
     vscode.workspace.onDidOpenTextDocument(refreshDiagnostics),
-    vscode.workspace.onDidChangeTextDocument((event) =>
-      afterTyping.schedule(event.document.uri.toString(), event.document, (document) => {
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      const changed = event.document;
+      if (changed.uri.scheme !== 'file' || (!isSupported(changed) && !/\.[jt]s$/.test(changed.uri.path))) {
+        return;
+      }
+      afterTyping.schedule(changed.uri.toString(), changed, (document) => {
         if (document.isClosed) { return; }
         // Settle the trackers first: if this edit mutated a tracked index,
         // scheduleFullRefresh() is already queued for the next tick and will
@@ -349,7 +353,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
         // not reparse every controller open in the window.
         repaint(vscode.window.visibleTextEditors
           .filter((editor) => editor.document === document));
-      })),
+      });
+    }),
     vscode.window.onDidChangeVisibleTextEditors((editors) => repaint(editors)),
     vscode.workspace.onDidCloseTextDocument((document) => {
       afterTyping.cancel(document.uri.toString());
@@ -357,25 +362,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
       forgetDocument(document.uri);
       diagnostics.delete(document.uri);
     }),
-    vscode.workspace.onDidChangeWorkspaceFolders(async (event) => {
-      for (const folder of event.added) {
-        await sessions.addFolder(folder);
-      }
-      for (const folder of event.removed) {
-        sessions.removeFolder(folder);
-      }
-      refreshAllDiagnostics();
+    vscode.workspace.onDidChangeWorkspaceFolders((event) => {
+      void (async () => {
+        for (const folder of event.added) {
+          await sessions.addFolder(folder);
+        }
+        for (const folder of event.removed) {
+          sessions.removeFolder(folder);
+        }
+        refreshAllDiagnostics();
+      })().catch((error: unknown) => {
+        output.appendLine(`Workspace folder update failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
     }),
-    vscode.workspace.onDidGrantWorkspaceTrust(() => sessions.refreshAll()),
-    vscode.workspace.onDidChangeConfiguration(async (event) => {
+    vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      void sessions.refreshAll().catch((error: unknown) => {
+        output.appendLine(`Workspace trust refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
       // One by one: a change touching a sidebar setting and another at once
       // still has to reindex.
       if (indexingSettings.some((setting) => event.affectsConfiguration(setting))) {
-        await sessions.refreshAll();
-        refreshAllDiagnostics();
-        // Toggling wicker.enable has to refresh colouring as well as diagnostics.
-        semanticTokens.refresh();
-        repaint();
+        void (async () => {
+          await sessions.refreshAll();
+          refreshAllDiagnostics();
+          // Toggling wicker.enable has to refresh colouring as well as diagnostics.
+          semanticTokens.refresh();
+          repaint();
+        })().catch((error: unknown) => {
+          output.appendLine(`Configuration refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
       }
     }),
     // The index changing can turn a missing template into a found one. One

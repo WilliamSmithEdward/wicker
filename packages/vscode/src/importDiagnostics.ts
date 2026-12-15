@@ -3,7 +3,7 @@ import { severityFromSettings } from './severity.js';
 import * as vscode from 'vscode';
 
 import { IMPORTMAP_READER } from './assetDiscovery.js';
-import { importMapReaderSource } from './frontendProject.js';
+import { MAX_ANALYZED_BYTES, importMapReaderSource } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
 import type { ProjectSession, SessionManager } from './session.js';
 import { rangeOf } from './ranges.js';
@@ -61,6 +61,7 @@ export function missingImportDiagnostics(
   const canCheckBare = importMapFound && importMap.length > 0 && importMapReaderSource(sessions, session) === undefined;
 
   const source = document.getText();
+  if (source.length > MAX_ANALYZED_BYTES) { return []; }
   const result: vscode.Diagnostic[] = [];
 
   for (const found of importSpecifiers(source)) {

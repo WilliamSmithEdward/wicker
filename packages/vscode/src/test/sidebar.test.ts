@@ -11,7 +11,7 @@ import { ConsoleMemory } from '../consoleMemory.js';
 import { templatePicks } from '../pickers.js';
 import { SessionManager, type ProjectSession } from '../session.js';
 import { SIDEBAR_ICONS, sidebarIcon, type SidebarRole } from '../sidebarIcons.js';
-import { isBundleNamespace, ProjectTreeProvider, type SidebarNode } from '../sidebar.js';
+import { isBundleNamespace, nodeId, ProjectTreeProvider, type SidebarNode } from '../sidebar.js';
 import { memorySessions, tooltipOf, until } from './support.js';
 
 const ROOT = path.resolve(__dirname, '../../fixtures/symfony-app');
@@ -1059,6 +1059,52 @@ class SidebarCreatedController {
         try { await vscode.workspace.fs.delete(vscode.Uri.joinPath(rootUri, file)); } catch { /* never written */ }
       }
       try { await vscode.workspace.fs.delete(vscode.Uri.joinPath(rootUri, 'src/Controller/Admin'), { recursive: true }); } catch { /* gone */ }
+      await vscode.commands.executeCommand('wicker.reindex');
+    }
+  });
+
+  test('keeps loading-chain nodeId linear, stops cyclic imports, and gives distinct IDs when one action renders two templates', async () => {
+    // C1: nodeId must stay linear even at depth 25 (previously O(2^depth) -> >500 MB crash).
+    let deep: SidebarNode = { kind: 'template', root: rootUri, name: 'task/index.html.twig' };
+    for (let i = 0; i < 25; i++) {
+      deep = { kind: 'loaded', root: rootUri, projectPath: `assets/m${i}.js`, reason: 'imported', parent: deep };
+    }
+    assert.ok(nodeId(deep).length < 2000, `expected linear nodeId, got ${nodeId(deep).length} chars`);
+
+    // C2: two controllerTemplate rows for the same action must yield distinct controllerMethod TreeItem IDs.
+    const multiFile = vscode.Uri.joinPath(rootUri, 'src/Controller/WickerMultiRenderController.php');
+    try {
+      await vscode.workspace.fs.writeFile(multiFile, Buffer.from(`<?php
+namespace App\\Controller;
+class WickerMultiRenderController {
+  public function edit($ok) {
+    if ($ok) { return $this->render('task/index.html.twig'); }
+    return $this->render('task/_row.html.twig');
+  }
+}
+`));
+      const project = (await provider.getChildren()).find((node) => node.root.toString() === rootUri.toString());
+      const controllers = await section(provider, project, 'controllers');
+      let ctrlNode: SidebarNode | undefined;
+      await until(async () => {
+        ctrlNode = (await provider.getChildren(controllers))
+          .find((node) => node.kind === 'controller' && node.className.endsWith('WickerMultiRenderController'));
+        return ctrlNode !== undefined;
+      }, 'multi-render controller should appear');
+      assert.ok(ctrlNode);
+      const templateRows = (await provider.getChildren(ctrlNode)).filter((node) => node.kind === 'controllerTemplate');
+      assert.equal(templateRows.length, 2);
+      const methodChildren = (await Promise.all(templateRows.map((row) => provider.getChildren(row))))
+        .map((children) => children.find((child) => child.kind === 'controllerMethod')!);
+      assert.equal(methodChildren.length, 2);
+      const ids = await Promise.all(methodChildren.map(async (child) => (await provider.getTreeItem(child)).id));
+      assert.notEqual(ids[0], ids[1], 'controllerMethod rows under two templates must have distinct TreeItem IDs');
+      assert.equal(
+        (await provider.getTreeItem(provider.getParent(methodChildren[1]!)!)).id,
+        (await provider.getTreeItem(templateRows[1]!)).id,
+      );
+    } finally {
+      try { await vscode.workspace.fs.delete(multiFile); } catch { /* already gone */ }
       await vscode.commands.executeCommand('wicker.reindex');
     }
   });

@@ -1,5 +1,37 @@
-import { controllerForReference, fetchValueReferences, resolveRelativeImport, scanFrontend, type FrontendIndex, type FrontendReference, type FrontendScan, type EndpointAction, type EndpointUse, type OffsetRange, type StimulusController, type SymfonyRoute, type PhpTypeDeclaration, type PhpDependency } from '@wicker/core';
+import * as vscode from 'vscode';
+import { controllerForReference, fetchValueReferences, joinProjectPath, resolveRelativeImport, scanFrontend, type FrontendIndex, type FrontendReference, type FrontendScan, type EndpointAction, type EndpointUse, type OffsetRange, type StimulusController, type SymfonyRoute, type PhpTypeDeclaration, type PhpDependency } from '@wicker/core';
 import { isEnabled, type ProjectSession, type SessionManager } from './session.js';
+
+/** Maximum file size parsed synchronously for active-editor providers and diagnostics. */
+export const MAX_ANALYZED_BYTES = 1_000_000;
+
+/**
+ * Reads a project file's current text without loading a VS Code TextModel.
+ *
+ * Open buffers win (preserving unsaved edits), followed by the retained
+ * frontend index, and finally a size-bounded read from the filesystem.
+ * Avoiding `vscode.workspace.openTextDocument()` keeps hover, completion,
+ * code-action, and reference queries from loading background documents into
+ * VS Code's engine or triggering other language servers and close-event storms.
+ */
+export async function readSourceText(
+  session: ProjectSession,
+  projectPath: string,
+  maxBytes = MAX_ANALYZED_BYTES,
+): Promise<string | undefined> {
+  const uri = session.uriOf(projectPath);
+  const key = uri.toString();
+  const open = vscode.workspace.textDocuments.find((doc) => !doc.isClosed && doc.uri.toString() === key);
+  if (open !== undefined) {
+    const text = open.getText();
+    return text.length <= maxBytes ? text : undefined;
+  }
+  const indexed = session.frontendSources.index.get(projectPath);
+  if (indexed?.sourceRetained) {
+    return indexed.source.length <= maxBytes ? indexed.source : undefined;
+  }
+  return session.fileSystem.readFile(joinProjectPath(session.project.root, projectPath), maxBytes);
+}
 
 /**
  * What the tracker already parsed for exactly this text, or a fresh parse.

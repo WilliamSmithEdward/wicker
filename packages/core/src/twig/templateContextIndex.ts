@@ -77,10 +77,12 @@ export class TemplateContextIndex {
   }
 
   remove(projectPath: string): void {
-    const record = this.records.get(projectPath);
+    const path = normalizeProjectPath(projectPath);
+    if (path === undefined) { return; }
+    const record = this.records.get(path);
     if (record === undefined) { return; }
     this.sourceSize -= record.source.length;
-    this.records.delete(projectPath);
+    this.records.delete(path);
     for (const edge of record.edges) {
       const incoming = this.byTargetName.get(edge.templateName);
       incoming?.delete(edge);
@@ -92,7 +94,9 @@ export class TemplateContextIndex {
 
   variablesFor(projectPath: string, offset: number, templates: TwigTemplateIndex,
     renders: RenderSiteIndex, owns: (path: string) => boolean = () => true): readonly TwigContextVariable[] {
-    return [...this.visible(projectPath, offset, { templates, renders, owns, remaining: 256 }, new Set()).values()]
+    const path = normalizeProjectPath(projectPath);
+    if (path === undefined) { return []; }
+    return [...this.visible(path, offset, { templates, renders, owns, remaining: 256 }, new Set()).values()]
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 

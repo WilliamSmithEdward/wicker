@@ -1,5 +1,6 @@
-import { cssImports, importSpecifiers, type FrontendIndex } from '@wicker/core';
+import { cssImports, importSpecifiers, type FrontendIndex, type StimulusController, type TwigTemplateIndex } from '@wicker/core';
 
+import type { AssetDiscovery } from './assetDiscovery.js';
 import { frontendIndex, isStylesheet, referencedAssetPath, resolveSpecifier } from './frontendProject.js';
 import { templateScripts, walkTemplates } from './relatedScripts.js';
 import type { ProjectSession, SessionManager } from './session.js';
@@ -8,6 +9,39 @@ export interface RelatedStyle {
   readonly projectPath: string;
   /** How the page reaches it, so a stylesheet from a layout explains itself. */
   readonly reasons: readonly string[];
+}
+
+interface StylesCache {
+  readonly version: number;
+  readonly sourceMapVersion: number;
+  readonly assets: AssetDiscovery;
+  readonly controllers: readonly StimulusController[];
+  readonly templates: TwigTemplateIndex;
+  readonly bySeed: Map<string, readonly string[]>;
+  readonly byNames: Map<string, Promise<readonly RelatedStyle[]>>;
+}
+
+const stylesMemo = new WeakMap<FrontendIndex, StylesCache>();
+
+function cacheFor(index: FrontendIndex, session: ProjectSession): StylesCache {
+  let held = stylesMemo.get(index);
+  if (held === undefined || held.version !== index.version ||
+    held.sourceMapVersion !== session.sourceMapVersion ||
+    held.assets !== session.assets ||
+    held.controllers !== session.frontend.controllers ||
+    held.templates !== session.index) {
+    held = {
+      version: index.version,
+      sourceMapVersion: session.sourceMapVersion,
+      assets: session.assets,
+      controllers: session.frontend.controllers,
+      templates: session.index,
+      bySeed: new Map(),
+      byNames: new Map(),
+    };
+    stylesMemo.set(index, held);
+  }
+  return held;
 }
 
 /**
@@ -26,38 +60,52 @@ export interface RelatedStyle {
  * be associated with a page makes its CSS reachable without changing anything
  * here.
  */
-export async function templateStyles(sessions: SessionManager, session: ProjectSession,
+export function templateStyles(sessions: SessionManager, session: ProjectSession,
   names: readonly string[]): Promise<readonly RelatedStyle[]> {
   const index = frontendIndex(sessions, session);
-  const seeds = new Map<string, string>();
+  const cache = cacheFor(index, session);
+  const key = names.join('\n');
+  let cached = cache.byNames.get(key);
+  if (cached !== undefined) { return cached; }
 
-  walkTemplates(session, index, names, (file, name) => {
-    for (const ref of file.scan.references) {
-      const path = referencedAssetPath(sessions, session, ref);
-      if (path !== undefined) {
-        seeds.set(path, ref.kind === 'asset' ? `Linked by ${name}` : `Loaded by ${name} through the ${ref.name} entrypoint`);
+  cached = (async (): Promise<readonly RelatedStyle[]> => {
+    const seeds = new Map<string, string>();
+
+    walkTemplates(session, index, names, (file, name) => {
+      for (const ref of file.scan.references) {
+        const path = referencedAssetPath(sessions, session, ref);
+        if (path !== undefined) {
+          seeds.set(path, ref.kind === 'asset' ? `Linked by ${name}` : `Loaded by ${name} through the ${ref.name} entrypoint`);
+        }
+      }
+    });
+
+    // Everything already associated with the page: Stimulus controllers bound in
+    // its markup, route consumers, and whatever else that list grows to cover.
+    for (const script of await templateScripts(sessions, session, names)) {
+      seeds.set(script.projectPath, script.reasons[0] ?? 'Associated script');
+    }
+
+    const found = new Map<string, Set<string>>();
+    for (const [seed, reason] of seeds) {
+      let reached = cache.bySeed.get(seed);
+      if (reached === undefined) {
+        reached = stylesheetsFrom(sessions, session, index, seed);
+        cache.bySeed.set(seed, reached);
+      }
+      for (const stylesheet of reached) {
+        let reasons = found.get(stylesheet);
+        if (!reasons) { reasons = new Set(); found.set(stylesheet, reasons); }
+        reasons.add(reason);
       }
     }
-  });
 
-  // Everything already associated with the page: Stimulus controllers bound in
-  // its markup, route consumers, and whatever else that list grows to cover.
-  for (const script of await templateScripts(sessions, session, names)) {
-    seeds.set(script.projectPath, script.reasons[0] ?? 'Associated script');
-  }
-
-  const found = new Map<string, Set<string>>();
-  for (const [seed, reason] of seeds) {
-    for (const stylesheet of stylesheetsFrom(sessions, session, index, seed)) {
-      let reasons = found.get(stylesheet);
-      if (!reasons) { reasons = new Set(); found.set(stylesheet, reasons); }
-      reasons.add(reason);
-    }
-  }
-
-  return [...found.entries()]
-    .map(([projectPath, reasons]) => ({ projectPath, reasons: [...reasons].sort() }))
-    .sort((left, right) => left.projectPath.localeCompare(right.projectPath));
+    return [...found.entries()]
+      .map(([projectPath, reasons]) => ({ projectPath, reasons: [...reasons].sort() }))
+      .sort((left, right) => left.projectPath.localeCompare(right.projectPath));
+  })();
+  cache.byNames.set(key, cached);
+  return cached;
 }
 
 /**
@@ -77,8 +125,9 @@ function stylesheetsFrom(sessions: SessionManager, session: ProjectSession, inde
 
     if (isStylesheet(path)) { stylesheets.push(path); }
 
-    const source = index.get(path)?.source;
-    if (source === undefined) { continue; }
+    const indexed = index.get(path);
+    if (indexed === undefined || !indexed.sourceRetained) { continue; }
+    const source = indexed.source;
 
     const specifiers = isStylesheet(path)
       ? cssImports(source).map((entry) => entry.specifier)

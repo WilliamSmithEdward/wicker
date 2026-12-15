@@ -90,6 +90,16 @@ interface Cursor {
 
 const MAX_YAML_DEPTH = 64;
 
+/** Writes a YAML key as an own data property so keys such as `__proto__` never mutate prototypes. */
+function setOwn(target: Record<string, YamlValue>, key: string, value: YamlValue): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 /** Parses the block of lines at or below the given indentation. */
 function parseBlock(lines: readonly Line[], cursor: Cursor, indent: number, depth = 0): YamlValue {
   const first = lines[cursor.index];
@@ -136,13 +146,13 @@ function parseMapping(
     const { key, rest } = split;
 
     if (rest.length > 0) {
-      result[key] = parseScalar(rest, depth + 1);
+      setOwn(result, key, parseScalar(rest, depth + 1));
       continue;
     }
 
     // No inline value: the value is the nested block, if one follows.
     const next = lines[cursor.index];
-    result[key] = next !== undefined && next.indent > indent ? parseBlock(lines, cursor, next.indent, depth + 1) : null;
+    setOwn(result, key, next !== undefined && next.indent > indent ? parseBlock(lines, cursor, next.indent, depth + 1) : null);
   }
 
   return result;
@@ -173,16 +183,21 @@ function parseSequence(lines: readonly Line[], cursor: Cursor, indent: number, d
       const item: Record<string, YamlValue> = {};
 
       if (entry.rest.length > 0) {
-        item[entry.key] = parseScalar(entry.rest, depth + 1);
+        setOwn(item, entry.key, parseScalar(entry.rest, depth + 1));
       } else {
         const nested = lines[cursor.index];
-        item[entry.key] =
+        setOwn(
+          item,
+          entry.key,
           nested !== undefined && nested.indent > keyColumn
             ? parseBlock(lines, cursor, nested.indent, depth + 1)
-            : null;
+            : null,
+        );
       }
 
-      Object.assign(item, parseMapping(lines, cursor, keyColumn, depth + 1));
+      for (const [siblingKey, siblingValue] of Object.entries(parseMapping(lines, cursor, keyColumn, depth + 1))) {
+        setOwn(item, siblingKey, siblingValue);
+      }
       result.push(item);
       continue;
     }

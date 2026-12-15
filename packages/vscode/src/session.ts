@@ -130,8 +130,11 @@ export class ProjectSession implements vscode.Disposable {
   private readonly timings = new Map<string, ConsoleTiming>();
   /** Files read from disk on demand, bounded by size and cleared on rebuild or dispose. */
   private readonly sourceMaps = new Map<string, string | undefined>();
+  private readonly sourceMapReads = new Map<string, Promise<string | undefined>>();
   private sourceMapsBytes = 0;
   private sourceMapRevision = 0;
+  private rebuildInFlight: Promise<void> | undefined;
+  private pendingRebuild: { templates: TwigTemplateIndex; force: boolean } | undefined;
   private consoleRunner: ProcessConsoleRunner | undefined;
   private disposed = false;
 
@@ -174,6 +177,13 @@ export class ProjectSession implements vscode.Disposable {
 
   get components(): ComponentDiscovery { return this.componentInfo; }
 
+  /** True after this session has been torn down and must not start new work. */
+  get isDisposed(): boolean { return this.disposed; }
+
+  get scheme(): string { return this.rootUri.scheme; }
+
+  get authority(): string { return this.rootUri.authority; }
+
   /** Bumped whenever on-demand source maps are cleared or invalidated on disk. */
   get sourceMapVersion(): number { return this.sourceMapRevision; }
 
@@ -193,7 +203,7 @@ export class ProjectSession implements vscode.Disposable {
 
   /** The console command as configured, so a failure can name what was run. */
   get consoleCommand(): string | undefined {
-    return ProcessConsoleRunner.create(this.project.root)?.describe();
+    return ProcessConsoleRunner.create(this.project.root, undefined, this.rootUri.scheme)?.describe();
   }
 
   /** How long each console command took the last time it ran, for the diagnostics report. */
@@ -225,7 +235,7 @@ export class ProjectSession implements vscode.Disposable {
   }
 
   get canCheckCallables(): boolean {
-    return !this.discoveryPending && !vscode.workspace.textDocuments.some((document) =>
+    return this.discoveryCurrent && !vscode.workspace.textDocuments.some((document) =>
       document.isDirty && this.affectsTwigEnvironment(document.uri));
   }
 
@@ -246,7 +256,9 @@ export class ProjectSession implements vscode.Disposable {
     if (project === undefined) {
       return undefined;
     }
-    const runner = ProcessConsoleRunner.create(project.root) === undefined ? undefined : consoleFromMemory(memory, project.root);
+    const runner = ProcessConsoleRunner.create(project.root, undefined, folder.uri.scheme) === undefined
+      ? undefined
+      : consoleFromMemory(memory, project.root);
     const environment = await discoverEnvironment(fileSystem, project, memory, runner);
     const index = await indexTemplates(fileSystem, project, environment.loaderPaths);
     const session = new ProjectSession(
@@ -279,23 +291,44 @@ export class ProjectSession implements vscode.Disposable {
    * once more for the same index.
    */
   async rebuildIndexes(templates: TwigTemplateIndex, force = false): Promise<void> {
-    // A map read before this point described files as they were then.
-    this.clearSourceMaps();
-    const found = await this.frontendSources.refresh();
-    const known: KnownSources = (path) => {
-      const file = this.frontendSources.index.get(path);
-      return file?.sourceRetained ? file.source : undefined;
-    };
-    const preScanned = (path: string) => {
-      const file = this.frontendSources.index.get(path);
-      return file?.sourceFingerprint === undefined
-        ? undefined
-        : { references: file.renderReferences, fingerprint: file.sourceFingerprint };
-    };
-    // The same search under the same exclusions has just run, and the PHP
-    // template references were already scanned for FrontendIndex.
-    await this.renderSites.refresh(known, found.filter((uri) => uri.path.endsWith('.php')), preScanned);
-    await this.templateContexts.refresh(templates, force, known);
+    if (this.disposed) { return; }
+    if (this.rebuildInFlight !== undefined) {
+      this.pendingRebuild = { templates, force: force || (this.pendingRebuild?.force ?? false) };
+      return this.rebuildInFlight;
+    }
+    this.rebuildInFlight = (async () => {
+      let next: { templates: TwigTemplateIndex; force: boolean } | undefined = { templates, force };
+      while (next !== undefined && !this.disposed) {
+        const current = next;
+        next = undefined;
+        // A map read before this point described files as they were then.
+        this.clearSourceMaps();
+        const found = await this.frontendSources.refresh();
+        if (this.disposed) { return; }
+        const known: KnownSources = (path) => {
+          const file = this.frontendSources.index.get(path);
+          return file?.sourceRetained ? file.source : undefined;
+        };
+        const preScanned = (path: string) => {
+          const file = this.frontendSources.index.get(path);
+          return file?.sourceFingerprint === undefined
+            ? undefined
+            : { references: file.renderReferences, fingerprint: file.sourceFingerprint };
+        };
+        // The same search under the same exclusions has just run, and the PHP
+        // template references were already scanned for FrontendIndex.
+        await this.renderSites.refresh(known, found.filter((uri) => uri.path.endsWith('.php')), preScanned);
+        if (this.disposed) { return; }
+        await this.templateContexts.refresh(current.templates, current.force, known);
+        if (this.pendingRebuild !== undefined) {
+          next = this.pendingRebuild;
+          this.pendingRebuild = undefined;
+        }
+      }
+    })().finally(() => {
+      this.rebuildInFlight = undefined;
+    });
+    return this.rebuildInFlight;
   }
 
   /**
@@ -313,14 +346,33 @@ export class ProjectSession implements vscode.Disposable {
    * repeatedly while it is drawn, and dropped whenever the project rebuilds.
    */
   async sourceOf(projectPath: string): Promise<string | undefined> {
+    if (this.disposed) { return undefined; }
     const indexed = this.frontendSources.index.get(projectPath);
     if (indexed?.sourceRetained) { return indexed.source; }
-    if (!this.sourceMaps.has(projectPath)) {
-      const content = await this.fileSystem.readFile(joinProjectPath(this.project.root, projectPath), MAX_SOURCE_MAP_BYTES);
-      if (this.disposed) { return undefined; }
-      this.rememberSourceMap(projectPath, content);
+    if (this.sourceMaps.has(projectPath)) {
+      return this.sourceMaps.get(projectPath);
     }
-    return this.sourceMaps.get(projectPath);
+    const existingRead = this.sourceMapReads.get(projectPath);
+    if (existingRead !== undefined) {
+      return existingRead;
+    }
+    const revision = this.sourceMapRevision;
+    const read = this.fileSystem
+      .readFile(joinProjectPath(this.project.root, projectPath), MAX_SOURCE_MAP_BYTES)
+      .then((content) => {
+        if (this.disposed) { return undefined; }
+        if (this.sourceMapRevision === revision) {
+          this.rememberSourceMap(projectPath, content);
+        }
+        return content;
+      })
+      .finally(() => {
+        if (this.sourceMapReads.get(projectPath) === read) {
+          this.sourceMapReads.delete(projectPath);
+        }
+      });
+    this.sourceMapReads.set(projectPath, read);
+    return read;
   }
 
   private rememberSourceMap(projectPath: string, content: string | undefined): void {
@@ -419,6 +471,7 @@ export class ProjectSession implements vscode.Disposable {
 
   /** Coalesce requests, but repeat when a change arrived during an older build. */
   async refresh(scope: RefreshScope = 'environment'): Promise<void> {
+    if (this.disposed) { return; }
     this.refreshRevision++;
     this.widenRefresh(scope);
     this.discoveryPending = true;
@@ -439,48 +492,57 @@ export class ProjectSession implements vscode.Disposable {
        * are bounded so a project changing continuously cannot hold the loop,
        * and past the bound the debounce decides when things have settled.
        */
-      for (let pass = 0; pass < MAX_REFRESH_PASSES; pass++) {
-        const revision = this.refreshRevision;
-        // Taken at the start of the pass: a change arriving while this pass
-        // runs widens the next one rather than being lost.
-        const scope = this.pendingScope;
-        this.pendingScope = 'templates';
-        if (scope === 'environment') { this.consoleAnswers.clear(); }
-        const environment: Environment = scope === 'templates'
-          ? { loaderPaths: this.loaderPathInfo, components: this.componentInfo, frontend: this.frontend, assets: this.assets }
-          : await discoverEnvironment(this.fileSystem, this.project, this.memory, this.rememberingRunner());
-        if (this.disposed) { return; }
-        if (scope !== 'templates') { this.consoleAnswered = true; }
-        const index = await indexTemplates(this.fileSystem, this.project, environment.loaderPaths);
-        if (this.disposed) { return; }
-        this.templateIndex = index;
-        this.loaderPathInfo = environment.loaderPaths;
-        this.componentInfo = environment.components;
-        this.frontend = environment.frontend;
-        this.assets = environment.assets;
-        await this.templateContexts.refresh(index);
-        if (this.disposed) { return; }
-        if (revision === this.refreshRevision) {
-          this.completedRevision = revision;
-          this.discoveryPending = false;
-          this.changed.fire();
-          // Published; now what memory answered for is checked against the
-          // console, after the answers a person is waiting for rather than
-          // alongside them. A difference means the configuration moved while
-          // the editor was closed, and everything read through it is read
-          // again.
-          if (scope !== 'templates' && await this.confirmRememberedConfiguration()) {
-            this.refreshRevision++;
-            this.widenRefresh('php');
+      try {
+        for (let pass = 0; pass < MAX_REFRESH_PASSES; pass++) {
+          if (this.disposed) { return; }
+          const revision = this.refreshRevision;
+          // Taken at the start of the pass: a change arriving while this pass
+          // runs widens the next one rather than being lost.
+          const currentScope = this.pendingScope;
+          this.pendingScope = 'templates';
+          if (currentScope === 'environment') { this.consoleAnswers.clear(); }
+          const environment: Environment = currentScope === 'templates'
+            ? { loaderPaths: this.loaderPathInfo, components: this.componentInfo, frontend: this.frontend, assets: this.assets }
+            : await discoverEnvironment(this.fileSystem, this.project, this.memory, this.rememberingRunner());
+          if (this.disposed) { return; }
+          if (currentScope !== 'templates') { this.consoleAnswered = true; }
+          const index = await indexTemplates(this.fileSystem, this.project, environment.loaderPaths);
+          if (this.disposed) { return; }
+          this.templateIndex = index;
+          this.loaderPathInfo = environment.loaderPaths;
+          this.componentInfo = environment.components;
+          this.frontend = environment.frontend;
+          this.assets = environment.assets;
+          await this.templateContexts.refresh(index);
+          if (this.disposed) { return; }
+          if (revision === this.refreshRevision) {
+            this.completedRevision = revision;
+            this.discoveryPending = false;
+            this.changed.fire();
+            // Published; now what memory answered for is checked against the
+            // console, after the answers a person is waiting for rather than
+            // alongside them. A difference means the configuration moved while
+            // the editor was closed, and everything read through it is read
+            // again.
+            if (currentScope !== 'templates' && await this.confirmRememberedConfiguration()) {
+              this.refreshRevision++;
+              this.widenRefresh('php');
+            }
+            if (this.disposed || revision === this.refreshRevision) { return; }
+            this.discoveryPending = true;
           }
-          if (this.disposed || revision === this.refreshRevision) { return; }
-          this.discoveryPending = true;
+          this.changed.fire();
         }
-        this.changed.fire();
+        this.scheduleRefresh(this.pendingScope);
+      } catch {
+        // Degrade cleanly instead of leaving discoveryPending stuck true.
       }
-      this.scheduleRefresh();
     })().finally(() => {
       this.refreshInFlight = undefined;
+      if (!this.disposed && this.refreshTimer === undefined && this.discoveryPending) {
+        this.discoveryPending = false;
+        this.changed.fire();
+      }
     });
     return this.refreshInFlight;
   }
@@ -492,6 +554,7 @@ export class ProjectSession implements vscode.Disposable {
    * this the index would be rebuilt once per file.
    */
   private scheduleRefresh(scope: RefreshScope = 'environment'): void {
+    if (this.disposed) { return; }
     this.refreshRevision++;
     this.widenRefresh(scope);
     if (!this.discoveryPending) {
@@ -503,10 +566,11 @@ export class ProjectSession implements vscode.Disposable {
     }
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = undefined;
+      if (this.disposed) { return; }
       // A pass that started after this was scheduled has already answered
       // for it; running another would only repeat the answer.
       if (this.completedRevision < this.refreshRevision) {
-        void this.refresh(this.pendingScope);
+        void this.refresh(this.pendingScope).catch(() => undefined);
       }
     }, 350);
   }
@@ -518,7 +582,8 @@ export class ProjectSession implements vscode.Disposable {
 
   /** Shared runner per session, recreated only when settings change and disposed on teardown. */
   private activeRunner(): ProcessConsoleRunner | undefined {
-    const fresh = ProcessConsoleRunner.create(this.project.root);
+    if (this.disposed) { return undefined; }
+    const fresh = ProcessConsoleRunner.create(this.project.root, undefined, this.rootUri.scheme);
     if (fresh === undefined) {
       this.consoleRunner?.dispose();
       this.consoleRunner = undefined;
@@ -676,8 +741,12 @@ export class ProjectSession implements vscode.Disposable {
       mapWatcher.onDidChange(forgetMap), mapWatcher.onDidDelete(forgetMap));
 
     const stimulusWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(this.rootUri, '**/controllers.json'));
-    this.watchers.push(stimulusWatcher, stimulusWatcher.onDidCreate(() => this.scheduleRefresh()),
-      stimulusWatcher.onDidChange(() => this.scheduleRefresh()), stimulusWatcher.onDidDelete(() => this.scheduleRefresh()));
+    const refreshStimulus = (uri: vscode.Uri): void => {
+      const path = this.relativePathOf(enginePathOf(uri));
+      if (path !== undefined && !inIgnoredDirectory(path)) { this.scheduleRefresh(); }
+    };
+    this.watchers.push(stimulusWatcher, stimulusWatcher.onDidCreate(refreshStimulus),
+      stimulusWatcher.onDidChange(refreshStimulus), stimulusWatcher.onDidDelete(refreshStimulus));
 
     // Twig extensions can live in any application PHP directory. Configuration
     // and dependency changes can register or remove them as well.
@@ -729,6 +798,8 @@ export class ProjectSession implements vscode.Disposable {
     }
     this.consoleRunner?.dispose();
     this.consoleRunner = undefined;
+    this.pendingRebuild = undefined;
+    this.sourceMapReads.clear();
     this.clearSourceMaps();
     this.consoleAnswers.clear();
     for (const watcher of this.watchers) {
@@ -1013,14 +1084,15 @@ export class SessionManager implements vscode.Disposable {
    * alongside everything else.
    */
   private async ask(session: ProjectSession): Promise<void> {
-    if (this.disposed || !session.consolePending) { return; }
+    if (this.disposed || session.isDisposed || !session.consolePending) { return; }
     await session.refresh('php');
   }
 
   removeFolder(folder: vscode.WorkspaceFolder): void {
     const key = folder.uri.toString();
-    // Bump generation so any in-flight publish() disposes on completion instead of registering.
+    // Bump generation and drop pending so a quick remove + re-add starts fresh.
     this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
+    this.pending.delete(key);
     this.sessions.get(key)?.dispose();
     if (this.sessions.delete(key)) {
       this.layout++;
@@ -1044,7 +1116,7 @@ export class SessionManager implements vscode.Disposable {
     if (!isEnabled()) {
       return undefined;
     }
-    const best = this.deepestAt(enginePathOf(document.uri));
+    const best = this.deepestAt(enginePathOf(document.uri), document.uri.scheme, document.uri.authority);
     // Whoever asked is about to read the session, and typing may still be
     // waiting to be applied.
     best?.settle();
@@ -1052,10 +1124,16 @@ export class SessionManager implements vscode.Disposable {
   }
 
   /** The project holding a path; the deepest root wins, so a nested project beats the repository around it. */
-  private deepestAt(path: string): ProjectSession | undefined {
+  private deepestAt(path: string, scheme: string, authority: string): ProjectSession | undefined {
+    const targetAuthority = authority.toLowerCase();
     let best: ProjectSession | undefined;
     for (const session of this.sessions.values()) {
-      if (session.contains(path) && (best === undefined || session.project.root.length > best.project.root.length)) {
+      if (
+        session.scheme === scheme &&
+        session.authority.toLowerCase() === targetAuthority &&
+        session.contains(path) &&
+        (best === undefined || session.project.root.length > best.project.root.length)
+      ) {
         best = session;
       }
     }
@@ -1092,7 +1170,8 @@ export class SessionManager implements vscode.Disposable {
    * question asked once per controller, render site and binding.
    */
   owns(session: ProjectSession, projectPath: string): boolean {
-    return isEnabled() && this.deepestAt(joinProjectPath(session.project.root, projectPath)) === session;
+    return isEnabled() &&
+      this.deepestAt(joinProjectPath(session.project.root, projectPath), session.scheme, session.authority) === session;
   }
 
   /** Direct render sites owned by the same project as this template. */
@@ -1134,7 +1213,9 @@ export class SessionManager implements vscode.Disposable {
 
   async refreshAll(): Promise<void> {
     await Promise.all(this.all().map(async (session) => {
+      if (this.disposed || session.isDisposed) { return; }
       await session.refresh();
+      if (this.disposed || session.isDisposed) { return; }
       await session.rebuildIndexes(session.index, true);
     }));
   }

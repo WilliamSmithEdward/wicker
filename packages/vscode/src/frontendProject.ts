@@ -6,6 +6,22 @@ import { isEnabled, type ProjectSession, type SessionManager } from './session.j
 export const MAX_ANALYZED_BYTES = 1_000_000;
 
 /**
+ * Returns a document's text if it fits within `maxBytes`, or undefined without
+ * allocating a full UTF-16 string copy from VS Code's piece table.
+ *
+ * Probing `maxBytes + 2` avoids `\r\n` clamping at the exact boundary.
+ */
+export function readDocumentText(
+  document: vscode.TextDocument,
+  maxBytes = MAX_ANALYZED_BYTES,
+): string | undefined {
+  if (document.offsetAt(document.positionAt(maxBytes + 2)) > maxBytes) {
+    return undefined;
+  }
+  return document.getText();
+}
+
+/**
  * Reads a project file's current text without loading a VS Code TextModel.
  *
  * Open buffers win (preserving unsaved edits), followed by the retained
@@ -23,8 +39,7 @@ export async function readSourceText(
   const key = uri.toString();
   const open = vscode.workspace.textDocuments.find((doc) => !doc.isClosed && doc.uri.toString() === key);
   if (open !== undefined) {
-    const text = open.getText();
-    return text.length <= maxBytes ? text : undefined;
+    return readDocumentText(open, maxBytes);
   }
   const indexed = session.frontendSources.index.get(projectPath);
   if (indexed?.sourceRetained) {
@@ -248,24 +263,59 @@ export function routeRequesters(sessions: SessionManager, session: ProjectSessio
  * put a leaf icon under a section that promised JSON. The one exception is a
  * fetched route whose action renders nothing, which has no other home.
  */
+interface RouteClassificationCache {
+  readonly phpVersion: number;
+  readonly frontendVersion: number;
+  readonly routes: readonly SymfonyRoute[];
+  readonly controllers: readonly StimulusController[];
+  api?: readonly SymfonyRoute[];
+  templates?: readonly SymfonyRoute[];
+}
+const routeClassification = new WeakMap<FrontendIndex, RouteClassificationCache>();
+
+function routeCache(index: FrontendIndex, routes: readonly SymfonyRoute[], controllers: readonly StimulusController[]): RouteClassificationCache {
+  const existing = routeClassification.get(index);
+  if (
+    existing !== undefined &&
+    existing.phpVersion === index.phpVersion &&
+    existing.frontendVersion === index.frontendVersion &&
+    existing.routes === routes &&
+    existing.controllers === controllers
+  ) {
+    return existing;
+  }
+  const fresh: RouteClassificationCache = { phpVersion: index.phpVersion, frontendVersion: index.frontendVersion, routes, controllers };
+  routeClassification.set(index, fresh);
+  return fresh;
+}
+
 export function apiRoutes(sessions: SessionManager, session: ProjectSession): readonly SymfonyRoute[] {
   const index = frontendIndex(sessions, session);
   const { routes, controllers } = session.frontend;
-  return routes.filter((route) => {
-    const action = actionIn(index, route)?.action;
-    if (route.format === 'json' || action?.json) { return true; }
-    if (action?.templates.length) { return false; }
-    return index.isRequested(route, routes, controllers) ||
-      index.consumers(route, routes, controllers).some((use) => use.via);
-  }).sort(compareRoutePaths);
+  const cached = routeCache(index, routes, controllers);
+  if (cached.api === undefined) {
+    cached.api = routes.filter((route) => {
+      const action = actionIn(index, route)?.action;
+      if (route.format === 'json' || action?.json) { return true; }
+      if (action?.templates.length) { return false; }
+      return index.isRequested(route, routes, controllers) ||
+        index.consumers(route, routes, controllers).some((use) => use.via);
+    }).sort(compareRoutePaths);
+  }
+  return cached.api;
 }
 
 export function templateRoutes(sessions: SessionManager, session: ProjectSession): readonly SymfonyRoute[] {
   const index = frontendIndex(sessions, session);
-  return session.frontend.routes.filter((route) => {
-    const action = actionIn(index, route)?.action;
-    return action && action.templates.length > 0 && !action.json && route.format !== 'json';
-  }).sort(compareRoutePaths);
+  const { routes, controllers } = session.frontend;
+  const cached = routeCache(index, routes, controllers);
+  if (cached.templates === undefined) {
+    cached.templates = routes.filter((route) => {
+      const action = actionIn(index, route)?.action;
+      return action && action.templates.length > 0 && !action.json && route.format !== 'json';
+    }).sort(compareRoutePaths);
+  }
+  return cached.templates;
 }
 
 export function compareRoutePaths(left: SymfonyRoute, right: SymfonyRoute): number {

@@ -31,12 +31,12 @@
   ],
   "folding": {
     "markers": {
-      "start": "^\\s*\\{%-?\\s*(apply|autoescape|block|cache|embed|filter|for|guard|if|macro|sandbox|set|types|verbatim|with)\\b(?!.*\\{%-?\\s*end)",
-      "end": "^\\s*\\{%-?\\s*end(apply|autoescape|block|cache|embed|filter|for|guard|if|macro|sandbox|set|types|verbatim|with)\\b"
+      "start": "^\\s*\\{%[-~]?\\s*(apply|autoescape|block|cache|embed|filter|for|guard|if|macro|sandbox|spaceless|stopwatch|trans|verbatim|with|set(?![^%]*=))\\b(?!.*\\{%[-~]?\\s*end\\1\\b)",
+      "end": "^\\s*\\{%[-~]?\\s*end(apply|autoescape|block|cache|embed|filter|for|guard|if|macro|sandbox|spaceless|stopwatch|trans|verbatim|with|set)\\b"
     }
   },
   "indentationRules": {
-    "increaseIndentPattern": "<(?!\\?|[^>]*/>)([-_\\.A-Za-z0-9]+)(?=\\s|>)\\b[^>]*>(?!.*</\\1>)|\\{%\\s*(block|embed|filter|for|if|macro|set|spaceless|verbatim|with|apply|autoescape|sandbox)(?!.*end\\1)|\\{#(?!.*#\\})",
-    "decreaseIndentPattern": "^\\s*(</[-_\\.A-Za-z0-9]+\\s*>|\\{%\\s*(end(block|embed|filter|for|if|macro|set|spaceless|verbatim|with|apply|autoescape|sandbox)|else|elseif)\\b)"
+    "increaseIndentPattern": "^\\s*(?:<(?!\\?|/|!(?:DOCTYPE|--)|(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)(?=[\\s/>]))([-_:\\.A-Za-z0-9]+)(?=[\\s>])(?:[^\"'>/]|\"[^\"]*\"|'[^']*'|/(?!>))*>(?!.*</\\1\\s*>)|\\{%[-~]?\\s*(apply|autoescape|block|cache|embed|filter|for|guard|if|macro|sandbox|spaceless|stopwatch|trans|verbatim|with|set(?![^%]*=))\\b(?!.*\\{%[-~]?\\s*end\\2\\b)|\\{#(?!.*#\\}))",
+    "decreaseIndentPattern": "^\\s*(?:</[-_:\\.A-Za-z0-9]+\\s*>|\\{%[-~]?\\s*(?:end(?:apply|autoescape|block|cache|embed|filter|for|guard|if|macro|sandbox|spaceless|stopwatch|trans|verbatim|with|set)|else|elseif)\\b)"
   }
 }

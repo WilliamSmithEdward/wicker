@@ -1,7 +1,7 @@
 import { resolveOutletReference, stimulusSource, type FrontendReference, type OffsetRange, type StimulusController, type StimulusSource } from '@wicker/core';
 import * as vscode from 'vscode';
 
-import { MAX_ANALYZED_BYTES, readSourceText, scanOf } from './frontendProject.js';
+import { readDocumentText, readSourceText, scanOf, stimulusMemberName } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
 import { positionInSource } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
@@ -28,14 +28,16 @@ export class StimulusMemberActionProvider implements vscode.CodeActionProvider {
   constructor(private readonly sessions: SessionManager) {}
 
   async provideCodeActions(document: vscode.TextDocument,
-    range: vscode.Range | vscode.Selection): Promise<vscode.CodeAction[]> {
+    range: vscode.Range | vscode.Selection, _context?: vscode.CodeActionContext, token?: vscode.CancellationToken): Promise<vscode.CodeAction[]> {
+    if (token?.isCancellationRequested) { return []; }
     const session = this.sessions.sessionFor(document);
     const path = session?.relativePathOf(enginePathOf(document.uri));
     if (!session || !path?.endsWith('.twig')) { return []; }
 
+    const documentText = readDocumentText(document);
+    if (documentText === undefined) { return []; }
+    const version = document.version;
     const offset = document.offsetAt(range.start);
-    const documentText = document.getText();
-    if (documentText.length > MAX_ANALYZED_BYTES) { return []; }
     const found = scanOf(session, path, documentText, true).references.find((entry) =>
       offset >= entry.range.start && offset <= entry.range.end);
     if (!found || !ADDABLE.includes(found.kind) || found.name.length === 0) { return []; }
@@ -43,18 +45,35 @@ export class StimulusMemberActionProvider implements vscode.CodeActionProvider {
     const controllers = session.frontend.controllers.filter((entry) => this.sessions.owns(session, entry.projectPath));
     if (found.kind === 'controller') {
       return controllers.some((entry) => entry.name === found.name)
-        ? connectAction(document, found)
+        ? connectAction(document, documentText, found)
         : createController(session, controllers, found.name);
     }
 
-    // An outlet attribute names its controller only as a prefix of its own name.
-    const reference = found.kind === 'outlet' ? resolveOutletReference(found, controllers) : found;
+    // Outlet, value, and class HTML attributes name their controller as a prefix
+    // of their own name; resolve the controller and member name consistently.
+    let reference: FrontendReference | undefined;
+    if (found.kind === 'outlet') {
+      reference = resolveOutletReference(found, controllers);
+    } else if ((found.kind === 'value' || found.kind === 'class') && found.controller === undefined) {
+      const split = stimulusMemberName(found, controllers);
+      if (split.controllerName !== undefined && split.name.length > 0) {
+        const name = found.kind === 'value'
+          ? split.name.replace(/-([a-z0-9])/g, (_, ch: string) => ch.toUpperCase())
+          : split.name;
+        reference = { ...found, controller: split.controllerName, name, range: split.range };
+      }
+    } else {
+      reference = found;
+    }
     const controller = reference && controllers.find((entry) => entry.name === reference.controller);
     if (!reference || !controller) { return []; }
 
     const uri = session.uriOf(controller.projectPath);
     const controllerText = await readSourceText(session, controller.projectPath);
-    if (controllerText === undefined) { return []; }
+    if (controllerText === undefined || token?.isCancellationRequested ||
+      document.version !== version || this.sessions.sessionFor(document) !== session) {
+      return [];
+    }
 
     const cached = session.frontendSources.index.get(controller.projectPath);
     const info = cached?.sourceRetained && cached.source === controllerText && cached.stimulus
@@ -84,23 +103,38 @@ export class StimulusMemberActionProvider implements vscode.CodeActionProvider {
  */
 export async function connectOutlet(sessions: SessionManager, uri: vscode.Uri, offset: number, name: string,
   peer?: string): Promise<boolean> {
-  const document = await vscode.workspace.openTextDocument(uri);
+  let document: vscode.TextDocument;
+  try {
+    document = await vscode.workspace.openTextDocument(uri);
+  } catch {
+    return false;
+  }
   const session = sessions.sessionFor(document);
   const path = session?.relativePathOf(enginePathOf(document.uri));
   if (!session || path === undefined) { return false; }
 
   const controllers = session.frontend.controllers.filter((entry) => sessions.owns(session, entry.projectPath));
   const controller = controllers.find((entry) => entry.name === name);
-  const source = document.getText();
-  const found = scanOf(session, path, source, true).references.find((entry) =>
+  const initialSource = readDocumentText(document);
+  if (!controller || initialSource === undefined) { return false; }
+  const initialFound = scanOf(session, path, initialSource, true).references.find((entry) =>
     entry.kind === 'controller' && entry.name === name && offset >= entry.range.start && offset <= entry.range.end);
-  const end = found === undefined ? undefined : attributeEnd(source, found.range);
-  if (!controller || found === undefined || end === undefined) { return false; }
+  if (initialFound === undefined || attributeEnd(initialSource, initialFound.range) === undefined) { return false; }
 
   const chosen = peer ?? (await vscode.window.showQuickPick(
     controllers.filter((entry) => entry.name !== name).map((entry) => ({ label: entry.name, description: entry.projectPath })),
     { placeHolder: `Controller to reach from ${name} through an outlet` }))?.label;
   if (chosen === undefined || chosen === name || !controllers.some((entry) => entry.name === chosen)) { return false; }
+  if (document.isClosed || sessions.sessionFor(document) !== session) { return false; }
+
+  // Re-read the document after the user prompt so edits made while QuickPick
+  // was open never apply against a stale offset.
+  const source = readDocumentText(document);
+  if (source === undefined) { return false; }
+  const found = scanOf(session, path, source, true).references.find((entry) =>
+    entry.kind === 'controller' && entry.name === name && offset >= entry.range.start && offset <= entry.range.end);
+  const end = found === undefined ? undefined : attributeEnd(source, found.range);
+  if (found === undefined || end === undefined) { return false; }
 
   const edit = new vscode.WorkspaceEdit();
   const attribute = `data-${name}-${chosen}-outlet`;
@@ -112,10 +146,17 @@ export async function connectOutlet(sessions: SessionManager, uri: vscode.Uri, o
   }
 
   const controllerUri = session.uriOf(controller.projectPath);
-  const controllerDocument = await vscode.workspace.openTextDocument(controllerUri);
-  const info = stimulusSource(controllerDocument.getText());
+  let controllerDocument: vscode.TextDocument;
+  try {
+    controllerDocument = await vscode.workspace.openTextDocument(controllerUri);
+  } catch {
+    return false;
+  }
+  const controllerSource = readDocumentText(controllerDocument);
+  if (controllerSource === undefined) { return false; }
+  const info = stimulusSource(controllerSource);
   if (info.bodyRange !== undefined && !info.outlets.some((outlet) => outlet.name === chosen)) {
-    const declaration = edited(controllerDocument.getText(), controllerUri.path.endsWith('.ts'), info,
+    const declaration = edited(controllerSource, controllerUri.path.endsWith('.ts'), info,
       { kind: 'outlet', name: chosen, controller: name, range: found.range });
     edit.insert(controllerUri, controllerDocument.positionAt(declaration.offset), declaration.text);
   }
@@ -159,8 +200,8 @@ function createController(session: ProjectSession, controllers: readonly Stimulu
  * sibling attribute, and a `stimulus_controller()` call takes its outlets as
  * an argument this does not rewrite.
  */
-function connectAction(document: vscode.TextDocument, found: FrontendReference): vscode.CodeAction[] {
-  if (attributeEnd(document.getText(), found.range) === undefined) { return []; }
+function connectAction(document: vscode.TextDocument, source: string, found: FrontendReference): vscode.CodeAction[] {
+  if (attributeEnd(source, found.range) === undefined) { return []; }
   const action = new vscode.CodeAction(`Connect ${found.name} to another controller through an outlet...`,
     vscode.CodeActionKind.RefactorRewrite);
   action.command = { command: 'wicker.connectOutlet', title: 'Connect through an outlet',
@@ -225,6 +266,18 @@ function edited(sourceText: string, isTypeScript: boolean, info: StimulusSource,
   }
 
   const entry = reference.kind === 'value' ? `${reference.name}: String` : `'${reference.name}'`;
+  if (reference.kind === 'value' && info.valuesRange !== undefined) {
+    // Insert right after the last value property (before the closing `}`),
+    // because `values[i].range` spans only the key identifier, not `: Type`.
+    let insertAt = info.valuesRange.end;
+    while (insertAt > info.valuesRange.start && /\s/.test(sourceText[insertAt - 1]!)) {
+      insertAt--;
+    }
+    const empty = insertAt === info.valuesRange.start;
+    const trailingComma = !empty && sourceText[insertAt - 1] === ',';
+    const text = empty ? ` ${entry} ` : trailingComma ? ` ${entry}` : `, ${entry}`;
+    return { title: `Add ${reference.name} to static values`, offset: insertAt, text };
+  }
   const last = declared(info, reference.kind).at(-1);
   if (last) {
     return { title: `Add ${reference.name} to static ${plural(reference.kind)}`,

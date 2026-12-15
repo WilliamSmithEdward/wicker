@@ -12,6 +12,39 @@ export function rangeInSource(source: string, range: OffsetRange): vscode.Range 
   return new vscode.Range(positionInSource(source, range.start), positionInSource(source, range.end));
 }
 
+/** Precomputed line-start table for O(log lines) offset-to-position conversions. */
+export class LineIndex {
+  private readonly lineStarts: number[];
+  private readonly length: number;
+
+  constructor(source: string) {
+    this.length = source.length;
+    const starts: number[] = [0];
+    for (let i = 0; i < source.length; i++) {
+      if (source.charCodeAt(i) === 10 /* \n */) {
+        starts.push(i + 1);
+      }
+    }
+    this.lineStarts = starts;
+  }
+
+  positionAt(offset: number): vscode.Position {
+    const clamped = Math.max(0, Math.min(offset, this.length));
+    let lo = 0;
+    let hi = this.lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >>> 1;
+      if (this.lineStarts[mid]! <= clamped) { lo = mid; }
+      else { hi = mid - 1; }
+    }
+    return new vscode.Position(lo, clamped - this.lineStarts[lo]!);
+  }
+
+  rangeOf(range: OffsetRange): vscode.Range {
+    return new vscode.Range(this.positionAt(range.start), this.positionAt(range.end));
+  }
+}
+
 export function positionInSource(source: string, offset: number): vscode.Position {
   const clamped = Math.max(0, Math.min(offset, source.length));
   let line = 0;

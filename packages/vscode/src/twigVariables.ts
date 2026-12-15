@@ -7,7 +7,7 @@ import {
   type TwigContextVariable,
 } from '@wicker/core';
 
-import { MAX_ANALYZED_BYTES } from './frontendProject.js';
+import { readDocumentText } from './frontendProject.js';
 import type { SessionManager } from './session.js';
 import { rangeOf } from './ranges.js';
 
@@ -17,44 +17,51 @@ export class TwigVariableProvider implements vscode.CompletionItemProvider, vsco
 
   provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): vscode.CompletionItem[] | undefined {
     if (this.sessions.sessionFor(document) === undefined) { return undefined; }
-    const source = document.getText();
-    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
-    const context = twigVariableContextAt(source, document.offsetAt(position), true);
+    const source = readDocumentText(document);
+    if (source === undefined) { return undefined; }
+    const offset = document.offsetAt(position);
+    const context = twigVariableContextAt(source, offset, true);
     if (context === undefined) {
       return undefined;
     }
     const range = rangeOf(document, context.range);
-    return this.sessions.contextVariablesFor(document, document.offsetAt(position))
-      .map((variable) => {
-        const item = new vscode.CompletionItem(variable.name, vscode.CompletionItemKind.Variable);
-        item.range = range;
-        const direct = this.directVariable(document, variable);
-        item.detail = direct === undefined ? 'Wicker · Twig context' : 'Wicker · Controller context';
-        item.documentation = direct === undefined ? twigDocumentation(variable) : variableDocumentation(direct);
-        return item;
-      });
+    const variables = this.sessions.contextVariablesFor(document, offset);
+    let directMap: ReadonlyMap<string, TemplateContextVariable> | undefined;
+    const directFor = (variable: TwigContextVariable): TemplateContextVariable | undefined => {
+      if (!variable.origins.every((origin) => origin.kind === 'controller' && origin.via.length === 0)) {
+        return undefined;
+      }
+      directMap ??= new Map(templateContextVariables(this.sessions.renderSitesFor(document)).map((item) => [item.name, item]));
+      return directMap.get(variable.name);
+    };
+    return variables.map((variable) => {
+      const item = new vscode.CompletionItem(variable.name, vscode.CompletionItemKind.Variable);
+      item.range = range;
+      const direct = directFor(variable);
+      item.detail = direct === undefined ? 'Wicker · Twig context' : 'Wicker · Controller context';
+      item.documentation = direct === undefined ? twigDocumentation(variable) : variableDocumentation(direct);
+      return item;
+    });
   }
 
   provideHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
     if (this.sessions.sessionFor(document) === undefined) { return undefined; }
-    const source = document.getText();
-    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
-    const context = twigVariableContextAt(source, document.offsetAt(position), true);
+    const source = readDocumentText(document);
+    if (source === undefined) { return undefined; }
+    const offset = document.offsetAt(position);
+    const context = twigVariableContextAt(source, offset, true);
     if (context === undefined || context.name === '') {
       return undefined;
     }
-    const variable = this.sessions.contextVariablesFor(document, document.offsetAt(position)).find((candidate) => candidate.name === context.name);
+    const variable = this.sessions.contextVariablesFor(document, offset).find((candidate) => candidate.name === context.name);
     if (variable === undefined) {
       return undefined;
     }
-    const direct = this.directVariable(document, variable);
+    const direct = variable.origins.every((origin) => origin.kind === 'controller' && origin.via.length === 0)
+      ? templateContextVariables(this.sessions.renderSitesFor(document)).find((item) => item.name === variable.name)
+      : undefined;
     return new vscode.Hover(direct === undefined ? twigDocumentation(variable) : variableDocumentation(direct),
       rangeOf(document, context.range));
-  }
-
-  private directVariable(document: vscode.TextDocument, variable: TwigContextVariable): TemplateContextVariable | undefined {
-    return variable.origins.every((origin) => origin.kind === 'controller' && origin.via.length === 0)
-      ? templateContextVariables(this.sessions.renderSitesFor(document)).find((item) => item.name === variable.name) : undefined;
   }
 }
 

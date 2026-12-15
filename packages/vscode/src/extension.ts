@@ -41,27 +41,27 @@ import { FrontendProvider } from './frontendProvider.js';
 import { goToRoute, goToTemplate } from './pickers.js';
 
 const TWIG_SELECTOR: vscode.DocumentFilter[] = [
-  { language: 'twig', scheme: 'file' },
-  { pattern: '**/*.twig', scheme: 'file' },
+  { language: 'twig' },
+  { pattern: '**/*.twig' },
 ];
 
 const SELECTOR: vscode.DocumentSelector = [
-  { language: 'php', scheme: 'file' },
-  { language: 'twig', scheme: 'file' },
-  { pattern: '**/*.twig', scheme: 'file' },
+  { language: 'php' },
+  { language: 'twig' },
+  { pattern: '**/*.twig' },
 ];
 const SCRIPT_SELECTOR: vscode.DocumentFilter[] = [
-  { language: 'javascript', scheme: 'file' },
-  { language: 'typescript', scheme: 'file' },
+  { language: 'javascript' },
+  { language: 'typescript' },
 ];
 const FRONTEND_SELECTOR: vscode.DocumentFilter[] = [
   ...TWIG_SELECTOR,
   ...SCRIPT_SELECTOR,
   // Stylesheets reference other assets, and AssetMapper rewrites those paths
   // when it serves the file, so one that resolves to nothing fails silently.
-  { language: 'css', scheme: 'file' },
+  { language: 'css' },
 ];
-const FRONTEND_AND_PHP: vscode.DocumentFilter[] = [...FRONTEND_SELECTOR, { language: 'php', scheme: 'file' }];
+const FRONTEND_AND_PHP: vscode.DocumentFilter[] = [...FRONTEND_SELECTOR, { language: 'php' }];
 
 /** What the running extension exposes. Tests read the sidebar and the template names painted in PHP through it. */
 export interface WickerApi {
@@ -91,14 +91,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   const sidebar = new WickerSidebar(sessions, context.workspaceState);
   const output = vscode.window.createOutputChannel('Wicker');
   const diagnostics = vscode.languages.createDiagnosticCollection('wicker');
-  // The sidebar settings change how rows look, not what is indexed, and the
-  // tree listens for those itself. The rest are read from the manifest so a
-  // new setting is not missed here.
+  let disposed = false;
+  // Presentation settings (enable, diagnostics, CodeLens) only re-evaluate open
+  // editors and never require booting Symfony or re-scanning 20,000 files.
+  // Sidebar settings are handled directly by the tree. Everything else from the
+  // manifest triggers a full refresh so new indexing settings are never missed.
   const manifest = context.extension.packageJSON as { contributes: { configuration: { properties: Record<string, unknown> } } };
-  const indexingSettings = Object.keys(manifest.contributes.configuration.properties)
-    .filter((key) => !key.startsWith('wicker.sidebar.'));
+  const allSettings = Object.keys(manifest.contributes.configuration.properties);
+  const isPresentationSetting = (key: string): boolean =>
+    key === 'wicker.enable' || key.startsWith('wicker.diagnostics.') || key.startsWith('wicker.codeLens.');
+  const presentationSettings = allSettings.filter(isPresentationSetting);
+  const indexingSettings = allSettings.filter((key) => !key.startsWith('wicker.sidebar.') && !isPresentationSetting(key));
 
-  context.subscriptions.push(sessions, output, diagnostics, renderedBy, sidebar);
+  context.subscriptions.push({ dispose: () => { disposed = true; } }, sessions, output, diagnostics, renderedBy, sidebar);
 
   /** The template name under the cursor, and the project it is read in. */
   const locate = (
@@ -190,12 +195,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     ),
 
     vscode.commands.registerCommand('wicker.reindex', async () => {
+      if (disposed) { return; }
       clearCache();
       await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Window, title: 'Wicker: rebuilding template index' },
         () => sessions.refreshAll(),
       );
-      refreshAllDiagnostics();
+      if (!disposed) {
+        refreshAllDiagnostics();
+      }
     }),
 
     vscode.commands.registerCommand('wicker.goToRoute', () => goToRoute(sessions)),
@@ -286,10 +294,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
 
   // Diagnostics.
   const refreshDiagnostics = (document: vscode.TextDocument): void => {
+    if (disposed) { return; }
     // Scripts are not "supported" in the template sense, but their imports are
     // checkable and nothing else in the editor checks them.
     const script = /\.[jt]s$/.test(document.uri.path);
-    if ((!isSupported(document) && !script) || document.uri.scheme !== 'file') {
+    if (!isSupported(document) && !script) {
       return;
     }
     const session = sessions.sessionFor(document);
@@ -307,6 +316,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   };
 
   const refreshAllDiagnostics = (): void => {
+    if (disposed) { return; }
     for (const document of vscode.workspace.textDocuments) {
       refreshDiagnostics(document);
     }
@@ -336,12 +346,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     afterChange,
     vscode.workspace.onDidOpenTextDocument(refreshDiagnostics),
     vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.contentChanges.length === 0) { return; }
       const changed = event.document;
-      if (changed.uri.scheme !== 'file' || (!isSupported(changed) && !/\.[jt]s$/.test(changed.uri.path))) {
+      if (!isSupported(changed) && !/\.[jt]s$/.test(changed.uri.path)) {
         return;
       }
       afterTyping.schedule(changed.uri.toString(), changed, (document) => {
-        if (document.isClosed) { return; }
+        if (disposed || document.isClosed) { return; }
         // Settle the trackers first: if this edit mutated a tracked index,
         // scheduleFullRefresh() is already queued for the next tick and will
         // re-diagnose and repaint every open document in one pass instead of
@@ -363,36 +374,56 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
       diagnostics.delete(document.uri);
     }),
     vscode.workspace.onDidChangeWorkspaceFolders((event) => {
+      // Tear down removed folders immediately so a slow or failing addFolder()
+      // can never delay disposal or leak watchers and child processes.
+      for (const folder of event.removed) {
+        sessions.removeFolder(folder);
+      }
       void (async () => {
-        for (const folder of event.added) {
-          await sessions.addFolder(folder);
+        try {
+          for (const folder of event.added) {
+            if (disposed) { return; }
+            try {
+              await sessions.addFolder(folder);
+            } catch (error: unknown) {
+              if (!disposed) {
+                output.appendLine(`Workspace folder update failed: ${error instanceof Error ? error.message : String(error)}`);
+              }
+            }
+          }
+        } finally {
+          if (!disposed) {
+            refreshAllDiagnostics();
+          }
         }
-        for (const folder of event.removed) {
-          sessions.removeFolder(folder);
-        }
-        refreshAllDiagnostics();
-      })().catch((error: unknown) => {
-        output.appendLine(`Workspace folder update failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
+      })();
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => {
       void sessions.refreshAll().catch((error: unknown) => {
-        output.appendLine(`Workspace trust refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+        if (!disposed) {
+          output.appendLine(`Workspace trust refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
       });
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      // One by one: a change touching a sidebar setting and another at once
-      // still has to reindex.
+      // One by one: a change touching a presentation setting and an indexing
+      // setting at once still has to reindex.
       if (indexingSettings.some((setting) => event.affectsConfiguration(setting))) {
         void (async () => {
           await sessions.refreshAll();
+          if (disposed) { return; }
           refreshAllDiagnostics();
-          // Toggling wicker.enable has to refresh colouring as well as diagnostics.
           semanticTokens.refresh();
           repaint();
         })().catch((error: unknown) => {
-          output.appendLine(`Configuration refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+          if (!disposed) {
+            output.appendLine(`Configuration refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
         });
+      } else if (presentationSettings.some((setting) => event.affectsConfiguration(setting))) {
+        refreshAllDiagnostics();
+        semanticTokens.refresh();
+        repaint();
       }
     }),
     // The index changing can turn a missing template into a found one. One
@@ -446,6 +477,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     { location: vscode.ProgressLocation.Window, title: 'Wicker: indexing templates' },
     () => sessions.publishAll(),
   );
+  if (disposed) {
+    return { sidebar, templateNames };
+  }
   sidebar.finishLoading();
   refreshAllDiagnostics();
   // Editors already open when the extension activated get their colour too.

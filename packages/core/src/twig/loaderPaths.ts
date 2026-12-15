@@ -9,6 +9,7 @@
  * through a WSL or UNC path.
  */
 
+import { normalizeProjectPath } from '../util/paths.js';
 import {
   MAIN_NAMESPACE,
   normalizeLoaderNamespaceKey,
@@ -35,12 +36,9 @@ function entryKey(namespace: string | null, forcesBundleTemplate: boolean): stri
   return namespace === MAIN_NAMESPACE ? `${sigil}\u0000main` : `${sigil}${namespace}`;
 }
 
-/** Strips `./`, collapses duplicate slashes, and drops any trailing slash. */
-function normalizeDirectory(raw: string): string {
-  const forwardSlashed = raw.replace(/\\/g, '/');
-  const withoutDotPrefix = forwardSlashed.replace(/^\.\//, '');
-  const collapsed = withoutDotPrefix.replace(/\/{2,}/g, '/');
-  return collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed;
+/** Normalizes a project-relative loader directory, rejecting absolute or escaping paths. */
+function normalizeDirectory(raw: string): string | undefined {
+  return normalizeProjectPath(raw);
 }
 
 export class TwigLoaderPaths {
@@ -65,7 +63,12 @@ export class TwigLoaderPaths {
     const map = new Map<string, LoaderPathEntry>();
     for (const entry of entries) {
       const key = entryKey(entry.namespace, entry.forcesBundleTemplate);
-      const directories = entry.directories.map(normalizeDirectory).filter((d) => d.length > 0);
+      const directories = entry.directories
+        .map(normalizeDirectory)
+        .filter((d): d is string => d !== undefined);
+      if (directories.length === 0) {
+        continue;
+      }
       const existing = map.get(key);
       if (existing === undefined) {
         map.set(key, { ...entry, directories });
@@ -105,7 +108,10 @@ export class TwigLoaderPaths {
       if (!Array.isArray(value)) {
         continue;
       }
-      const directories = value.filter((d): d is string => typeof d === 'string');
+      const directories = value
+        .filter((d): d is string => typeof d === 'string')
+        .map(normalizeDirectory)
+        .filter((d): d is string => d !== undefined);
       if (directories.length === 0) {
         continue;
       }

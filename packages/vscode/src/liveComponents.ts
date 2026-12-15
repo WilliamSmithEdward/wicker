@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { classToProjectPaths, liveComponentSource, liveReferences,
   type LiveComponentSource, type LiveMember, type LiveReference, type TwigComponent } from '@wicker/core';
 
-import { MAX_ANALYZED_BYTES, frontendIndex } from './frontendProject.js';
+import { frontendIndex, readDocumentText } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
 import { rangeInSource, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
@@ -12,6 +12,7 @@ import { severityFromSettings } from './severity.js';
 /** A live component's template, the class behind it, and what that class declares. */
 interface Live {
   readonly session: ProjectSession;
+  readonly source: string;
   readonly component: TwigComponent;
   readonly classPath: string;
   readonly classSource: string;
@@ -35,7 +36,7 @@ export class LiveComponentProvider implements vscode.CompletionItemProvider, vsc
     const live = liveOf(this.sessions, document);
     if (live === undefined) { return undefined; }
     const offset = document.offsetAt(position);
-    const before = document.getText().slice(Math.max(0, offset - 200), offset);
+    const before = live.source.slice(Math.max(0, offset - 200), offset);
     const model = /\bdata-model\s*=\s*["'](?:[^"'|{}]*\|)*([A-Za-z_]\w*)?$/.exec(before);
     const action = model ? null : /(?:\blive_action\(\s*|\bdata-live-action-param\s*=\s*)["']([A-Za-z_]\w*)?$/.exec(before);
     if (!model && !action) { return undefined; }
@@ -63,8 +64,9 @@ export class LiveComponentProvider implements vscode.CompletionItemProvider, vsc
   provideDefinition(document: vscode.TextDocument, position: vscode.Position): vscode.LocationLink[] | undefined {
     const at = this.locate(document, position);
     if (at?.member === undefined) { return undefined; }
+    const targetRange = rangeInSource(at.live.classSource, at.member.range);
     return [{ originSelectionRange: rangeOf(document, at.reference.range), targetUri: at.live.session.uriOf(at.live.classPath),
-      targetRange: rangeInSource(at.live.classSource, at.member.range), targetSelectionRange: rangeInSource(at.live.classSource, at.member.range) }];
+      targetRange, targetSelectionRange: targetRange }];
   }
 
   private locate(document: vscode.TextDocument, position: vscode.Position):
@@ -72,7 +74,7 @@ export class LiveComponentProvider implements vscode.CompletionItemProvider, vsc
     const live = liveOf(this.sessions, document);
     if (live === undefined) { return undefined; }
     const offset = document.offsetAt(position);
-    const reference = liveReferences(document.getText()).find((entry) => offset >= entry.range.start && offset <= entry.range.end);
+    const reference = liveReferences(live.source).find((entry) => offset >= entry.range.start && offset <= entry.range.end);
     return reference === undefined ? undefined : { live, reference, member: memberFor(live, reference) };
   }
 }
@@ -90,7 +92,7 @@ export function liveComponentDiagnostics(sessions: SessionManager, session: Proj
   const live = liveOf(sessions, document);
   if (live === undefined) { return []; }
   const result: vscode.Diagnostic[] = [];
-  for (const reference of liveReferences(document.getText())) {
+  for (const reference of liveReferences(live.source)) {
     const member = memberFor(live, reference);
     const message = member === undefined ? missing(live, reference)
       : reference.kind === 'model' && !member.writable ? notWritable(live, reference.name) : undefined;
@@ -107,7 +109,9 @@ export function liveComponentDiagnostics(sessions: SessionManager, session: Proj
 function liveOf(sessions: SessionManager, document: vscode.TextDocument): Live | undefined {
   const session = sessions.sessionFor(document);
   const path = session?.relativePathOf(enginePathOf(document.uri));
-  if (!session || path === undefined || !path.endsWith('.twig') || document.getText().length > MAX_ANALYZED_BYTES) { return undefined; }
+  if (!session || path === undefined || !path.endsWith('.twig')) { return undefined; }
+  const source = readDocumentText(document);
+  if (source === undefined) { return undefined; }
   const names = session.index.namesForProjectPath(path);
   const component = session.components.components.find((entry) => entry.live && entry.className !== undefined && names.includes(entry.template));
   const manifest = session.components.manifest;
@@ -117,7 +121,7 @@ function liveOf(sessions: SessionManager, document: vscode.TextDocument): Live |
     const indexed = index.get(classPath);
     if (indexed === undefined || !indexed.sourceRetained) { continue; }
     const classSource = indexed.source;
-    return { session, component, classPath, classSource, declared: liveComponentSource(classSource) };
+    return { session, source, component, classPath, classSource, declared: liveComponentSource(classSource) };
   }
   return undefined;
 }

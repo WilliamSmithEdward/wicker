@@ -253,15 +253,63 @@ interface ExtractedTemplates {
 function extractTemplateLiterals(source: string, from: number, to: number): ExtractedTemplates {
   const tokens = tokenizeTwigExpression(source, from, to)
     .filter((token) => !(token.kind === 'string' && token.value.startsWith('#')));
+  const matches = buildBracketMatches(tokens);
   const literals: TwigStringLiteral[] = [];
-  const isCandidateList = collectValueLiterals(tokens, source, literals);
+  const isCandidateList = collectValueLiterals(tokens, 0, tokens.length, matches, source, literals);
   return { literals, isCandidateList };
 }
 
 const MAX_EXPR_DEPTH = 64;
 
+/** Precomputes matching closing indices for `(`, `[`, `{` in a single O(N) pass. */
+function buildBracketMatches(tokens: readonly TwigExpressionToken[]): Int32Array {
+  const matches = new Int32Array(tokens.length).fill(-1);
+  const stack: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const val = tokens[i]!.value;
+    if (val === '(' || val === '[' || val === '{') {
+      stack.push(i);
+    } else if (val === ')' || val === ']' || val === '}') {
+      const open = val === ')' ? '(' : val === ']' ? '[' : '{';
+      if (stack.length > 0 && tokens[stack[stack.length - 1]!]!.value === open) {
+        matches[stack.pop()!] = i;
+      }
+    }
+  }
+  return matches;
+}
+
+/** Counts enclosing balanced `(...)` pairs wrapping `[lo, hi)` in O(N). */
+function enclosingParenPairs(tokens: readonly TwigExpressionToken[], lo: number, hi: number): number {
+  const len = hi - lo;
+  let maxPairs = 0;
+  while (maxPairs < (len >> 1) && tokens[lo + maxPairs]?.value === '(' && tokens[hi - 1 - maxPairs]?.value === ')') {
+    maxPairs++;
+  }
+  if (maxPairs === 0) {
+    return 0;
+  }
+  let depth = 0;
+  let minInside = maxPairs;
+  const checkStart = lo + maxPairs - 1;
+  const checkEnd = hi - maxPairs;
+  for (let i = lo; i < hi; i++) {
+    const val = tokens[i]!.value;
+    if (val === '(') { depth++; }
+    else if (val === ')') { depth--; }
+    if (depth < 0) { return 0; }
+    if (i >= checkStart && i < checkEnd && depth < minInside) {
+      minInside = depth;
+    }
+  }
+  return depth === 0 ? Math.max(0, minInside) : 0;
+}
+
 function collectValueLiterals(
-  rawTokens: readonly TwigExpressionToken[],
+  tokens: readonly TwigExpressionToken[],
+  start: number,
+  end: number,
+  matches: Int32Array,
   source: string,
   into: TwigStringLiteral[],
   depth = 0,
@@ -269,54 +317,53 @@ function collectValueLiterals(
   if (depth >= MAX_EXPR_DEPTH) {
     return false;
   }
-  // Unwrap enclosing balanced parentheses: `('base.html.twig')` in O(N) without quadratic slicing.
-  let lo = 0;
-  let hi = rawTokens.length;
-  while (hi - lo >= 2 && rawTokens[lo]?.value === '(' && matchingBracket(rawTokens, lo, hi) === hi - 1) {
-    lo++;
-    hi--;
-  }
-  const tokens = lo === 0 && hi === rawTokens.length ? rawTokens : rawTokens.slice(lo, hi);
-  if (tokens.length === 0) {
+  // Unwrap enclosing balanced parentheses: `('base.html.twig')` in a single O(N) pass.
+  const wrapped = enclosingParenPairs(tokens, start, end);
+  const lo = start + wrapped;
+  const hi = end - wrapped;
+  const length = hi - lo;
+  if (length <= 0) {
     return false;
   }
 
   // Sole string literal.
-  if (tokens.length === 1) {
-    const only = tokens[0]!;
+  if (length === 1) {
+    const only = tokens[lo]!;
     if (only.kind === 'string') {
-      into.push(...readStringLiterals(source, only.start, only.end));
+      for (const literal of readStringLiterals(source, only.start, only.end)) {
+        into.push(literal);
+      }
     }
     return false;
   }
 
   // Top-level ternary `cond ? thenBranch : elseBranch` (or shorthand `cond ?: elseBranch` / `cond ? thenBranch`).
-  const ternary = findTopLevelTernary(tokens);
+  const ternary = findTopLevelTernary(tokens, lo, hi, matches);
   if (ternary !== undefined) {
     if (ternary.colon === -1) {
-      collectValueLiterals(tokens.slice(ternary.question + 1), source, into, depth + 1);
+      collectValueLiterals(tokens, ternary.question + 1, hi, matches, source, into, depth + 1);
     } else {
       if (ternary.colon > ternary.question + 1) {
-        collectValueLiterals(tokens.slice(ternary.question + 1, ternary.colon), source, into, depth + 1);
+        collectValueLiterals(tokens, ternary.question + 1, ternary.colon, matches, source, into, depth + 1);
       }
-      collectValueLiterals(tokens.slice(ternary.colon + 1), source, into, depth + 1);
+      collectValueLiterals(tokens, ternary.colon + 1, hi, matches, source, into, depth + 1);
     }
     return true;
   }
 
   // Top-level null-coalesce `expr ?? fallback`.
-  const coalesceParts = splitTopLevelTokens(tokens, '??');
-  if (coalesceParts.length > 1) {
-    for (const part of coalesceParts) {
-      collectValueLiterals(part, source, into, depth + 1);
+  const coalesceRanges = splitTopLevelRanges(tokens, lo, hi, matches, '??');
+  if (coalesceRanges.length > 1) {
+    for (const part of coalesceRanges) {
+      collectValueLiterals(tokens, part.start, part.end, matches, source, into, depth + 1);
     }
     return true;
   }
 
   // Top-level bracketed candidate list `['a.twig', 'b.twig']`.
-  if (tokens[0]?.value === '[' && matchingBracket(tokens, 0) === tokens.length - 1) {
-    for (const element of splitTopLevelTokens(tokens.slice(1, -1), ',')) {
-      collectValueLiterals(element, source, into, depth + 1);
+  if (tokens[lo]?.value === '[' && matches[lo] === hi - 1) {
+    for (const element of splitTopLevelRanges(tokens, lo + 1, hi - 1, matches, ',')) {
+      collectValueLiterals(tokens, element.start, element.end, matches, source, into, depth + 1);
     }
     return true;
   }
@@ -325,28 +372,22 @@ function collectValueLiterals(
   return false;
 }
 
-function matchingBracket(tokens: readonly TwigExpressionToken[], openIndex: number, limit = tokens.length): number {
-  const open = tokens[openIndex]?.value;
-  const close = open === '(' ? ')' : open === '[' ? ']' : open === '{' ? '}' : undefined;
-  if (close === undefined) { return -1; }
-  let depth = 0;
-  for (let i = openIndex; i < limit; i++) {
-    const val = tokens[i]!.value;
-    if (val === open) { depth++; }
-    else if (val === close && --depth === 0) { return i; }
-  }
-  return -1;
-}
-
-function findTopLevelTernary(tokens: readonly TwigExpressionToken[]): { question: number; colon: number } | undefined {
-  let depth = 0;
+function findTopLevelTernary(
+  tokens: readonly TwigExpressionToken[],
+  lo: number,
+  hi: number,
+  matches: Int32Array,
+): { question: number; colon: number } | undefined {
   let question = -1;
   let nestedTernary = 0;
-  for (let i = 0; i < tokens.length; i++) {
+  for (let i = lo; i < hi; i++) {
     const val = tokens[i]!.value;
-    if (val === '(' || val === '[' || val === '{') { depth++; continue; }
-    if (val === ')' || val === ']' || val === '}') { depth = Math.max(0, depth - 1); continue; }
-    if (depth !== 0) { continue; }
+    if (val === '(' || val === '[' || val === '{') {
+      const close = matches[i] ?? -1;
+      if (close < 0 || close >= hi) { break; }
+      i = close;
+      continue;
+    }
     if (val === '?') {
       if (question === -1) { question = i; }
       else { nestedTernary++; }
@@ -356,6 +397,34 @@ function findTopLevelTernary(tokens: readonly TwigExpressionToken[]): { question
     }
   }
   return question === -1 ? undefined : { question, colon: -1 };
+}
+
+function splitTopLevelRanges(
+  tokens: readonly TwigExpressionToken[],
+  lo: number,
+  hi: number,
+  matches: Int32Array,
+  separator: string,
+): OffsetRange[] {
+  const parts: OffsetRange[] = [];
+  let partStart = lo;
+  for (let i = lo; i < hi; i++) {
+    const val = tokens[i]!.value;
+    if (val === '(' || val === '[' || val === '{') {
+      const close = matches[i] ?? -1;
+      if (close < 0 || close >= hi) { break; }
+      i = close;
+      continue;
+    }
+    if (val === separator) {
+      if (i > partStart) { parts.push({ start: partStart, end: i }); }
+      partStart = i + 1;
+    }
+  }
+  if (hi > partStart) {
+    parts.push({ start: partStart, end: hi });
+  }
+  return parts;
 }
 
 function splitTopLevelTokens(
@@ -423,7 +492,7 @@ function boundExpression(
   kind: TwigReferenceKind,
 ): number {
   const masked = maskStringContents(source.slice(from, to));
-  const pattern = kind === 'from' ? /\s+import\b/ : /\s+(?:with|only|ignore\s+missing|as)\b/;
+  const pattern = kind === 'from' ? /(?<=\s)import\b/ : /(?<=\s)(?:with|only|ignore\s+missing|as)\b/;
   const match = pattern.exec(masked);
   return match === null ? to : from + match.index;
 }
@@ -435,99 +504,69 @@ function collectFromExpression(
   region: RegionBounds,
   into: TwigTemplateReference[],
 ): void {
-  // Mask strings first so `include(` or `source(` inside a string literal is ignored.
-  const masked = maskStringContents(source.slice(innerStart, innerEnd));
-  const callPattern = /\b(include|source)\s*\(/g;
+  const body = source.slice(innerStart, innerEnd);
+  if (!body.includes('include') && !body.includes('source')) {
+    return;
+  }
+  const tokens = tokenizeTwigExpression(source, innerStart, innerEnd)
+    .filter((token) => !(token.kind === 'string' && token.value.startsWith('#')));
+  const matches = buildBracketMatches(tokens);
 
-  let match: RegExpExecArray | null;
-  while ((match = callPattern.exec(masked)) !== null) {
-    // Skip property/method calls such as `obj.source('x')` or `obj?.include('x')`.
-    const before = masked.slice(0, match.index).trimEnd();
-    if (before.endsWith('.') || before.endsWith('|')) {
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.kind !== 'name' || tokens[i + 1]?.value !== '(') {
       continue;
     }
-    const functionName = match[1];
-    if (functionName === undefined) {
+    // Skip property/method/filter calls such as `obj.source('x')` or `x|include('y')`.
+    const prev = tokens[i - 1]?.value;
+    if (prev === '.' || prev === '?.' || prev === '|') {
       continue;
     }
-    const kind = TEMPLATE_FUNCTIONS.get(functionName);
+    const kind = TEMPLATE_FUNCTIONS.get(token.value);
     if (kind === undefined) {
       continue;
     }
 
-    const argumentsStart = innerStart + match.index + match[0].length;
-    const argumentsEnd = findMatchingParenthesis(source, argumentsStart, innerEnd);
-    const firstArgumentEnd = boundFirstArgument(source, argumentsStart, argumentsEnd);
+    const argsStart = i + 2;
+    const close = matches[i + 1] ?? -1;
+    const argsEnd = close === -1 ? tokens.length : close;
+    let firstArgEnd = argsEnd;
+    for (let j = argsStart; j < argsEnd; j++) {
+      const val = tokens[j]!.value;
+      if (val === '(' || val === '[' || val === '{') {
+        const nested = matches[j] ?? -1;
+        if (nested < 0 || nested >= argsEnd) { break; }
+        j = nested;
+        continue;
+      }
+      if (val === ',') {
+        firstArgEnd = j;
+        break;
+      }
+    }
 
     // Strip a leading named parameter such as `include(template: 'a.twig')` or `source(name: 'a.twig')`.
-    const argSlice = source.slice(argumentsStart, firstArgumentEnd);
-    const namedPrefix = /^\s*(?:template|name)\s*[:=]\s*/.exec(argSlice);
-    const valueStart = namedPrefix === null ? argumentsStart : argumentsStart + namedPrefix[0].length;
+    let valueStart = argsStart;
+    const first = tokens[valueStart];
+    const second = tokens[valueStart + 1];
+    if (
+      first?.kind === 'name' &&
+      (first.value === 'template' || first.value === 'name') &&
+      (second?.value === ':' || second?.value === '=')
+    ) {
+      valueStart += 2;
+    }
 
-    const extracted = extractTemplateLiterals(source, valueStart, firstArgumentEnd);
-    for (const literal of extracted.literals) {
+    const literals: TwigStringLiteral[] = [];
+    const isCandidateList = collectValueLiterals(tokens, valueStart, firstArgEnd, matches, source, literals);
+    for (const literal of literals) {
       into.push({
         templateName: literal.value,
         nameRange: { start: literal.start, end: literal.end },
         range: { start: region.start, end: region.end },
         kind,
-        isCandidateList: extracted.isCandidateList,
+        isCandidateList,
       });
     }
   }
-}
-
-/**
- * Offset of the first character outside a string literal that `stopAt`
- * accepts, or `to`. Escapes inside a literal are honoured, so a quote after
- * a backslash does not end it.
- */
-function scanOutsideQuotes(source: string, from: number, to: number, stopAt: (char: string | undefined) => boolean): number {
-  let quote: string | undefined;
-
-  for (let cursor = from; cursor < to; cursor += 1) {
-    const char = source[cursor];
-    if (quote !== undefined) {
-      if (char === '\\') {
-        cursor += 1;
-      } else if (char === quote) {
-        quote = undefined;
-      }
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      continue;
-    }
-    if (stopAt(char)) {
-      return cursor;
-    }
-  }
-  return to;
-}
-
-/** Offset of the parenthesis closing the one just opened, or `to`. */
-function findMatchingParenthesis(source: string, from: number, to: number): number {
-  let depth = 1;
-  return scanOutsideQuotes(source, from, to, (char) => {
-    if (char === '(') {
-      depth += 1;
-    } else if (char === ')') {
-      depth -= 1;
-    }
-    return depth === 0;
-  });
-}
-
-/** Offset where the first argument ends, at the top-level comma if there is one. */
-function boundFirstArgument(source: string, from: number, to: number): number {
-  let depth = 0;
-  return scanOutsideQuotes(source, from, to, (char) => {
-    if (char === '(' || char === '[' || char === '{') {
-      depth += 1;
-    } else if (char === ')' || char === ']' || char === '}') {
-      depth -= 1;
-    }
-    return char === ',' && depth === 0;
-  });
 }

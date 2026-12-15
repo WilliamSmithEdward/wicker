@@ -136,4 +136,11 @@ describe('extensionsFromPatterns', () => {
     const deep = Array.from({ length: 500 }, (_, i) => `${' '.repeat(i)}a:`).join('\n');
     expect(() => parseTwigConfig(deep)).not.toThrow();
   });
+
+  it('handles Windows backslash after %kernel.project_dir% and rejects secondary container parameters', () => {
+    const config = parseTwigConfig(`twig:\n  paths:\n    '%kernel.project_dir%\\\\win_templates': Win\n    '%kernel.project_dir%/%kernel.environment%/templates': Env\n`);
+    expect(config.entries).toEqual([
+      { namespace: 'Win', forcesBundleTemplate: false, directories: ['win_templates'] },
+    ]);
+  });
 });

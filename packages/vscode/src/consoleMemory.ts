@@ -45,13 +45,24 @@ export class ConsoleMemory {
    * parallel console commands never overwrite one another's workspaceState writes.
    */
   remember(projectRoot: string, command: readonly string[], stdout: string): Promise<void> {
-    if (stdout.length > MAX_ANSWER_LENGTH) {
-      return Promise.resolve();
-    }
+    const oversized = stdout.length > MAX_ANSWER_LENGTH;
     const previous = this.writes.get(projectRoot) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
       const key = JSON.stringify(command);
       const record = this.record(projectRoot);
+      if (oversized) {
+        if (!(key in record)) {
+          return;
+        }
+        const pruned: Record<string, string> = { ...record };
+        delete pruned[key];
+        try {
+          await this.store.update(KEY_PREFIX + projectRoot, Object.keys(pruned).length > 0 ? pruned : undefined);
+        } catch {
+          // Persistence is best-effort; never fail discovery if workspaceState rejects.
+        }
+        return;
+      }
       if (record[key] === stdout) {
         return;
       }
@@ -65,7 +76,11 @@ export class ConsoleMemory {
           if (total <= MAX_PROJECT_RECORD_LENGTH) { break; }
         }
       }
-      await this.store.update(KEY_PREFIX + projectRoot, updated);
+      try {
+        await this.store.update(KEY_PREFIX + projectRoot, updated);
+      } catch {
+        // Persistence is best-effort; never fail discovery if workspaceState rejects.
+      }
     });
     const tracked = next.finally(() => {
       if (this.writes.get(projectRoot) === tracked) {

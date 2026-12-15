@@ -29,6 +29,7 @@ export const SEMANTIC_TOKENS_LEGEND = new vscode.SemanticTokensLegend([TEMPLATE_
  */
 export class TemplateSemanticTokensProvider implements vscode.DocumentSemanticTokensProvider {
   private readonly changed = new vscode.EventEmitter<void>();
+  private disposed = false;
 
   /** Fired when the index changes, so resolved names recolour without an edit. */
   readonly onDidChangeSemanticTokens = this.changed.event;
@@ -37,10 +38,12 @@ export class TemplateSemanticTokensProvider implements vscode.DocumentSemanticTo
 
   /** Recomputes tokens for every open editor. */
   refresh(): void {
+    if (this.disposed) { return; }
     this.changed.fire();
   }
 
   dispose(): void {
+    this.disposed = true;
     this.changed.dispose();
   }
 
@@ -76,11 +79,13 @@ export class TemplateNameDecorator implements vscode.Disposable {
 
   /** What each visible editor's document was last painted with, by URI. The integration suite reads it. */
   private readonly painted = new Map<string, readonly vscode.Range[]>();
+  private disposed = false;
 
   constructor(private readonly sessions: SessionManager) {}
 
   /** Repaints the given editors, every visible one by default. */
   refresh(editors: readonly vscode.TextEditor[] = vscode.window.visibleTextEditors): void {
+    if (this.disposed) { return; }
     for (const editor of editors) {
       const ranges = this.rangesFor(editor.document);
       editor.setDecorations(this.decoration, ranges);
@@ -104,6 +109,7 @@ export class TemplateNameDecorator implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.decoration.dispose();
     this.painted.clear();
   }
@@ -113,7 +119,7 @@ export class TemplateNameDecorator implements vscode.Disposable {
    * `sessionFor` means `wicker.enable` turns this off with everything else.
    */
   private rangesFor(document: vscode.TextDocument): vscode.Range[] {
-    if (document.uri.scheme !== 'file' || document.languageId !== 'php') {
+    if (document.languageId !== 'php') {
       return [];
     }
     const session = this.sessions.sessionFor(document);

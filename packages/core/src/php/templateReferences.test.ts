@@ -339,4 +339,27 @@ describe('resilience', () => {
     expect(references).toHaveLength(1);
     expect(references[0]?.contextKeys).toEqual(['x']);
   });
+
+  it('tracks #[ inside splitArguments, ignores new class extends Base, and handles stacked attributes', () => {
+    const attrSource = `<?php
+namespace App\\Controller;
+class SampleController {
+  #[Route('/a', defaults: ['fn' => #[Attr] fn() => 1]), Template('home.html.twig')]
+  public function index() {
+    $anon = new class extends Base {
+      public function run() { return $this->render('inner.html.twig'); }
+    };
+    return $this->render('card.html.twig', ['fn' => #[Attr] fn() => 1, 'title' => 'Hi']);
+  }
+}`;
+    const refs = scan(attrSource);
+    expect(refs.map((r) => [r.templateName, r.className, r.contextKeys])).toEqual([
+      ['home.html.twig', 'App\\Controller\\SampleController', []],
+      ['inner.html.twig', 'App\\Controller\\SampleController', []],
+      ['card.html.twig', 'App\\Controller\\SampleController', ['fn', 'title']],
+    ]);
+
+    const unclosed = `<?php // template\n${'#['.repeat(4000)}`;
+    expect(() => scan(unclosed)).not.toThrow();
+  });
 });

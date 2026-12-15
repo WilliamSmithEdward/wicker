@@ -44,6 +44,9 @@ export function normalizeRootPath(root: string): string {
  * "this does not name a file inside the project" rather than as an error.
  */
 export function normalizeProjectPath(value: string): string | undefined {
+  if (value.includes('\0')) {
+    return undefined;
+  }
   const posixValue = toPosixPath(value).replace(/\/{2,}/g, '/');
   if (posixValue.length === 0) {
     return undefined;
@@ -67,7 +70,10 @@ export function normalizeProjectPath(value: string): string | undefined {
     segments.push(segment);
   }
 
-  return segments.length === 0 ? undefined : segments.join('/');
+  if (segments.length === 0 || /^[A-Za-z]:/.test(segments[0] ?? '')) {
+    return undefined;
+  }
+  return segments.join('/');
 }
 
 /** Joins a normalized root and a project path into an absolute path. */
@@ -87,16 +93,26 @@ export function toProjectPath(root: string, absolutePath: string): string | unde
   const normalizedRoot = normalizeRootPath(root);
   const normalizedTarget = normalizeRootPath(absolutePath);
 
-  const windowsStyle = /^[A-Za-z]:/.test(normalizedRoot);
-  const comparableRoot = windowsStyle ? normalizedRoot.toLowerCase() : normalizedRoot;
-  const comparableTarget = windowsStyle ? normalizedTarget.toLowerCase() : normalizedTarget;
+  if (/^[A-Za-z]:/.test(normalizedRoot)) {
+    const rootSegments = normalizedRoot.replace(/\/$/, '').split('/');
+    const targetSegments = normalizedTarget.replace(/\/$/, '').split('/');
+    if (targetSegments.length <= rootSegments.length) {
+      return undefined;
+    }
+    for (let index = 0; index < rootSegments.length; index += 1) {
+      if (rootSegments[index]!.toLowerCase() !== targetSegments[index]!.toLowerCase()) {
+        return undefined;
+      }
+    }
+    return normalizeProjectPath(targetSegments.slice(rootSegments.length).join('/'));
+  }
 
-  if (comparableTarget === comparableRoot) {
+  if (normalizedTarget === normalizedRoot) {
     return undefined;
   }
 
-  const prefix = comparableRoot.endsWith('/') ? comparableRoot : `${comparableRoot}/`;
-  if (!comparableTarget.startsWith(prefix)) {
+  const prefix = normalizedRoot.endsWith('/') ? normalizedRoot : `${normalizedRoot}/`;
+  if (!normalizedTarget.startsWith(prefix)) {
     return undefined;
   }
 

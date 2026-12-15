@@ -175,6 +175,31 @@ function parse(source: string): Structure {
 
 /** Collects literal `block('name')` calls and returns true if any dynamic `block(expr)` call appeared. */
 function collectBlockCalls(tokens: readonly { kind: string; value: string }[], into: Set<string>): boolean {
+  let hasBlock = false;
+  for (let i = 0; i + 2 < tokens.length; i++) {
+    if (tokens[i]!.kind === 'name' && tokens[i]!.value === 'block' && tokens[i + 1]?.value === '(') {
+      hasBlock = true;
+      break;
+    }
+  }
+  if (!hasBlock) { return false; }
+
+  // Precompute matching bracket positions in O(N) so unclosed or nested `block(`
+  // calls never trigger O(N^2) forward scans.
+  const matches = new Int32Array(tokens.length).fill(-1);
+  const parens: number[] = [];
+  const squares: number[] = [];
+  const braces: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const val = tokens[i]!.value;
+    if (val === '(') { parens.push(i); }
+    else if (val === ')') { const open = parens.pop(); if (open !== undefined) { matches[open] = i; } }
+    else if (val === '[') { squares.push(i); }
+    else if (val === ']') { const open = squares.pop(); if (open !== undefined) { matches[open] = i; } }
+    else if (val === '{') { braces.push(i); }
+    else if (val === '}') { const open = braces.pop(); if (open !== undefined) { matches[open] = i; } }
+  }
+
   let dynamic = false;
   for (let i = 0; i + 2 < tokens.length; i++) {
     const token = tokens[i]!;
@@ -182,27 +207,44 @@ function collectBlockCalls(tokens: readonly { kind: string; value: string }[], i
     const prev = tokens[i - 1]?.value;
     if (prev === '.' || prev === '?.' || prev === '|') { continue; }
     if (tokens[i + 1]?.value !== '(') { continue; }
-    // Find matching `)` and split top-level arguments.
-    let depth = 0;
-    let close = -1;
-    const args: { kind: string; value: string }[][] = [[]];
-    for (let j = i + 2; j < tokens.length; j++) {
-      const cur = tokens[j]!;
-      if (cur.value === '(' || cur.value === '[' || cur.value === '{') { depth++; }
-      else if (cur.value === ')' && depth === 0) { close = j; break; }
-      else if (cur.value === ')' || cur.value === ']' || cur.value === '}') { depth = Math.max(0, depth - 1); }
-      else if (cur.value === ',' && depth === 0) { args.push([]); continue; }
-      args[args.length - 1]!.push(cur);
-    }
+    const close = matches[i + 1] ?? -1;
     if (close === -1) { continue; }
-    const nonEmpty = args.filter((arg) => arg.length > 0);
-    if (nonEmpty.length === 0) { continue; }
-    const targetsSelf = nonEmpty.length === 1 ||
-      (nonEmpty.length === 2 && nonEmpty[1]!.length === 1 && nonEmpty[1]![0]!.kind === 'name' && nonEmpty[1]![0]!.value === '_self');
+
+    // Find top-level argument ranges, jumping over nested brackets in O(1).
+    const ranges: { start: number; end: number }[] = [];
+    let argStart = i + 2;
+    for (let j = i + 2; j < close; j++) {
+      const val = tokens[j]!.value;
+      if (val === '(' || val === '[' || val === '{') {
+        const nested = matches[j] ?? -1;
+        if (nested < 0 || nested >= close) { break; }
+        j = nested;
+        continue;
+      }
+      if (val === ',') {
+        if (j > argStart) { ranges.push({ start: argStart, end: j }); }
+        argStart = j + 1;
+        if (ranges.length >= 2) { break; }
+      }
+    }
+    if (ranges.length < 2 && close > argStart) {
+      ranges.push({ start: argStart, end: close });
+    }
+    if (ranges.length === 0) { continue; }
+    const second = ranges[1];
+    const targetsSelf = ranges.length === 1 || (
+      ranges.length === 2 &&
+      second !== undefined &&
+      second.end - second.start === 1 &&
+      tokens[second.start]?.kind === 'name' &&
+      tokens[second.start]?.value === '_self' &&
+      // Ensure no third non-empty argument exists after `_self`.
+      second.end === close
+    );
     if (!targetsSelf) { continue; }
-    const first = nonEmpty[0]!;
-    if (first.length === 1 && first[0]!.kind === 'string' && first[0]!.value.length >= 3) {
-      const raw = first[0]!.value;
+    const first = ranges[0]!;
+    if (first.end - first.start === 1 && tokens[first.start]?.kind === 'string' && tokens[first.start]!.value.length >= 3) {
+      const raw = tokens[first.start]!.value;
       const quote = raw[0];
       if ((quote === "'" || quote === '"') && raw[raw.length - 1] === quote && !(quote === '"' && raw.includes('#{'))) {
         into.add(raw.slice(1, -1));

@@ -21,6 +21,7 @@ export function componentReferenceAt(source: string, offset: number): ComponentR
   const masked: string[] = [];
   let verbatim = false;
   let blockedOffset = false;
+  let functionCallStarts: Set<number> | undefined;
   for (const region of regions) {
     const text = source.slice(region.start, region.end);
     const tokens = region.kind === 'statement' || region.kind === 'expression'
@@ -34,7 +35,6 @@ export function componentReferenceAt(source: string, offset: number): ComponentR
       for (let at = 0; at < tokens.length; at++) {
         if (tokens[at]?.value !== 'component') { continue; }
         const functionCall = tokens[at + 1]?.value === '(' && !['.', '?.', '|'].includes(tokens[at - 1]?.value ?? '');
-        if (functionCall && !scanTwigCallables(source).some((call) => call.kind === 'function' && call.range.start === tokens[at]?.start)) { continue; }
         let nameAt = at + (functionCall ? 2 : 1);
         if (!functionCall && !(at === 0 && tag === 'component')) { continue; }
         if (functionCall && tokens[nameAt]?.value === 'name' && [':', '='].includes(tokens[nameAt + 1]?.value ?? '')) { nameAt += 2; }
@@ -44,8 +44,19 @@ export function componentReferenceAt(source: string, offset: number): ComponentR
         if (next !== undefined && !(functionCall ? [',', ')'] : ['with']).includes(next)) { continue; }
         const closed = token.value.length > 1 && token.value.endsWith(token.value[0]!);
         const range = { start: token.start + 1, end: token.end - (closed ? 1 : 0) };
+        if (offset < range.start || offset > range.end) { continue; }
+        if (functionCall) {
+          if (functionCallStarts === undefined) {
+            functionCallStarts = new Set(
+              scanTwigCallables(source)
+                .filter((call) => call.kind === 'function')
+                .map((call) => call.range.start),
+            );
+          }
+          if (!functionCallStarts.has(tokens[at]!.start)) { continue; }
+        }
         const name = closed ? literalTwigString(token) : token.value.slice(1);
-        if (name !== undefined && !name.includes('#{') && offset >= range.start && offset <= range.end) {
+        if (name !== undefined && !name.includes('#{')) {
           return { name, range, kind: 'name' };
         }
       }
@@ -81,10 +92,17 @@ export function componentReferenceAt(source: string, offset: number): ComponentR
         selected = { name, range: { start: offset, end: offset }, kind: 'prop', prop: '', hasValue: false };
       }
       if (['>', '/', '<', undefined].includes(html[cursor])) { if (html[cursor] === '/') { cursor++; } else { break; } continue; }
-      if (html[cursor] === ':') { cursor++; }
+      if (html[cursor] === ':') {
+        cursor++;
+        if (cursor >= html.length || html[cursor] === '>' || html[cursor] === '<') { break; }
+      }
       const start = cursor;
       while (/[\w:.-]/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
-      if (cursor === start) { cursor++; continue; }
+      if (cursor === start) {
+        if (cursor >= html.length || html[cursor] === '>' || html[cursor] === '<') { break; }
+        cursor++;
+        continue;
+      }
       const prop = html.slice(start, cursor);
       const range = { start, end: cursor };
       while (/\s/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }

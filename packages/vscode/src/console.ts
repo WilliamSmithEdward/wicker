@@ -50,23 +50,19 @@ export class ProcessConsoleRunner implements ConsoleRunner, vscode.Disposable {
    */
   private readonly running = new Map<string, Promise<ConsoleResult>>();
 
-  private constructor(command: readonly string[], cwd: string, private readonly timeoutMs: number) {
-    this.command = command;
-    this.cwd = cwd;
-  }
-
   /**
    * Builds a runner, or returns undefined when one must not be used.
    *
-   * Declines when the feature is switched off, and when the workspace is not
-   * trusted: the command can come from workspace settings, so running it in an
-   * untrusted folder would execute whatever that folder asked for. That is
-   * exactly the case workspace trust exists to prevent.
+   * Declines when the feature is switched off, when the workspace is not
+   * trusted, or when the project root is not on a local `file:` scheme.
    *
    * The wait is settable so a test can see a command run out of time without
    * waiting a minute for it.
    */
-  static create(projectRoot: string, timeoutMs = TIMEOUT_MS): ProcessConsoleRunner | undefined {
+  static create(projectRoot: string, timeoutMs = TIMEOUT_MS, scheme = 'file'): ProcessConsoleRunner | undefined {
+    if (scheme !== 'file') {
+      return undefined;
+    }
     const settings = vscode.workspace.getConfiguration('wicker');
     if (!settings.get<boolean>('console.enabled', true)) {
       return undefined;
@@ -75,9 +71,17 @@ export class ProcessConsoleRunner implements ConsoleRunner, vscode.Disposable {
       return undefined;
     }
 
-    const configured = settings.get<string[]>('console.command', []);
-    const command = configured.length > 0 ? configured : DEFAULT_COMMAND;
-    return new ProcessConsoleRunner(command, projectRoot, timeoutMs);
+    const configured: unknown = settings.get('console.command', []);
+    const validated = parseConfiguredCommand(configured);
+    return new ProcessConsoleRunner(validated.command, projectRoot, timeoutMs, validated.error);
+  }
+
+  private readonly configError: string | undefined;
+
+  private constructor(command: readonly string[], cwd: string, private readonly timeoutMs: number, configError?: string) {
+    this.command = command;
+    this.cwd = cwd;
+    this.configError = configError;
   }
 
   /** A readable form of the command, for status messages. */
@@ -87,14 +91,14 @@ export class ProcessConsoleRunner implements ConsoleRunner, vscode.Disposable {
 
   /** Stable key identifying this runner's executable, arguments, and timeout. */
   configurationKey(): string {
-    return JSON.stringify([this.command, this.timeoutMs]);
+    return JSON.stringify([this.command, this.timeoutMs, this.configError ?? '']);
   }
 
-  /** Kills any in-flight child processes so session teardown leaves no orphans. */
+  /** Kills any in-flight child processes (and their subtrees) so teardown leaves no orphans. */
   dispose(): void {
     this.disposed = true;
     for (const child of this.children) {
-      try { child.kill(); } catch { /* Process already exited. */ }
+      killProcessTree(child);
     }
     this.children.clear();
     this.running.clear();
@@ -103,6 +107,9 @@ export class ProcessConsoleRunner implements ConsoleRunner, vscode.Disposable {
   run(args: readonly string[]): Promise<ConsoleResult> {
     if (this.disposed) {
       return Promise.resolve({ ok: false, stdout: '', error: 'console runner disposed' });
+    }
+    if (this.configError !== undefined) {
+      return Promise.resolve({ ok: false, stdout: '', error: this.configError });
     }
     const key = JSON.stringify(args);
     const found = this.running.get(key);
@@ -114,47 +121,88 @@ export class ProcessConsoleRunner implements ConsoleRunner, vscode.Disposable {
 
   private spawn(args: readonly string[]): Promise<ConsoleResult> {
     const [executable, ...leading] = this.command;
-    if (executable === undefined) {
+    if (executable === undefined || executable.trim().length === 0) {
       return Promise.resolve({ ok: false, stdout: '', error: 'no console command configured' });
     }
 
     return new Promise<ConsoleResult>((resolve) => {
-      const child = execFile(
-        executable,
-        [...leading, ...args],
-        {
-          cwd: this.cwd,
-          timeout: this.timeoutMs,
-          maxBuffer: MAX_OUTPUT_BYTES,
-          windowsHide: true,
-          // Not run through a shell: arguments are passed as a list, so a path
-          // containing a space or a quote cannot change what is executed.
-          shell: false,
-        },
-        (error, stdout, stderr) => {
-          this.children.delete(child);
-          if (error === null) {
-            resolve({ ok: true, stdout, error: undefined });
-            return;
-          }
-          // A non-zero exit still carries useful output sometimes, but the
-          // caller cannot tell a partial result from a complete one, so a
-          // failure is reported as a failure and the reason is preserved. A
-          // command killed for running out of time has no output and no
-          // exit code to explain itself with, so it is named as such rather
-          // than as "Command failed", which reads as a broken console.
-          resolve({
-            ok: false,
-            stdout,
-            error: error.killed
-              ? `no answer within ${this.timeoutMs / 1000} seconds`
-              : firstLine(stderr) ?? error.message,
-          });
-        },
-      );
-      this.children.add(child);
+      try {
+        const child = execFile(
+          executable,
+          [...leading, ...args],
+          {
+            cwd: this.cwd,
+            timeout: this.timeoutMs,
+            maxBuffer: MAX_OUTPUT_BYTES,
+            windowsHide: true,
+            // Not run through a shell: arguments are passed as a list, so a path
+            // containing a space or a quote cannot change what is executed.
+            shell: false,
+          },
+          (error, stdout, stderr) => {
+            this.children.delete(child);
+            if (this.disposed) {
+              resolve({ ok: false, stdout, error: 'console runner disposed' });
+              return;
+            }
+            if (error === null) {
+              resolve({ ok: true, stdout, error: undefined });
+              return;
+            }
+            if (error.killed) {
+              killProcessTree(child);
+            }
+            // A non-zero exit still carries useful output sometimes, but the
+            // caller cannot tell a partial result from a complete one, so a
+            // failure is reported as a failure and the reason is preserved. A
+            // command killed for running out of time has no output and no
+            // exit code to explain itself with, so it is named as such rather
+            // than as "Command failed", which reads as a broken console.
+            resolve({
+              ok: false,
+              stdout,
+              error: error.killed
+                ? `no answer within ${this.timeoutMs / 1000} seconds`
+                : firstLine(stderr) ?? error.message,
+            });
+          },
+        );
+        this.children.add(child);
+      } catch (error) {
+        resolve({
+          ok: false,
+          stdout: '',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     });
   }
+}
+
+function parseConfiguredCommand(configured: unknown): { command: readonly string[]; error?: string } {
+  if (configured === undefined || configured === null) {
+    return { command: DEFAULT_COMMAND };
+  }
+  if (!Array.isArray(configured)) {
+    return { command: DEFAULT_COMMAND, error: 'invalid wicker.console.command setting: expected an array of strings' };
+  }
+  if (configured.length === 0) {
+    return { command: DEFAULT_COMMAND };
+  }
+  if (!configured.every((part): part is string => typeof part === 'string') || configured[0]!.trim().length === 0) {
+    return { command: DEFAULT_COMMAND, error: 'invalid wicker.console.command setting: expected non-empty command strings' };
+  }
+  return { command: configured };
+}
+
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (pid !== undefined && process.platform === 'win32') {
+    try {
+      execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => undefined);
+    } catch { /* Fall back to direct kill below. */ }
+  }
+  try { child.kill(); } catch { /* Process already exited. */ }
 }
 
 function firstLine(value: string): string | undefined {

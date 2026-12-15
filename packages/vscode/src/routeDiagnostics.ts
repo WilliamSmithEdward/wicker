@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 
 import { phpRouteCalls } from '@wicker/core';
 
-import { MAX_ANALYZED_BYTES, scanOf } from './frontendProject.js';
+import { readDocumentText, scanOf } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
 import { rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
@@ -27,8 +27,8 @@ export function routeDiagnostics(sessions: SessionManager, session: ProjectSessi
   const routes = session.frontend.routes;
   if (routes.length === 0 || !session.discoveryCurrent) { return []; }
 
-  const source = document.getText();
-  if (source.length > MAX_ANALYZED_BYTES) { return []; }
+  const source = readDocumentText(document);
+  if (source === undefined) { return []; }
   const result: vscode.Diagnostic[] = [];
   const calls = twig ? scanOf(session, path, source, true).routeCalls : phpRouteCalls(source);
   for (const call of calls) {

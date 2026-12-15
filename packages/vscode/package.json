@@ -25,7 +25,9 @@
   ],
   "main": "./out/extension.js",
   "activationEvents": [
-    "workspaceContains:**/composer.json"
+    "workspaceContains:composer.json",
+    "workspaceContains:config/bundles.php",
+    "workspaceContains:src/Kernel.php"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -204,7 +206,6 @@
         "scopeName": "text.html.twig",
         "path": "./syntaxes/twig.tmLanguage.json",
         "embeddedLanguages": {
-          "text.html": "html",
           "source.css": "css",
           "source.js": "javascript"
         }
@@ -276,6 +277,7 @@
         },
         "wicker.diagnostics.unknownCallable": {
           "type": "string",
+          "scope": "resource",
           "enum": [
             "error",
             "warning",
@@ -399,7 +401,9 @@
           "markdownDescription": "File suffixes to index as templates. Leave empty to read `file_name_pattern` from `config/packages/twig.yaml`, falling back to `.twig`."
         },
         "wicker.index.maxFiles": {
-          "type": "number",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200000,
           "default": 20000,
           "description": "Upper bound on indexed template files per project."
         }
@@ -485,7 +489,7 @@
   "scripts": {
     "build": "node esbuild.js --production",
     "compile": "node esbuild.js",
-    "vscode:prepublish": "node scripts/prepublish.mjs && npm run compile",
+    "vscode:prepublish": "node scripts/prepublish.mjs && npm run build",
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc -p tsconfig.json",
     "test:integration": "npm run compile && vscode-test",

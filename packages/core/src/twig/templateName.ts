@@ -35,6 +35,7 @@ export interface TwigTemplateName {
 
 export type TemplateNameProblemKind =
   | 'empty'
+  | 'null-byte'
   | 'namespace-without-path'
   | 'empty-namespace'
   | 'parent-traversal'
@@ -94,6 +95,9 @@ const LEGACY_BUNDLE_SYNTAX = /^[A-Za-z0-9_]+Bundle:[A-Za-z0-9_]*:/;
 export function parseTemplateName(raw: string): ParsedTemplateName {
   if (raw.length === 0) {
     return problem('empty', 'Template name is empty.');
+  }
+  if (raw.includes('\0')) {
+    return problem('null-byte', 'Twig template names cannot contain NUL bytes.');
   }
 
   if (LEGACY_BUNDLE_SYNTAX.test(raw)) {

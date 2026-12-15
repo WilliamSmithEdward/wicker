@@ -41,7 +41,7 @@ export function phpTypeDeclarations(source: string): readonly PhpTypeDeclaration
         if (name && !NAME.test(name)) { continue; }
         if (tokens[j]?.text === '{') {
           const close = closingToken(tokens, j);
-          if (close < 0) { break; }
+          if (close < 0) { scope(j + 1, end, name, depth + 1); break; }
           scope(j + 1, close, name, depth + 1); i = close;
         } else { namespace = name; imports = new Map(); i = j; }
         continue;
@@ -56,15 +56,16 @@ export function phpTypeDeclarations(source: string): readonly PhpTypeDeclaration
         const name = tokens[i + 1]!;
         let open = i + 2;
         while (open < end && !['{', ';'].includes(tokens[open]!.text)) { open++; }
+        if (tokens[open]?.text === ';') { i = open; continue; }
         const close = closingToken(tokens, open);
-        if (close < 0) { break; }
+        if (close < 0 || close >= end) { continue; }
         result.push({ name: [namespace, name.text].filter(Boolean).join('\\'),
           kind: word as PhpTypeDeclaration['kind'], range: { start: name.start, end: name.end },
           dependencies: members(tokens.slice(open + 1, close), namespace, imports) });
         i = close;
       } else if (['{', '(', '[', '#['].includes(tokens[i]!.text)) {
         const close = closingToken(tokens, i);
-        if (close < 0) { break; }
+        if (close < 0 || close >= end) { break; }
         i = close;
       }
     }

@@ -78,9 +78,51 @@ function normalizeStimulusEventName(event: string): string {
   return colon <= 0 ? event : `${normalizeStimulusControllerName(event.slice(0, colon))}${event.slice(colon)}`;
 }
 
-const FETCH_LITERAL_CALL = /\bfetch\s*\(\s*['"`]/g;
+const FETCH_LITERAL_CALL = /\bfetch\s*\(\s*['"`]/;
 const JS_STIMULUS_SUFFIX = /-(?:target|class|outlet)(?=\s*=\s*\\?['"]|['"])/gi;
 const PHP_STIMULUS_ATTR = /['"]data-(?:controller|action|[a-z0-9-]+-(?:target|value|class|outlet|param))['"]/i;
+const TWIG_HELPERS = new Set(['path', 'url', 'asset', 'importmap', 'stimulus_controller', 'stimulus_action', 'stimulus_target']);
+
+/** Precomputes matching `)` indices for `(` tokens in O(N). */
+function twigParenMatches(tokens: readonly TwigExpressionToken[]): Int32Array {
+  const matches = new Int32Array(tokens.length).fill(-1);
+  const stack: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const val = tokens[i]!.value;
+    if (val === '(') { stack.push(i); }
+    else if (val === ')' && stack.length > 0) { matches[stack.pop()!] = i; }
+  }
+  return matches;
+}
+
+/** Finds route references strictly or inclusively inside `[start, end]` in O(log N). */
+function findRoutesInRange(
+  sortedRoutes: readonly FrontendReference[],
+  start: number,
+  end: number,
+  strict: boolean,
+): FrontendReference[] {
+  let lo = 0;
+  let hi = sortedRoutes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidate = sortedRoutes[mid]!;
+    if (strict ? candidate.range.start <= start : candidate.range.start < start) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const found: FrontendReference[] = [];
+  for (let i = lo; i < sortedRoutes.length; i++) {
+    const candidate = sortedRoutes[i]!;
+    if (strict ? candidate.range.start >= end : candidate.range.start > end) { break; }
+    if (strict ? candidate.range.end < end : candidate.range.end <= end) {
+      found.push(candidate);
+    }
+  }
+  return found;
+}
 
 /** Parses the actual Twig helpers and literal HTML attributes. Comments,
  * verbatim blocks and JS strings that resemble markup are never HTML. */
@@ -93,25 +135,38 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
   }
   const references: FrontendReference[] = [], requests: FrontendReference[] = [], bindings: StimulusEndpointBinding[] = [], scripts: OffsetRange[] = [];
   const routeCalls: RouteCall[] = [];
+  const routeReferences: FrontendReference[] = [];
   // The string form keeps TypeScript tooling from reading <!-- as a legacy
   // JavaScript comment opener inside a regex literal.
   const htmlComment = new RegExp('<!--[\\s\\S]*?(?:-->|$)', 'g');
   const comments: OffsetRange[] = [...source.matchAll(htmlComment)].map((match) => ({ start: match.index, end: match.index + match[0].length }));
+  let commentCursor = 0;
   const blanked: OffsetRange[] = [];
   let verbatim = false;
   for (const region of lexTwigRegions(source)) {
     const body = source.slice(region.innerStart, region.innerEnd).trim();
-    if (!verbatim && !comments.some((comment) => region.start >= comment.start && region.end <= comment.end) &&
+    while (commentCursor < comments.length && comments[commentCursor]!.end < region.end) {
+      commentCursor++;
+    }
+    const inComment = commentCursor < comments.length &&
+      region.start >= comments[commentCursor]!.start &&
+      region.end <= comments[commentCursor]!.end;
+    if (!verbatim && !inComment &&
       (region.kind === 'expression' || region.kind === 'statement')) {
       const tokens = tokenizeTwigExpression(source, region.innerStart, region.innerEnd);
+      const parens = twigParenMatches(tokens);
       for (let i = 0; i < tokens.length; i++) {
         const helper = tokens[i]!.value;
-        if (!['path', 'url', 'asset', 'importmap', 'stimulus_controller', 'stimulus_action', 'stimulus_target'].includes(helper) ||
+        if (!TWIG_HELPERS.has(helper) ||
           tokens[i + 1]?.value !== '(' || ['.', '?.'].includes(tokens[i - 1]?.value ?? '')) { continue; }
-        let end = i + 2, depth = 1;
-        for (; end < tokens.length; end++) {
-          if (tokens[end]!.value === '(') { depth++; }
-          else if (tokens[end]!.value === ')' && --depth === 0) { break; }
+        const matched = parens[i + 1] ?? -1;
+        const end = matched === -1 ? tokens.length : matched;
+        // Skip calls whose first token cannot begin a literal string, array,
+        // or named argument, avoiding O(N^2) tail slicing on nested/unclosed calls.
+        const head = tokens[i + 2];
+        const headIsNamed = head?.kind === 'name' && [':', '='].includes(tokens[i + 3]?.value ?? '');
+        if (head === undefined || (head.kind !== 'string' && head.value !== '[' && !headIsNamed)) {
+          continue;
         }
         const args = helperArguments(splitTwigTokens(tokens.slice(i + 2, end), ','), helper);
         const first = args[0]?.[0];
@@ -135,8 +190,9 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
         const helperKind = helper === 'path' || helper === 'url' ? 'route'
           : helper === 'asset' ? 'asset' : helper === 'importmap' ? 'entrypoint' : 'controller';
         const resolvedName = helperKind === 'controller' ? normalizeStimulusControllerName(name) : name;
-        references.push({ kind: helperKind, name: resolvedName, range: firstRange });
-        if (helperKind === 'route') { routeCalls.push(routeCall(name, firstRange, args[1], references)); i = end; continue; }
+        const ref: FrontendReference = { kind: helperKind, name: resolvedName, range: firstRange };
+        references.push(ref);
+        if (helperKind === 'route') { routeReferences.push(ref); routeCalls.push(routeCall(name, firstRange, args[1], references)); i = end; continue; }
         // The remaining arguments belong to the Stimulus helpers only.
         if (helper === 'asset' || helper === 'importmap') { i = end; continue; }
         const second = args[1]?.[0];
@@ -158,7 +214,7 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
             references.push({
               kind: 'actionParam',
               name: `${resolvedName}-${stimulusHtmlName(paramName).replaceAll('_', '-')}`,
-              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : key,
+              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end },
             });
           }
         }
@@ -168,7 +224,7 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
             const value = key?.kind === 'name' ? key.value : literalTwigString(key);
             if (!key || value === undefined || entry[1]?.value !== ':') { continue; }
             references.push({ kind: 'value', controller: resolvedName, name: value,
-              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : key });
+              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end } });
             const routeName = literalTwigString(entry[4]);
             if (['path', 'url'].includes(entry[2]?.value ?? '') && entry[3]?.value === '(' && routeName !== undefined &&
               [')', ','].includes(entry[5]?.value ?? '')) {
@@ -187,7 +243,7 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
             const logical = key?.kind === 'name' ? key.value : literalTwigString(key);
             if (!key || logical === undefined || entry[1]?.value !== ':') { continue; }
             references.push({ kind: 'class', controller: resolvedName, name: logical,
-              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : key });
+              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end } });
           }
         }
         const outletMap = args[3];
@@ -198,13 +254,13 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
             if (!key || outlet === undefined || entry[1]?.value !== ':') { continue; }
             const selectorName = entry.length === 3 ? literalTwigString(selector) : undefined;
             references.push({ kind: 'outlet', name: normalizeStimulusControllerName(outlet), controller: resolvedName,
-              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : key,
+              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end },
               ...(selector && selectorName !== undefined ? { selector: { name: selectorName, range: { start: selector.start + 1, end: selector.end - 1 } } } : {}) });
           }
         }
       }
       // Twig hashes carrying Stimulus data-* attributes, e.g. `attributes.defaults({ 'data-dialog-target': 'trigger' })`.
-      scanTwigDataAttributes(tokens, source, references, bindings);
+      scanTwigDataAttributes(tokens, source, references, routeReferences, bindings);
     }
     if (region.kind !== 'text' || verbatim) { blanked.push({ start: region.start, end: region.end }); }
     if (region.kind === 'statement' && /^verbatim\b/.test(body)) { verbatim = true; }
@@ -262,7 +318,7 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
         const start = cursor + 1;
         const close = html.indexOf(attrQuote, start);
         const stop = close === -1 || close > end ? end : close;
-        recordDataAttribute(html.slice(attrStart, attrEnd), attrStart, start, stop, html, source, rawTag, references, bindings);
+        recordDataAttribute(html.slice(attrStart, attrEnd), attrStart, start, stop, html, source, rawTag, references, routeReferences, bindings);
         cursor = stop < end ? stop + 1 : end;
       } else {
         while (cursor < end && !/[\s>]/.test(html[cursor]!)) { cursor++; }
@@ -279,9 +335,13 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
       const stop = finish?.index ?? html.length;
       if (rawTag === 'script') {
         scripts.push({ start: tag.lastIndex, end: stop });
-        const calls = fetchReferences(source, tag.lastIndex, stop, references);
-        requests.push(...calls);
-        references.push(...calls.filter((call) => call.kind === 'url'));
+        const calls = fetchReferences(source, tag.lastIndex, stop, routeReferences);
+        for (const call of calls) {
+          requests.push(call);
+          if (call.kind === 'url') {
+            references.push(call);
+          }
+        }
       }
       tag.lastIndex = finish ? closing.lastIndex : html.length;
     }
@@ -347,6 +407,7 @@ function recordDataAttribute(
   source: string,
   tagName: string | undefined,
   references: FrontendReference[],
+  routeReferences: readonly FrontendReference[],
   bindings: StimulusEndpointBinding[],
 ): void {
   if (attrName === 'data-controller') {
@@ -382,7 +443,8 @@ function recordDataAttribute(
       }
       if (hash >= 0 && !touchesTrailingTwig) {
         const action = text.slice(hash + 1).split(':')[0]!;
-        const implied = tagName === undefined ? undefined : DEFAULT_EVENTS[tagName];
+        const implied = tagName !== undefined && Object.hasOwn(DEFAULT_EVENTS, tagName)
+          ? DEFAULT_EVENTS[tagName] : undefined;
         references.push({ kind: 'action', controller, name: action,
           range: { start: offset + hash + 1, end: offset + hash + 1 + action.length },
           ...(descriptor.event && descriptor.event.name ? { event: descriptor.event.name }
@@ -426,7 +488,7 @@ function recordDataAttribute(
     const combined = attrName.slice(5, -6);
     references.push({ kind: 'value', name: combined, range: { start: attrStart + 5, end: attrStart + attrName.length - 6 } });
     if (start <= stop) {
-      const route = references.find((ref) => ref.kind === 'route' && ref.range.start >= start && ref.range.end <= stop);
+      const route = findRoutesInRange(routeReferences, start, stop, false)[0];
       const raw = source.slice(start, stop);
       if (route || /^\/(?!\/)[^{}\s]*$/.test(raw)) {
         bindings.push({ controller: '', value: combined, endpoint: route ?? { kind: 'url', name: raw, range: { start, end: stop } } });
@@ -445,6 +507,7 @@ function scanTwigDataAttributes(
   tokens: readonly TwigExpressionToken[],
   source: string,
   references: FrontendReference[],
+  routeReferences: readonly FrontendReference[],
   bindings: StimulusEndpointBinding[],
 ): void {
   for (let i = 0; i < tokens.length; i++) {
@@ -461,7 +524,7 @@ function scanTwigDataAttributes(
     if (isLiteralVal) {
       const valStart = val.start + 1;
       const valEnd = val.end - (source[val.end - 1] === source[val.start] ? 1 : 0);
-      recordDataAttribute(attrName, attrStart, valStart, valEnd, source, source, undefined, references, bindings);
+      recordDataAttribute(attrName, attrStart, valStart, valEnd, source, source, undefined, references, routeReferences, bindings);
     } else if (attrName.endsWith('-value') || attrName.endsWith('-class') || attrName.endsWith('-outlet') || attrName.endsWith('-param')) {
       // Key-encoded Stimulus attributes still bind the member even when their value is a Twig expression.
       let valEnd = i + 2;
@@ -478,7 +541,7 @@ function scanTwigDataAttributes(
       const rangeStop = valEnd > i + 2 ? tokens[valEnd - 1]!.end : rangeStart;
       // For outlet hashes with non-literal selectors, pass stop < start so no selector is attached.
       const valueRange = attrName.endsWith('-value') ? [rangeStart, rangeStop] : [rangeStart, rangeStart - 1];
-      recordDataAttribute(attrName, attrStart, valueRange[0]!, valueRange[1]!, source, source, undefined, references, bindings);
+      recordDataAttribute(attrName, attrStart, valueRange[0]!, valueRange[1]!, source, source, undefined, references, routeReferences, bindings);
     }
   }
 }
@@ -502,12 +565,10 @@ function addWords(result: FrontendReference[], source: string, start: number, en
   if (!hasTwig && /\s$/.test(text)) { result.push({ kind, name: '', range: { start: end, end }, ...(controller === undefined ? {} : { controller }) }); }
 }
 
-function fetchReferences(source: string, start: number, end: number, twigReferences: readonly FrontendReference[] = []): FrontendReference[] {
+function fetchReferences(source: string, start: number, end: number, routeReferences: readonly FrontendReference[] = []): FrontendReference[] {
   const hit = source.indexOf('fetch', start);
   if (hit === -1 || hit >= end) { return []; }
-  FETCH_LITERAL_CALL.lastIndex = hit;
-  const candidate = FETCH_LITERAL_CALL.exec(source);
-  if (candidate === null || candidate.index >= end) { return []; }
+  if (!FETCH_LITERAL_CALL.test(source.slice(hit, end))) { return []; }
   const tokens = javascriptTokens(source, start, end);
   return tokens.flatMap((token, i): FrontendReference[] => {
     const arg = tokens[i + 2];
@@ -516,7 +577,7 @@ function fetchReferences(source: string, start: number, end: number, twigReferen
       ['.', '?.'].includes(tokens[i - 1]?.text ?? '') && !['window', 'globalThis'].includes(tokens[i - 2]?.text ?? '')) { return []; }
     if (arg.value?.startsWith('/') && !arg.value.startsWith('//')) { return [{ kind: 'url', name: arg.value, range: stringRange(arg) }]; }
     if (/^\{\{\s*(?:path|url)\([\s\S]*\)\s*\}\}$/.test(arg.value ?? '')) {
-      const matches = twigReferences.filter((ref) => ref.kind === 'route' && ref.range.start > arg.start && ref.range.end < arg.end);
+      const matches = findRoutesInRange(routeReferences, arg.start, arg.end, true);
       if (matches.length === 1) { return matches; }
     }
     return [];
@@ -674,10 +735,10 @@ export function scanPhpStimulusAttributes(source: string): readonly FrontendRefe
       while (start < stop && /\s/.test(source[start]!)) { start++; }
       while (stop > start && /\s/.test(source[stop - 1]!)) { stop--; }
       if (start < stop) {
-        recordDataAttribute(attrName, key.contentStart, start, stop, source, source, undefined, references, bindings);
+        recordDataAttribute(attrName, key.contentStart, start, stop, source, source, undefined, references, [], bindings);
       }
     } else if (attrName.endsWith('-value') || attrName.endsWith('-class') || attrName.endsWith('-outlet') || attrName.endsWith('-param')) {
-      recordDataAttribute(attrName, key.contentStart, key.end, key.end - 1, source, source, undefined, references, bindings);
+      recordDataAttribute(attrName, key.contentStart, key.end, key.end - 1, source, source, undefined, references, [], bindings);
     }
   }
   return references;

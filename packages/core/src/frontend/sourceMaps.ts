@@ -52,8 +52,10 @@ function sourceMappingUrl(source: string): string | undefined {
   // only whitespace/comments, so a lookalike inside a JS string is not a map.
   for (const token of [...javascriptTokens(source), { start: source.length, end: source.length }]) {
     const gap = source.slice(previous, token.start);
-    for (const match of gap.matchAll(/\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g)) {
-      const body = match[0].startsWith('//') ? match[0].slice(2) : match[0].slice(2, -2);
+    for (const match of gap.matchAll(/\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)/g)) {
+      const comment = match[0];
+      if (!comment.startsWith('//') && !comment.endsWith('*/')) { continue; }
+      const body = comment.startsWith('//') ? comment.slice(2) : comment.slice(2, -2);
       const mapping = /^[#@]\s+sourceMappingURL=(\S+)\s*$/.exec(body);
       if (mapping) { result = mapping[1]; }
     }

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 
 import * as vscode from 'vscode';
 
@@ -31,9 +31,12 @@ const DEFAULT_COMMAND: readonly string[] = ['php', 'bin/console'];
  * editor on a host with no PHP at all and the application inside a container,
  * which is reached with `docker exec <container> php bin/console`.
  */
-export class ProcessConsoleRunner implements ConsoleRunner {
+export class ProcessConsoleRunner implements ConsoleRunner, vscode.Disposable {
   private readonly command: readonly string[];
   private readonly cwd: string;
+  private disposed = false;
+  /** Active child processes, killed on dispose so folder removal or deactivation leaves no orphans. */
+  private readonly children = new Set<ChildProcess>();
   /**
    * Commands already running, so the same one is never spawned twice at once.
    *
@@ -82,7 +85,25 @@ export class ProcessConsoleRunner implements ConsoleRunner {
     return this.command.join(' ');
   }
 
+  /** Stable key identifying this runner's executable, arguments, and timeout. */
+  configurationKey(): string {
+    return JSON.stringify([this.command, this.timeoutMs]);
+  }
+
+  /** Kills any in-flight child processes so session teardown leaves no orphans. */
+  dispose(): void {
+    this.disposed = true;
+    for (const child of this.children) {
+      try { child.kill(); } catch { /* Process already exited. */ }
+    }
+    this.children.clear();
+    this.running.clear();
+  }
+
   run(args: readonly string[]): Promise<ConsoleResult> {
+    if (this.disposed) {
+      return Promise.resolve({ ok: false, stdout: '', error: 'console runner disposed' });
+    }
     const key = JSON.stringify(args);
     const found = this.running.get(key);
     if (found !== undefined) { return found; }
@@ -98,7 +119,7 @@ export class ProcessConsoleRunner implements ConsoleRunner {
     }
 
     return new Promise<ConsoleResult>((resolve) => {
-      execFile(
+      const child = execFile(
         executable,
         [...leading, ...args],
         {
@@ -111,6 +132,7 @@ export class ProcessConsoleRunner implements ConsoleRunner {
           shell: false,
         },
         (error, stdout, stderr) => {
+          this.children.delete(child);
           if (error === null) {
             resolve({ ok: true, stdout, error: undefined });
             return;
@@ -130,6 +152,7 @@ export class ProcessConsoleRunner implements ConsoleRunner {
           });
         },
       );
+      this.children.add(child);
     });
   }
 }

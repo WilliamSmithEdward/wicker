@@ -37,6 +37,9 @@ export function javascriptTokens(source: string, start = 0, end = source.length)
     lastStart = start;
     lastEnd = end;
     lastTokens = tokens;
+  } else {
+    lastSource = undefined;
+    lastTokens = undefined;
   }
   return tokens;
 }
@@ -121,6 +124,7 @@ function lexJavascript(source: string, start: number, end: number): JsToken[] {
           const fl = source.charCodeAt(i);
           if ((fl >= 65 && fl <= 90) || (fl >= 97 && fl <= 122)) { i++; } else { break; }
         }
+        i = Math.min(i, end);
         tokens.push({ kind: 'opaque', text: source.slice(from, i), start: from, end: i });
         continue;
       }
@@ -168,7 +172,7 @@ function lexJavascript(source: string, start: number, end: number): JsToken[] {
       while (i < end && isIdentPart(source.charCodeAt(i))) { i++; }
       tokens.push({ kind: 'name', text: source.slice(from, i), start: from, end: i });
     } else {
-      const pair = source.slice(i, i + 2);
+      const pair = i + 2 <= end ? source.slice(i, i + 2) : '';
       i += TWO_CHAR_OPS.has(pair) ? 2 : 1;
       tokens.push({ kind: 'punctuation', text: source.slice(from, i), start: from, end: i });
     }

@@ -24,7 +24,13 @@ const KEY_PREFIX = 'wicker.console.v1:';
 /** An answer this large is not worth carrying between sessions; the console is asked instead. */
 const MAX_ANSWER_LENGTH = 1_000_000;
 
+/** Total remembered stdout budget per project root inside VS Code workspaceState. */
+const MAX_PROJECT_RECORD_LENGTH = 4 * 1024 * 1024;
+
 export class ConsoleMemory {
+  /** Serializes concurrent read-modify-write updates per project root. */
+  private readonly writes = new Map<string, Promise<void>>();
+
   constructor(private readonly store: vscode.Memento) {}
 
   /** The last output of a command for a project, if one was stored and still reads. */
@@ -35,19 +41,39 @@ export class ConsoleMemory {
   /**
    * Records a command's output. Callers pass only what the console produced.
    *
-   * Written only when the answer changed: a PHP save asks three questions,
-   * and rewriting the record for each was a write per keystroke-and-save.
+   * Written only when the answer changed and serialized per project root so
+   * parallel console commands never overwrite one another's workspaceState writes.
    */
-  async remember(projectRoot: string, command: readonly string[], stdout: string): Promise<void> {
+  remember(projectRoot: string, command: readonly string[], stdout: string): Promise<void> {
     if (stdout.length > MAX_ANSWER_LENGTH) {
-      return;
+      return Promise.resolve();
     }
-    const key = JSON.stringify(command);
-    const record = this.record(projectRoot);
-    if (record[key] === stdout) {
-      return;
-    }
-    await this.store.update(KEY_PREFIX + projectRoot, { ...record, [key]: stdout });
+    const previous = this.writes.get(projectRoot) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(async () => {
+      const key = JSON.stringify(command);
+      const record = this.record(projectRoot);
+      if (record[key] === stdout) {
+        return;
+      }
+      const updated: Record<string, string> = { ...record, [key]: stdout };
+      let total = Object.values(updated).reduce((sum, value) => sum + value.length, 0);
+      if (total > MAX_PROJECT_RECORD_LENGTH) {
+        for (const oldKey of Object.keys(updated)) {
+          if (oldKey === key) { continue; }
+          total -= updated[oldKey]!.length;
+          delete updated[oldKey];
+          if (total <= MAX_PROJECT_RECORD_LENGTH) { break; }
+        }
+      }
+      await this.store.update(KEY_PREFIX + projectRoot, updated);
+    });
+    const tracked = next.finally(() => {
+      if (this.writes.get(projectRoot) === tracked) {
+        this.writes.delete(projectRoot);
+      }
+    });
+    this.writes.set(projectRoot, tracked);
+    return tracked;
   }
 
   /**

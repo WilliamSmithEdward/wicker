@@ -8,10 +8,37 @@ export interface RelatedScript {
   readonly generatedPaths: readonly string[];
 }
 
+const scriptsMemo = new WeakMap<FrontendIndex, {
+  version: number;
+  sourceMapVersion: number;
+  controllers: readonly StimulusController[];
+  templates: TwigTemplateIndex;
+  byNames: Map<string, Promise<readonly RelatedScript[]>>;
+}>();
+
 /** Explicit Stimulus bindings in a template and its literal includes/layouts. */
 export function templateScripts(sessions: SessionManager, session: ProjectSession, names: readonly string[]): Promise<readonly RelatedScript[]> {
   const index = frontendIndex(sessions, session);
-  return mergeScripts(session, index, scriptsFromTemplates(sessions, session, index, names));
+  let held = scriptsMemo.get(index);
+  if (held === undefined || held.version !== index.frontendVersion ||
+    held.sourceMapVersion !== session.sourceMapVersion ||
+    held.controllers !== session.frontend.controllers || held.templates !== session.index) {
+    held = {
+      version: index.frontendVersion,
+      sourceMapVersion: session.sourceMapVersion,
+      controllers: session.frontend.controllers,
+      templates: session.index,
+      byNames: new Map(),
+    };
+    scriptsMemo.set(index, held);
+  }
+  const key = names.join('\n');
+  let cached = held.byNames.get(key);
+  if (cached === undefined) {
+    cached = mergeScripts(session, index, scriptsFromTemplates(sessions, session, index, names));
+    held.byNames.set(key, cached);
+  }
+  return cached;
 }
 
 export function controllerScripts(sessions: SessionManager, session: ProjectSession,
@@ -189,18 +216,29 @@ function scriptsFromTemplates(sessions: SessionManager, session: ProjectSession,
 
 async function mergeScripts(session: ProjectSession, index: FrontendIndex,
   connections: readonly ScriptConnection[]): Promise<RelatedScript[]> {
-  const result = new Map<string, { projectPath: string; reasons: Set<string>; generatedPaths: Set<string> }>();
+  // Deduplicate by raw script path first so source-map lookup and JS lexing run
+  // once per file rather than once per binding occurrence.
+  const grouped = new Map<string, Set<string>>();
   for (const connection of connections) {
-    const source = index.get(connection.projectPath)?.source;
+    let reasons = grouped.get(connection.projectPath);
+    if (reasons === undefined) {
+      reasons = new Set();
+      grouped.set(connection.projectPath, reasons);
+    }
+    reasons.add(connection.reason);
+  }
+  const result = new Map<string, { projectPath: string; reasons: Set<string>; generatedPaths: Set<string> }>();
+  for (const [rawPath, reasons] of grouped) {
+    const file = index.get(rawPath);
     // Vendor Stimulus registrations are authoritative but excluded from the
     // editable source index; they can still be opened at their registered path.
-    const preferred = source === undefined ? undefined : await typescriptSourceForJavascript(
-      connection.projectPath, source, (path) => session.sourceOf(path));
-    const path = preferred ?? connection.projectPath;
+    const preferred = file === undefined || !file.sourceRetained ? undefined : await typescriptSourceForJavascript(
+      rawPath, file.source, (path) => session.sourceOf(path));
+    const path = preferred ?? rawPath;
     let entry = result.get(path);
     if (!entry) { entry = { projectPath: path, reasons: new Set(), generatedPaths: new Set() }; result.set(path, entry); }
-    entry.reasons.add(connection.reason);
-    if (preferred) { entry.generatedPaths.add(connection.projectPath); }
+    for (const reason of reasons) { entry.reasons.add(reason); }
+    if (preferred) { entry.generatedPaths.add(rawPath); }
   }
   return [...result.values()].map((entry) => ({ projectPath: entry.projectPath, reasons: [...entry.reasons], generatedPaths: [...entry.generatedPaths] }))
     .sort((a, b) => a.projectPath.localeCompare(b.projectPath));

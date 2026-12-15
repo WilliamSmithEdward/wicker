@@ -6,6 +6,7 @@ import {
   type TwigCallable,
 } from '@wicker/core';
 
+import { MAX_ANALYZED_BYTES } from './frontendProject.js';
 import type { ProjectSession, SessionManager } from './session.js';
 import { rangeOf } from './ranges.js';
 
@@ -16,7 +17,9 @@ export class TwigCallableProvider implements vscode.CompletionItemProvider, vsco
   provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): vscode.CompletionItem[] | undefined {
     const catalog = this.sessions.sessionFor(document)?.loaderPaths.callables;
     if (catalog === undefined) { return undefined; }
-    const context = twigCallableContextAt(document.getText(), document.offsetAt(position));
+    const source = document.getText();
+    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const context = twigCallableContextAt(source, document.offsetAt(position));
     if (context === undefined) { return undefined; }
     return callableGroup(catalog, context.kind).entries.filter((entry) => isConcreteTwigCallable(entry.name)).map((entry) => {
       const item = new vscode.CompletionItem(entry.name, vscode.CompletionItemKind.Function);
@@ -33,8 +36,10 @@ export class TwigCallableProvider implements vscode.CompletionItemProvider, vsco
   provideHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
     const catalog = this.sessions.sessionFor(document)?.loaderPaths.callables;
     if (catalog === undefined) { return undefined; }
+    const source = document.getText();
+    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
     const offset = document.offsetAt(position);
-    const reference = scanTwigCallables(document.getText()).find((item) => offset >= item.range.start && offset < item.range.end);
+    const reference = scanTwigCallables(source).find((item) => offset >= item.range.start && offset < item.range.end);
     if (reference === undefined) { return undefined; }
     const entry = findTwigCallable(catalog, reference.kind, reference.name);
     return entry === undefined ? undefined : new vscode.Hover(documentation(entry, reference.name),
@@ -48,7 +53,9 @@ export function twigCallableDiagnostics(session: ProjectSession, document: vscod
       (document.languageId !== 'twig' && !document.uri.path.endsWith('.twig'))) { return []; }
   const severity = severityFromSettings('unknownCallable', 'warning', document.uri);
   if (severity === undefined) { return []; }
-  return scanTwigCallables(document.getText()).filter((reference) =>
+  const source = document.getText();
+  if (source.length > MAX_ANALYZED_BYTES) { return []; }
+  return scanTwigCallables(source).filter((reference) =>
     callableGroup(catalog, reference.kind).complete && findTwigCallable(catalog, reference.kind, reference.name) === undefined,
   ).map((reference) => {
     const diagnostic = new vscode.Diagnostic(

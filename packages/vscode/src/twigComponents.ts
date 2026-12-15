@@ -4,9 +4,10 @@ import { anonymousComponentProps, classToProjectPaths, componentClassSource, com
   type ComponentProp, type ComponentReference, type OffsetRange, type TwigComponent } from '@wicker/core';
 
 import type { ProjectSession, SessionManager } from './session.js';
-import { rangeOf } from './ranges.js';
+import { MAX_ANALYZED_BYTES, readSourceText } from './frontendProject.js';
+import { rangeInSource, rangeOf } from './ranges.js';
 
-interface Source { readonly document: vscode.TextDocument; readonly path: string }
+interface Source { readonly uri: vscode.Uri; readonly text: string; readonly path: string }
 interface PropSource extends Source { readonly props: readonly ComponentProp[]; readonly range: OffsetRange }
 
 export class TwigComponentProvider implements vscode.CompletionItemProvider, vscode.DefinitionProvider, vscode.HoverProvider {
@@ -14,8 +15,10 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
 
   async provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): Promise<vscode.CompletionItem[] | undefined> {
     const session = this.sessions.sessionFor(document);
-    const reference = componentReferenceAt(document.getText(), document.offsetAt(position));
-    if (!session || !reference) { return undefined; }
+    const text = document.getText();
+    if (!session || text.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const reference = componentReferenceAt(text, document.offsetAt(position));
+    if (!reference) { return undefined; }
     const range = rangeOf(document, reference.range);
     if (reference.kind === 'name') {
       return session.components.components.map((component) => {
@@ -51,8 +54,15 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
       if (source && prop) { links.push(location(document, reference, source, prop.range)); }
     } else {
       if (source && component.className) { links.push(location(document, reference, source, source.range)); }
-      const template = await this.template(session, component);
-      if (template) { links.push(location(document, reference, template, { start: 0, end: 0 })); }
+      const template = session.lookup(component.template);
+      if (template && this.sessions.owns(session, template.projectPath)) {
+        const stat = await session.fileSystem.stat(joinProjectPath(session.project.root, template.projectPath));
+        if (stat?.type === 'file') {
+          const zero = new vscode.Range(0, 0, 0, 0);
+          links.push({ originSelectionRange: rangeOf(document, reference.range),
+            targetUri: session.uriFor(template), targetRange: zero, targetSelectionRange: zero });
+        }
+      }
     }
     return this.current(document, version, session, component) ? links : undefined;
   }
@@ -80,9 +90,11 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
     session: ProjectSession; reference: ComponentReference; component: TwigComponent; version: number; source: PropSource | undefined;
   } | undefined> {
     const session = this.sessions.sessionFor(document);
-    const reference = componentReferenceAt(document.getText(), document.offsetAt(position));
-    const component = session?.components.components.find((entry) => entry.name === reference?.name);
-    if (!session || !reference || !component) { return undefined; }
+    const text = document.getText();
+    if (!session || text.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const reference = componentReferenceAt(text, document.offsetAt(position));
+    const component = session.components.components.find((entry) => entry.name === reference?.name);
+    if (!reference || !component) { return undefined; }
     const version = document.version;
     return { session, reference, component, version, source: await this.props(session, component) };
   }
@@ -94,11 +106,8 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
   private async source(session: ProjectSession, path: string): Promise<Source | undefined> {
     const uri = session.uriOf(path);
     if (this.sessions.sessionFor({ uri }) !== session) { return undefined; }
-    if ((await session.fileSystem.stat(joinProjectPath(session.project.root, path)))?.type !== 'file') { return undefined; }
-    try {
-      // VS Code returns an existing buffer here, including its unsaved text.
-      return { document: await vscode.workspace.openTextDocument(uri), path };
-    } catch { return undefined; } // File may disappear between index and query.
+    const text = await readSourceText(session, path);
+    return text === undefined ? undefined : { uri, text, path };
   }
 
   private async template(session: ProjectSession, component: TwigComponent): Promise<Source | undefined> {
@@ -109,14 +118,14 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
   private async props(session: ProjectSession, component: TwigComponent): Promise<PropSource | undefined> {
     if (!component.className) {
       const source = await this.template(session, component);
-      return source ? { ...source, range: { start: 0, end: 0 }, props: anonymousComponentProps(source.document.getText()) } : undefined;
+      return source ? { ...source, range: { start: 0, end: 0 }, props: anonymousComponentProps(source.text) } : undefined;
     }
     const manifest = session.components.manifest;
     if (!manifest) { return undefined; }
     for (const path of classToProjectPaths(manifest, component.className)) {
       const source = await this.source(session, path);
       if (!source) { continue; }
-      const declaration = componentClassSource(source.document.getText(), component.className);
+      const declaration = componentClassSource(source.text, component.className);
       if (declaration) { return { ...source, ...declaration }; }
     }
     return undefined;
@@ -124,8 +133,8 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
 }
 
 function location(document: vscode.TextDocument, reference: ComponentReference, source: Source, range: OffsetRange): vscode.LocationLink {
-  const target = rangeOf(source.document, range);
-  return { originSelectionRange: rangeOf(document, reference.range), targetUri: source.document.uri,
+  const target = rangeInSource(source.text, range);
+  return { originSelectionRange: rangeOf(document, reference.range), targetUri: source.uri,
     targetRange: target, targetSelectionRange: target };
 }
 

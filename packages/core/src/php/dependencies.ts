@@ -19,6 +19,8 @@ const NAME = /^\\?[a-zA-Z_\u0080-\uffff][\w\u0080-\uffff]*(?:\\[a-zA-Z_\u0080-\u
 const BUILTINS = new Set(['array', 'bool', 'callable', 'false', 'float', 'int', 'iterable', 'mixed', 'never', 'null', 'object', 'parent', 'self', 'static', 'string', 'true', 'void']);
 const MODIFIERS = new Set(['public', 'protected', 'private', 'readonly', 'var']);
 
+const MAX_NAMESPACE_DEPTH = 64;
+
 /** Declared, direct dependencies only. This small PHP subset powers a Symfony
  * controller tree; it does not infer container wiring, inheritance or dataflow.
  * Ambiguous union/intersection types are omitted rather than choosing a target.
@@ -26,7 +28,8 @@ const MODIFIERS = new Set(['public', 'protected', 'private', 'readonly', 'var'])
 export function phpTypeDeclarations(source: string): readonly PhpTypeDeclaration[] {
   const tokens = significantTokens(source);
   const result: PhpTypeDeclaration[] = [];
-  const scope = (start: number, end: number, initialNamespace: string): void => {
+  const scope = (start: number, end: number, initialNamespace: string, depth: number): void => {
+    if (depth > MAX_NAMESPACE_DEPTH) { return; }
     let namespace = initialNamespace;
     let imports = new Map<string, string>();
     for (let i = start; i < end; i++) {
@@ -39,7 +42,7 @@ export function phpTypeDeclarations(source: string): readonly PhpTypeDeclaration
         if (tokens[j]?.text === '{') {
           const close = closingToken(tokens, j);
           if (close < 0) { break; }
-          scope(j + 1, close, name); i = close;
+          scope(j + 1, close, name, depth + 1); i = close;
         } else { namespace = name; imports = new Map(); i = j; }
         continue;
       }
@@ -66,7 +69,7 @@ export function phpTypeDeclarations(source: string): readonly PhpTypeDeclaration
       }
     }
   };
-  scope(0, tokens.length, '');
+  scope(0, tokens.length, '', 0);
   return result;
 }
 
@@ -88,12 +91,18 @@ function readImports(tokens: readonly PhpToken[], imports: Map<string, string>):
   }
 }
 
+function appendRange(target: PhpToken[], source: readonly PhpToken[], start: number, end: number): void {
+  for (let i = start; i <= end; i++) {
+    target.push(source[i]!);
+  }
+}
+
 function split(tokens: readonly PhpToken[]): PhpToken[][] {
   const result: PhpToken[][] = [[]];
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]!.text === ',') { result.push([]); continue; }
     const close = closingToken(tokens, i);
-    if (close >= 0) { result.at(-1)!.push(...tokens.slice(i, close + 1)); i = close; }
+    if (close >= 0) { appendRange(result.at(-1)!, tokens, i, close); i = close; }
     else { result.at(-1)!.push(tokens[i]!); }
   }
   return result.filter((entry) => entry.length);
@@ -137,7 +146,10 @@ function members(tokens: readonly PhpToken[], namespace: string, imports: Readon
     } else if (['{', '[', '('].includes(token.text)) {
       const close = closingToken(tokens, i); if (close < 0) { break; }
       // Property hooks are outside this subset; skip them entirely.
-      if (token.text === '{') { member = []; } else { member.push(...tokens.slice(i, close + 1)); }
+      // Default array/call initializers are opaque and cannot introduce a type
+      // dependency, so avoid copying huge generated lookup tables into `member`.
+      if (token.text === '{') { member = []; }
+      else if (member.at(-1)?.text !== '=') { appendRange(member, tokens, i, close); }
       i = close;
     } else { member.push(token); }
   }

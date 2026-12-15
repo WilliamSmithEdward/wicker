@@ -262,4 +262,19 @@ describe('TwigTemplateIndex queries', () => {
     // sidebar asks for this while drawing every namespace.
     expect(index.allNames()).toBe(index.allNames());
   });
+
+  it('stops on cyclic directory graphs rather than looping indefinitely', async () => {
+    let reads = 0;
+    const cyclic = {
+      readFile: () => Promise.resolve(undefined),
+      stat: () => Promise.resolve({ type: 'directory' as const }),
+      readDirectory: () => {
+        reads++;
+        return Promise.resolve([{ name: 'loop', type: 'directory' as const }]);
+      },
+    };
+    const index = await TwigTemplateIndex.build(cyclic, '/app', TwigLoaderPaths.default(), { maxFiles: 10 });
+    expect(index.truncated).toBe(true);
+    expect(reads).toBeLessThan(100);
+  });
 });

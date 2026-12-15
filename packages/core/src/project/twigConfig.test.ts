@@ -130,4 +130,10 @@ describe('extensionsFromPatterns', () => {
   it('falls back when nothing is configured', () => {
     expect(extensionsFromPatterns([], ['.twig'])).toEqual(['.twig']);
   });
+
+  it('caps YAML nesting depth instead of overflowing the call stack', () => {
+    expect(() => parseTwigConfig(`twig:\n  paths: ${'['.repeat(5000)}`)).not.toThrow();
+    const deep = Array.from({ length: 500 }, (_, i) => `${' '.repeat(i)}a:`).join('\n');
+    expect(() => parseTwigConfig(deep)).not.toThrow();
+  });
 });

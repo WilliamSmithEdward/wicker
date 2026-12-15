@@ -14,6 +14,7 @@ export class RenderedByProvider implements vscode.CodeLensProvider, vscode.Dispo
   readonly onDidChangeCodeLenses = this.changed.event;
   private readonly subscriptions: vscode.Disposable[];
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  private disposed = false;
 
   constructor(private readonly sessions: SessionManager) {
     this.subscriptions = [
@@ -30,10 +31,11 @@ export class RenderedByProvider implements vscode.CodeLensProvider, vscode.Dispo
   }
 
   private refresh(): void {
+    if (this.disposed) { return; }
     if (this.refreshTimer === undefined) {
       this.refreshTimer = setTimeout(() => {
         this.refreshTimer = undefined;
-        this.changed.fire();
+        if (!this.disposed) { this.changed.fire(); }
       }, 50);
     }
   }
@@ -104,8 +106,10 @@ export class RenderedByProvider implements vscode.CodeLensProvider, vscode.Dispo
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.refreshTimer !== undefined) {
       clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
     }
     for (const subscription of this.subscriptions) {
       subscription.dispose();

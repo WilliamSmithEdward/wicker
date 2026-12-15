@@ -16,7 +16,7 @@ import {
   type TwigUseClause,
 } from '@wicker/core';
 
-import { frontendIndex } from './frontendProject.js';
+import { MAX_ANALYZED_BYTES, frontendIndex } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
 import { rangeInSource, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
@@ -136,6 +136,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     const path = session?.relativePathOf(enginePathOf(document.uri));
     if (!session || path === undefined) { return undefined; }
     const source = document.getText(), offset = document.offsetAt(position);
+    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
     const region = lexTwigRegions(source).find((entry) => entry.kind === 'statement' && offset >= entry.innerStart && offset <= entry.innerEnd);
     const typed = region && /^\s*block\s+(\w*)$/.exec(source.slice(region.innerStart, offset));
     if (!region || !typed) { return undefined; }
@@ -165,6 +166,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     const path = session?.relativePathOf(enginePathOf(document.uri));
     if (!session || path === undefined || !path.endsWith('.twig')) { return undefined; }
     const source = document.getText(), offset = document.offsetAt(position);
+    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
     const blocks = twigBlocks(source);
     let block = blocks.find((entry) => offset >= entry.nameRange.start && offset <= entry.nameRange.end);
     let origin = block && rangeOf(document, block.nameRange);
@@ -230,6 +232,7 @@ export function twigBlockDiagnostics(sessions: SessionManager, session: ProjectS
   const path = session.relativePathOf(enginePathOf(document.uri));
   if (severity === undefined || path === undefined || !path.endsWith('.twig')) { return []; }
   const source = document.getText();
+  if (source.length > MAX_ANALYZED_BYTES) { return []; }
   const parent = parentOf(source);
   if (parent.name === undefined || parent.dynamic || hasSelfFormTheme(source) || hasDynamicBlockCall(source)) { return []; }
   const chain = ancestorsOf(sessions, session, parent);

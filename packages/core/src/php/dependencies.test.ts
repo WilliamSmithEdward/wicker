@@ -79,4 +79,13 @@ abstract class C {
       expect(phpTypeDeclarations(source)).toEqual([]);
     }
   });
+  test('handles huge array initializers and deeply nested namespaces without stack overflow', () => {
+    const entries = Array.from({ length: 45_000 }, (_, i) => `'k${i}' => ${i}`).join(',');
+    const [big] = phpTypeDeclarations(`<?php namespace App; class BigMap { const MAP = [${entries}]; public function run(Foo $foo) {} }`);
+    expect(big?.name).toBe('App\\BigMap');
+    expect(big?.dependencies.map((dep) => dep.variable)).toEqual(['$foo']);
+
+    const nested = `<?php ${'namespace A { '.repeat(200)}class Deep {}${' }'.repeat(200)}`;
+    expect(() => phpTypeDeclarations(nested)).not.toThrow();
+  });
 });

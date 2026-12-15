@@ -1,6 +1,7 @@
 import { stimulusDeclarationRanges, stimulusIdentifier, stimulusSource } from '@wicker/core';
 import * as vscode from 'vscode';
 
+import { MAX_ANALYZED_BYTES } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
 import { rangeOf } from './ranges.js';
 import type { SessionManager } from './session.js';
@@ -58,7 +59,11 @@ export class StimulusMemberDecorator implements vscode.Disposable {
       return [];
     }
 
-    return stimulusDeclarationRanges(stimulusSource(document.getText()))
+    const text = document.getText();
+    if (text.length > MAX_ANALYZED_BYTES) {
+      return [];
+    }
+    return stimulusDeclarationRanges(stimulusSource(text))
       .map((range) => rangeOf(document, range));
   }
 }

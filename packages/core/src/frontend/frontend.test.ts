@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { FrontendIndex } from './index.js';
+import { javascriptTokens } from './javascript.js';
 import { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes } from './references.js';
 import { responseAccessAt } from './responseAccess.js';
 import { endpointActions, routeForUrl, routesFromDebug, type SymfonyRoute } from './routes.js';
@@ -779,5 +780,17 @@ describe('consumer index', () => {
     index.update('src/Twig/Components/Search.php', live);
     expect(index.get('src/Twig/Components/Search.php')?.sourceRetained).toBe(true);
     expect(index.get('src/Twig/Components/Search.php')?.source).toBe(live);
+  });
+
+  it('avoids quadratic backtracking on unquoted data URIs and repeated data- strings, and keeps script/JS offsets in bounds', () => {
+    expect(scanFrontend('<script', true).scripts).toEqual([]);
+    expect(scanFrontend(`<img src=data:image/png;base64,${'A'.repeat(40_000)}>`, true).references).toEqual([]);
+    expect(scanFrontend(`const s = "${'data-'.repeat(8_000)}";`, false).references).toEqual([]);
+    for (const token of javascriptTokens('/\\')) {
+      expect(token.end).toBeLessThanOrEqual(2);
+    }
+    for (const token of javascriptTokens('a=>b', 0, 2)) {
+      expect(token.end).toBeLessThanOrEqual(2);
+    }
   });
 });

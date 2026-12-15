@@ -1,8 +1,9 @@
 import { resolveOutletReference, stimulusSource, type FrontendReference, type OffsetRange, type StimulusController, type StimulusSource } from '@wicker/core';
 import * as vscode from 'vscode';
 
-import { scanOf } from './frontendProject.js';
+import { MAX_ANALYZED_BYTES, readSourceText, scanOf } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
+import { positionInSource } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
 
 /**
@@ -33,7 +34,9 @@ export class StimulusMemberActionProvider implements vscode.CodeActionProvider {
     if (!session || !path?.endsWith('.twig')) { return []; }
 
     const offset = document.offsetAt(range.start);
-    const found = scanOf(session, path, document.getText(), true).references.find((entry) =>
+    const documentText = document.getText();
+    if (documentText.length > MAX_ANALYZED_BYTES) { return []; }
+    const found = scanOf(session, path, documentText, true).references.find((entry) =>
       offset >= entry.range.start && offset <= entry.range.end);
     if (!found || !ADDABLE.includes(found.kind) || found.name.length === 0) { return []; }
 
@@ -50,17 +53,18 @@ export class StimulusMemberActionProvider implements vscode.CodeActionProvider {
     if (!reference || !controller) { return []; }
 
     const uri = session.uriOf(controller.projectPath);
-    let source: vscode.TextDocument;
-    try { source = await vscode.workspace.openTextDocument(uri); }
-    catch { return []; }
+    const controllerText = await readSourceText(session, controller.projectPath);
+    if (controllerText === undefined) { return []; }
 
-    const info = stimulusSource(source.getText());
+    const cached = session.frontendSources.index.get(controller.projectPath);
+    const info = cached?.sourceRetained && cached.source === controllerText && cached.stimulus
+      ? cached.stimulus : stimulusSource(controllerText);
     if (info.bodyRange === undefined || alreadyDeclared(info, reference)) { return []; }
 
-    const edit = edited(source, info, reference);
+    const edit = edited(controllerText, uri.path.endsWith('.ts'), info, reference);
     const action = new vscode.CodeAction(edit.title, vscode.CodeActionKind.QuickFix);
     action.edit = new vscode.WorkspaceEdit();
-    action.edit.insert(uri, source.positionAt(edit.offset), edit.text);
+    action.edit.insert(uri, positionInSource(controllerText, edit.offset), edit.text);
     action.isPreferred = true;
     // Opening the file is part of the fix: an edit applied out of sight is
     // hard to trust and hard to undo deliberately.
@@ -111,7 +115,8 @@ export async function connectOutlet(sessions: SessionManager, uri: vscode.Uri, o
   const controllerDocument = await vscode.workspace.openTextDocument(controllerUri);
   const info = stimulusSource(controllerDocument.getText());
   if (info.bodyRange !== undefined && !info.outlets.some((outlet) => outlet.name === chosen)) {
-    const declaration = edited(controllerDocument, info, { kind: 'outlet', name: chosen, controller: name, range: found.range });
+    const declaration = edited(controllerDocument.getText(), controllerUri.path.endsWith('.ts'), info,
+      { kind: 'outlet', name: chosen, controller: name, range: found.range });
     edit.insert(controllerUri, controllerDocument.positionAt(declaration.offset), declaration.text);
   }
 
@@ -205,13 +210,13 @@ function declared(info: StimulusSource, kind: FrontendReference['kind']): readon
  * exists, and starts one at the top of the body when it does not, which is
  * where every Stimulus controller keeps them.
  */
-function edited(document: vscode.TextDocument, info: StimulusSource, reference: FrontendReference):
+function edited(sourceText: string, isTypeScript: boolean, info: StimulusSource, reference: FrontendReference):
 { title: string; offset: number; text: string } {
   const body = info.bodyRange!;
-  const indent = indentOf(document.getText(), body.start);
+  const indent = indentOf(sourceText, body.start);
 
   if (reference.kind === 'action') {
-    const parameter = document.uri.path.endsWith('.ts') ? 'event: Event' : 'event';
+    const parameter = isTypeScript ? 'event: Event' : 'event';
     return {
       title: `Add ${reference.name}() to this controller`,
       offset: body.end - 1,

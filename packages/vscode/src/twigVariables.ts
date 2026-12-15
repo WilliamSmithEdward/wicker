@@ -7,6 +7,7 @@ import {
   type TwigContextVariable,
 } from '@wicker/core';
 
+import { MAX_ANALYZED_BYTES } from './frontendProject.js';
 import type { SessionManager } from './session.js';
 import { rangeOf } from './ranges.js';
 
@@ -16,7 +17,9 @@ export class TwigVariableProvider implements vscode.CompletionItemProvider, vsco
 
   provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): vscode.CompletionItem[] | undefined {
     if (this.sessions.sessionFor(document) === undefined) { return undefined; }
-    const context = twigVariableContextAt(document.getText(), document.offsetAt(position), true);
+    const source = document.getText();
+    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const context = twigVariableContextAt(source, document.offsetAt(position), true);
     if (context === undefined) {
       return undefined;
     }
@@ -34,7 +37,9 @@ export class TwigVariableProvider implements vscode.CompletionItemProvider, vsco
 
   provideHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
     if (this.sessions.sessionFor(document) === undefined) { return undefined; }
-    const context = twigVariableContextAt(document.getText(), document.offsetAt(position), true);
+    const source = document.getText();
+    if (source.length > MAX_ANALYZED_BYTES) { return undefined; }
+    const context = twigVariableContextAt(source, document.offsetAt(position), true);
     if (context === undefined || context.name === '') {
       return undefined;
     }

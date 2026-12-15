@@ -27,7 +27,7 @@ const OPENERS = new Set(['vscode.open', 'wicker.openTemplate', 'wicker.openContr
 type ControllerIdentity = { readonly root: vscode.Uri; readonly projectPath: string; readonly className: string };
 type ControllerNode = ControllerIdentity & (
   | { readonly kind: 'controller' }
-  | { readonly kind: 'controllerMethod'; readonly methodName: string }
+  | { readonly kind: 'controllerMethod'; readonly methodName: string; readonly templateName?: string }
   | { readonly kind: 'controllerTemplate'; readonly methodName: string; readonly name: string }
 );
 type ScriptOwner =
@@ -237,7 +237,7 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
       ];
     }
     if (node.kind === 'loaded') {
-      return chainChildren(this.sessions, session, node.projectPath).map((entry) => ({
+      return chainChildren(this.sessions, session, node.projectPath, loadedAncestors(node)).map((entry) => ({
         kind: 'loaded' as const, root: node.root, projectPath: entry.projectPath, reason: entry.reason, parent: node,
       }));
     }
@@ -260,9 +260,11 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
     if (isScriptOwner(node)) {
       return [
         // Under a controller, the template is the action's row, so the route
-        // the action answers belongs directly beneath it.
+        // the action answers belongs directly beneath it. Include the parent
+        // template name so an action rendering several templates never reuses
+        // the same TreeItem id across branches.
         ...(node.kind === 'controllerTemplate' ? [{ root: node.root, projectPath: node.projectPath,
-          className: node.className, kind: 'controllerMethod' as const, methodName: node.methodName }] : []),
+          className: node.className, kind: 'controllerMethod' as const, methodName: node.methodName, templateName: node.name }] : []),
         ...incomingTemplateRows(this.sessions, session, node),
         // What the page runs, named the way the markup names it, before the
         // files that carry it.
@@ -421,10 +423,10 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
     }
     if (node.kind === 'controllerMethod') {
       // An action that renders sits under the template it renders, and under
-      // the first of them when it renders several.
+      // the first of them when it renders several and no specific branch was named.
       const session = this.sessionForRoot(node.root);
-      const [name] = session === undefined ? []
-        : [...new Set(controllerSites(this.sessions, session, node).map((site) => site.templateName))];
+      const name = node.templateName ?? (session === undefined ? undefined
+        : [...new Set(controllerSites(this.sessions, session, node).map((site) => site.templateName))][0]);
       return name === undefined
         ? { kind: 'controller', root: node.root, projectPath: node.projectPath, className: node.className }
         : { kind: 'controllerTemplate', root: node.root, projectPath: node.projectPath, className: node.className,
@@ -937,7 +939,7 @@ Extends ${node.name}.`;
     }
     if (node.kind === 'loaded') {
       const item = new vscode.TreeItem(basename(node.projectPath),
-        chainChildren(this.sessions, session, node.projectPath).length
+        chainChildren(this.sessions, session, node.projectPath, loadedAncestors(node)).length
           ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
       item.description = dirname(node.projectPath);
       item.iconPath = sidebarIcon(node.projectPath.toLowerCase().endsWith('.css')
@@ -1283,8 +1285,34 @@ function namespaceOf(name: string): string {
   return parsed.ok ? namespaceKey(parsed.value.namespace, parsed.value.forcesBundleTemplate) : '';
 }
 
-function nodeId(node: SidebarNode): string {
-  return JSON.stringify([node.root.toString(), node.kind,
+function loadedAncestors(node: Extract<SidebarNode, { kind: 'loaded' }>): ReadonlySet<string> {
+  const seen = new Set<string>();
+  let current: SidebarNode = node;
+  while (current.kind === 'loaded') {
+    seen.add(current.projectPath);
+    current = current.parent;
+  }
+  return seen;
+}
+
+/**
+ * Flat structural key for `nodeId`, serialized once by `JSON.stringify`.
+ *
+ * Calling `JSON.stringify` recursively on each parent doubled escape characters
+ * at every level (`O(2^depth)`), blowing past V8's string limit around depth 25.
+ */
+function nodeIdParts(node: SidebarNode): unknown[] {
+  if (node.kind === 'loaded') {
+    const chain: string[] = [];
+    let current: SidebarNode = node;
+    while (current.kind === 'loaded') {
+      chain.push(current.projectPath);
+      current = current.parent;
+    }
+    chain.reverse();
+    return [node.root.toString(), 'loaded', nodeIdParts(current), ...chain];
+  }
+  return [node.root.toString(), node.kind,
     node.kind === 'renderedBy' ? [node.name, node.projectPath, node.offset] :
     node.kind === 'extendedBy' || node.kind === 'includedBy' ? [node.name] :
     node.kind === 'extending' ? [node.name, node.templateName] :
@@ -1292,16 +1320,16 @@ function nodeId(node: SidebarNode): string {
     node.kind === 'stimulusController' || node.kind === 'component' ? [node.name] :
     node.kind === 'stimulusUse' ? [node.name, node.projectPath] :
     node.kind === 'componentPart' ? [node.name, node.part] :
-    node.kind === 'loaded' ? [nodeId(node.parent), 'loaded', node.projectPath] :
-    node.kind === 'stimulusGroup' ? [nodeId(node.parent), 'stimulusGroup'] :
-    node.kind === 'boundController' ? [nodeId(node.parent), 'boundController', node.name] :
-    node.kind === 'wiring' ? [nodeId(node.parent), 'wiring', node.name, node.wiringKind, node.member,
+    node.kind === 'stimulusGroup' ? [nodeIdParts(node.parent), 'stimulusGroup'] :
+    node.kind === 'boundController' ? [nodeIdParts(node.parent), 'boundController', node.name] :
+    node.kind === 'wiring' ? [nodeIdParts(node.parent), 'wiring', node.name, node.wiringKind, node.member,
       node.event ?? '', node.projectPath, node.offset] :
-    node.kind === 'script' || node.kind === 'style' ? [nodeId(node.parent), node.kind, node.projectPath] :
+    node.kind === 'script' || node.kind === 'style' ? [nodeIdParts(node.parent), node.kind, node.projectPath] :
     node.kind === 'controllerDependencies' || node.kind === 'controllerDependency' || node.kind === 'controllerScripts'
       ? [node.projectPath, node.className, node.kind === 'controllerDependency' ? node.typeName : '']
     : isControllerNode(node) ? [node.projectPath, node.className,
-      node.kind === 'controller' ? '' : node.methodName, node.kind === 'controllerTemplate' ? node.name : '']
+      node.kind === 'controller' ? '' : node.methodName,
+      node.kind === 'controllerTemplate' ? node.name : node.kind === 'controllerMethod' ? (node.templateName ?? '') : '']
       : node.kind === 'section' ? node.section
       : node.kind === 'routeFolder' ? [node.section, node.path]
       : node.kind === 'controllerFolder' ? node.path
@@ -1309,7 +1337,11 @@ function nodeId(node: SidebarNode): string {
       : node.kind === 'routeTemplate' ? [node.section, node.name, node.templateName]
       : node.kind === 'warning' ? node.reason : node.kind === 'action' ? [node.reason, node.action]
       : node.kind === 'folder' ? [node.namespace, node.path]
-      : node.kind === 'namespace' ? node.namespace : node.kind === 'template' ? node.name : '']);
+      : node.kind === 'namespace' ? node.namespace : node.kind === 'template' ? node.name : ''];
+}
+
+export function nodeId(node: SidebarNode): string {
+  return JSON.stringify(nodeIdParts(node));
 }
 
 function isControllerNode(node: SidebarNode): node is ControllerNode {

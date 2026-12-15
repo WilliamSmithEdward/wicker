@@ -79,8 +79,7 @@ function normalizeStimulusEventName(event: string): string {
 }
 
 const FETCH_LITERAL_CALL = /\bfetch\s*\(\s*['"`]/g;
-const JS_STIMULUS_ATTR = /\b(?:data-[a-z0-9-]+-(?:target|class|outlet)\s*=\s*\\?['"]|setAttribute\s*\(\s*['"]data-[a-z0-9-]+-(?:target|class|outlet)['"])/i;
-const JS_STIMULUS_INLINE = /\bdata-[a-z0-9-]+-(?:target|class|outlet)\s*=/i;
+const JS_STIMULUS_SUFFIX = /-(?:target|class|outlet)(?=\s*=\s*\\?['"]|['"])/gi;
 const PHP_STIMULUS_ATTR = /['"]data-(?:controller|action|[a-z0-9-]+-(?:target|value|class|outlet|param))['"]/i;
 
 /** Parses the actual Twig helpers and literal HTML attributes. Comments,
@@ -242,18 +241,37 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
       else if (char === '"' || char === "'") { quote = char; }
       else if (char === '>') { break; }
     }
-    const attrs = html.slice(tag.lastIndex, end);
-    const attribute = /([^\s=<>]+)\s*=\s*(["'])([\s\S]*?)(?:\2|$)/g;
-    let attr: RegExpExecArray | null;
-    while ((attr = attribute.exec(attrs))) {
-      const attrName = attr[1]!;
-      const attrStart = tag.lastIndex + attr.index;
-      const start = attrStart + attr[0].indexOf(attr[2]!) + 1;
-      const stop = start + attr[3]!.length;
-      recordDataAttribute(attrName, attrStart, start, stop, html, source, match[1]!.toLowerCase(), references, bindings);
+    const rawTag = match[1]!.toLowerCase();
+    // Linear attribute scan avoids O(N^2) regex backtracking on long unquoted
+    // HTML5 values such as `<img src=data:image/png;base64,...>`.
+    let cursor = tag.lastIndex;
+    while (cursor < end) {
+      while (cursor < end && /\s/.test(html[cursor]!)) { cursor++; }
+      if (cursor >= end) { break; }
+      const attrStart = cursor;
+      while (cursor < end && !/[\s=<>]/.test(html[cursor]!)) { cursor++; }
+      const attrEnd = cursor;
+      if (attrEnd === attrStart) { cursor++; continue; }
+      while (cursor < end && /\s/.test(html[cursor]!)) { cursor++; }
+      if (cursor >= end || html[cursor] !== '=') { continue; }
+      cursor++;
+      while (cursor < end && /\s/.test(html[cursor]!)) { cursor++; }
+      if (cursor >= end) { break; }
+      const attrQuote = html[cursor]!;
+      if (attrQuote === '"' || attrQuote === "'") {
+        const start = cursor + 1;
+        const close = html.indexOf(attrQuote, start);
+        const stop = close === -1 || close > end ? end : close;
+        recordDataAttribute(html.slice(attrStart, attrEnd), attrStart, start, stop, html, source, rawTag, references, bindings);
+        cursor = stop < end ? stop + 1 : end;
+      } else {
+        while (cursor < end && !/[\s>]/.test(html[cursor]!)) { cursor++; }
+      }
+    }
+    if (end >= html.length) {
+      break;
     }
     tag.lastIndex = end + 1;
-    const rawTag = match[1]!.toLowerCase();
     if (rawTag === 'script' || rawTag === 'style') {
       const closing = rawTag === 'script' ? /<\/script\s*>/gi : /<\/style\s*>/gi;
       closing.lastIndex = tag.lastIndex;
@@ -514,10 +532,80 @@ function fetchReferences(source: string, start: number, end: number, twigReferen
  * false unused-member hints without claiming `data-controller` mounts from
  * arbitrary strings.
  */
+function isAttrNameChar(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code === 45 /* - */;
+}
+
+/**
+ * Walks backwards from a `-target`/`-class`/`-outlet` suffix in O(1) bounded
+ * steps to locate `data-<name>-<suffix>`, completely avoiding regex backtracking.
+ */
+function findDataAttrStart(text: string, suffixIndex: number): number {
+  let start = suffixIndex;
+  const floor = Math.max(0, suffixIndex - 160);
+  while (start > floor && isAttrNameChar(text.charCodeAt(start - 1))) { start--; }
+  if (start > 0 && isAttrNameChar(text.charCodeAt(start - 1))) { return -1; }
+  if (suffixIndex - start <= 5) { return -1; }
+  return text.slice(start, start + 5).toLowerCase() === 'data-' ? start : -1;
+}
+
+function hasJsStimulusCandidate(source: string): boolean {
+  if (!source.includes('data-')) { return false; }
+  JS_STIMULUS_SUFFIX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = JS_STIMULUS_SUFFIX.exec(source))) {
+    if (findDataAttrStart(source, match.index) !== -1) { return true; }
+  }
+  return false;
+}
+
+function scanJsStringStimulusAttrs(text: string, baseOffset: number, references: FrontendReference[]): void {
+  if (!text.includes('data-')) { return; }
+  JS_STIMULUS_SUFFIX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = JS_STIMULUS_SUFFIX.exec(text))) {
+    const localStart = findDataAttrStart(text, match.index);
+    if (localStart === -1) { continue; }
+    const attrEnd = match.index + match[0].length;
+    let cursor = attrEnd;
+    while (cursor < text.length && /\s/.test(text[cursor]!)) { cursor++; }
+    if (text[cursor] !== '=') { continue; }
+    cursor++;
+    while (cursor < text.length && /\s/.test(text[cursor]!)) { cursor++; }
+    if (text[cursor] === '\\') { cursor++; }
+    const quote = text[cursor];
+    if (quote !== '"' && quote !== "'") { continue; }
+    const valStart = cursor + 1;
+    let valEnd = valStart;
+    while (valEnd < text.length) {
+      if (text[valEnd] === '\\' && text[valEnd + 1] === quote) { break; }
+      if (text[valEnd] === quote) { break; }
+      valEnd++;
+    }
+    const attrName = text.slice(localStart, attrEnd).toLowerCase();
+    const attrStart = baseOffset + localStart;
+    if (attrName.endsWith('-target') && attrName.length > 12) {
+      const controller = attrName.slice(5, -7);
+      const value = text.slice(valStart, valEnd);
+      const valueOffset = baseOffset + valStart;
+      for (const word of value.matchAll(/\S+/g)) {
+        if (/[${}<>\\]/.test(word[0])) { continue; }
+        references.push({ kind: 'target', controller, name: word[0],
+          range: { start: valueOffset + word.index, end: valueOffset + word.index + word[0].length } });
+      }
+    } else if (attrName.endsWith('-class') && attrName.length > 11) {
+      references.push({ kind: 'class', name: attrName.slice(5, -6),
+        range: { start: attrStart + 5, end: attrStart + attrName.length - 6 } });
+    } else if (attrName.endsWith('-outlet') && attrName.length > 12) {
+      references.push({ kind: 'outlet', name: attrName.slice(5, -7),
+        range: { start: attrStart + 5, end: attrStart + attrName.length - 7 } });
+    }
+  }
+}
+
 function scanJsStimulusBindings(source: string, references: FrontendReference[]): void {
-  if (!JS_STIMULUS_ATTR.test(source)) { return; }
+  if (!hasJsStimulusCandidate(source)) { return; }
   const tokens = javascriptTokens(source, 0, source.length);
-  const attrPattern = /\b(data-[a-z0-9-]+-(?:target|class|outlet))\s*=\s*(?:\\?(["']))([\s\S]*?)(?:\\?\2|$)/gi;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!;
     if (token.text === 'setAttribute' && tokens[i + 1]?.text === '(') {
@@ -547,29 +635,8 @@ function scanJsStimulusBindings(source: string, references: FrontendReference[])
     const isStringOrTemplate = token.kind === 'string' ||
       (token.kind === 'opaque' && (token.text.startsWith('`') || token.text.startsWith('}') ||
         token.text.startsWith('"') || token.text.startsWith("'")));
-    if (!isStringOrTemplate || !JS_STIMULUS_INLINE.test(token.text)) { continue; }
-    attrPattern.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = attrPattern.exec(token.text))) {
-      const attrName = match[1]!.toLowerCase();
-      const attrStart = token.start + match.index;
-      if (attrName.endsWith('-target') && attrName.length > 12) {
-        const controller = attrName.slice(5, -7);
-        const value = match[3]!;
-        const valueOffset = attrStart + match[0].indexOf(match[2]!) + 1;
-        for (const word of value.matchAll(/\S+/g)) {
-          if (/[${}<>\\]/.test(word[0])) { continue; }
-          references.push({ kind: 'target', controller, name: word[0],
-            range: { start: valueOffset + word.index, end: valueOffset + word.index + word[0].length } });
-        }
-      } else if (attrName.endsWith('-class') && attrName.length > 11) {
-        references.push({ kind: 'class', name: attrName.slice(5, -6),
-          range: { start: attrStart + 5, end: attrStart + attrName.length - 6 } });
-      } else if (attrName.endsWith('-outlet') && attrName.length > 12) {
-        references.push({ kind: 'outlet', name: attrName.slice(5, -7),
-          range: { start: attrStart + 5, end: attrStart + attrName.length - 7 } });
-      }
-    }
+    if (!isStringOrTemplate) { continue; }
+    scanJsStringStimulusAttrs(token.text, token.start, references);
   }
 }
 
@@ -579,7 +646,7 @@ function scanJsStimulusBindings(source: string, references: FrontendReference[])
  * `$view->vars['attr']['data-my-ctrl-target'] = 'input'`.
  */
 export function scanPhpStimulusAttributes(source: string): readonly FrontendReference[] {
-  if (!PHP_STIMULUS_ATTR.test(source)) { return []; }
+  if (!source.includes('data-') || !PHP_STIMULUS_ATTR.test(source)) { return []; }
   const tokens = significantTokens(source);
   const references: FrontendReference[] = [];
   const bindings: StimulusEndpointBinding[] = [];

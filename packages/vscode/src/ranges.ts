@@ -12,8 +12,15 @@ export function rangeInSource(source: string, range: OffsetRange): vscode.Range 
   return new vscode.Range(positionInSource(source, range.start), positionInSource(source, range.end));
 }
 
-function positionInSource(source: string, offset: number): vscode.Position {
-  const before = source.slice(0, offset);
-  const line = (before.match(/\n/g) ?? []).length;
-  return new vscode.Position(line, offset - (before.lastIndexOf('\n') + 1));
+export function positionInSource(source: string, offset: number): vscode.Position {
+  const clamped = Math.max(0, Math.min(offset, source.length));
+  let line = 0;
+  let lineStart = 0;
+  for (let i = 0; i < clamped; i++) {
+    if (source.charCodeAt(i) === 10 /* \n */) {
+      line++;
+      lineStart = i + 1;
+    }
+  }
+  return new vscode.Position(line, clamped - lineStart);
 }

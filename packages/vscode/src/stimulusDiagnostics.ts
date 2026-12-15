@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { controllerForReference, resolveOutletReference, stimulusHtmlName, stimulusOutletStem, stimulusSource,
   type FrontendReference, type StimulusController, type StimulusMember, type StimulusSource } from '@wicker/core';
 
-import { frontendIndex, scanOf, stimulusMemberName } from './frontendProject.js';
+import { MAX_ANALYZED_BYTES, frontendIndex, scanOf, stimulusMemberName } from './frontendProject.js';
 import { unresolvedReason } from './frontendProvider.js';
 import { enginePathOf } from './paths.js';
 import { rangeOf } from './ranges.js';
@@ -49,7 +49,9 @@ export function stimulusMemberDiagnostics(sessions: SessionManager, session: Pro
   const declarations = new Map<string, StimulusSource | undefined>();
   const result: vscode.Diagnostic[] = [];
 
-  for (const reference of scanOf(session, path, document.getText(), true).references) {
+  const source = document.getText();
+  if (source.length > MAX_ANALYZED_BYTES) { return []; }
+  for (const reference of scanOf(session, path, source, true).references) {
     if (!CHECKED.includes(reference.kind) || reference.name.length === 0) { continue; }
     // An outlet attribute names its controller only as a prefix of its own
     // name, and so does a value or a class, each by its own rule.
@@ -108,7 +110,9 @@ export function unusedStimulusMemberDiagnostics(sessions: SessionManager, sessio
   const controller = path === undefined ? undefined : session.frontend.controllers.find((entry) => entry.projectPath === path);
   if (severity === undefined || controller === undefined || !sessions.owns(session, controller.projectPath)) { return []; }
 
-  const declared = stimulusSource(document.getText());
+  const source = document.getText();
+  if (source.length > MAX_ANALYZED_BYTES) { return []; }
+  const declared = stimulusSource(source);
   if (declared.bodyRange === undefined || declared.superClass !== STIMULUS_BASE) { return []; }
   const bound = boundMembers(sessions, session);
   if (!bound.has(controller.name)) { return []; }

@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Sidebar crashes, import cycles, and TreeView performance:** Fixed an
+  exponential `O(2^depth)` string blowup in `nodeId()` for deep loading chains,
+  stopped 2+ file JS/CSS import cycles from expanding infinitely in the
+  sidebar, gave distinct `TreeItem` IDs when one PHP controller action renders
+  multiple templates, and memoized script/stylesheet resolution across tree
+  renders.
+- **VS Code engine memory and background `bin/console` storms:** Replaced
+  background `vscode.workspace.openTextDocument()` calls in hover, completion,
+  code-action, definition, and reference providers with size-bounded source
+  reads so navigating, hovering, or moving the cursor no longer loads
+  background `TextModel`s or breaks Go to Definition on binary assets. Closing
+  an unmodified PHP/config file no longer spawns Symfony `bin/console`
+  refreshes.
+- **Session, watcher, cache, and process lifecycle:** Fixed async
+  `SessionManager` races that could leak `ProjectSession` watchers on folder
+  removal or dispose, bounded the per-session `sourceMaps` cache, killed active
+  `bin/console` child processes on session teardown, shared one console runner
+  per session, coalesced bursty watcher reloads into bounded batches with a
+  1 MB read ceiling, ignored unused watcher change events, serialized
+  `ConsoleMemory` writes, filtered non-project document change timers, guarded
+  active-editor providers on >1 MB files, and wrapped async event listeners
+  against unhandled rejections.
+- **Core parser crashes, ReDoS, and symlink cycles:** Replaced dynamic regex
+  glob matching in `AssetMap` with a linear-time NFA matcher (fixing `?` glob
+  `SyntaxError`s, exponential backtracking, and an unbounded regex cache);
+  eliminated call-stack overflows in PHP dependency scanning, YAML config
+  parsing, and Twig reference scanning; added depth/directory caps and skipped
+  directory symlinks in template, asset, and Stimulus directory walks; replaced
+  quadratic HTML/JS attribute regexes in `scanFrontend` with linear scans;
+  normalized paths in `TemplateContextIndex.remove()`; and clamped edge-case
+  `<script>` and JS token offsets.
+
 ## 0.12.3
 
 ### Fixed

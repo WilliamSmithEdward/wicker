@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12.4
+## 0.12.5
 
 ### Fixed
 
@@ -72,6 +72,8 @@
   quadratic HTML/JS attribute regexes in `scanFrontend` with linear scans;
   normalized paths in `TemplateContextIndex.remove()`; and clamped edge-case
   `<script>` and JS token offsets.
+- Updated `semver` in development tools to `7.8.6` to resolve
+  GHSA-rfgr-cjwv-66j6. None of the development tools ships in the extension.
 
 ## 0.12.3
 

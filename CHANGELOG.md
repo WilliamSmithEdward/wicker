@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.6
+
+### Changed
+
+- Automated releases to both the Visual Studio Marketplace and Open VSX via
+  OIDC Trusted Publishing from the CI-built, scanned, and attested VSIX, and
+  added the Open VSX install link to `README.md`.
+
 ## 0.12.5
 
 ### Fixed

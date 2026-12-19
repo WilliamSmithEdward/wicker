@@ -115,6 +115,10 @@ GitHub. The current entries:
   `generic.html-templates.security.unquoted-attribute-var` in the Alert and
   Badge test fixtures, which use Symfony's documented `ComponentAttributes`
   output. The fixtures are not shipped in the extension.
+- Reviewed YARA-X false positives in
+  [malware-exceptions.json](.github/security/malware-exceptions.json) on
+  `cross-keychain` (a dev-only transitive dependency of `ovsx`, never bundled
+  in the VSIX).
 
 No `npm audit` advisory is accepted. `package.json` overrides
 `@azure/msal-node` to 7.1.1 under `@azure/identity`, a development-only
@@ -175,9 +179,10 @@ tagged commit:
 gh attestation verify wicker-<version>.vsix --repo WilliamSmithEdward/wicker
 ```
 
-The Marketplace upload is by hand, of the VSIX on the release. Releases up to
-0.12.1 were built locally and carry no provenance, and releases before these
-workflows carry no reports.
+The Marketplace and Open VSX uploads run in Publish via OIDC trusted
+publishing using the VSIX from the release. Releases up to 0.12.5 were uploaded
+to the Marketplace by hand, releases up to 0.12.1 were built locally and carry
+no provenance, and releases before these workflows carry no reports.
 
 The reports cover the source, the locked dependencies and the VSIX the
 release carries. They record the checks performed; they are not a

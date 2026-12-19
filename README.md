@@ -70,6 +70,8 @@ against a fixture project.
 
 [Install Wicker from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=WilliamSmithE.wicker)
 
+[Install Wicker from Open VSX, for VSCodium and other VS Code builds](https://open-vsx.org/extension/WilliamSmithE/wicker)
+
 Or build it and run it from source with the instructions under
 [Development](#development).
 

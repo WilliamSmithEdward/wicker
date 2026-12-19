@@ -472,18 +472,43 @@ is not a hang.
 4. Tag the merged commit `vX.Y.Z` and push the tag. Publish builds the VSIX
    from the tag in CI, refusing a tag that is not the extension's version,
    runs Security and Malware scan on that commit and that VSIX, and only when
-   both pass signs the VSIX's build provenance and creates the GitHub release
-   with the VSIX, `wicker-X.Y.Z.sigstore.json` and both reports. See
-   SECURITY.md for report contents.
-5. Download the VSIX from the release
-   (`gh release download vX.Y.Z --pattern 'wicker-*.vsix'`) and publish it to
-   the Marketplace with the pattern in the next paragraph. Never publish a
-   local build: the release's VSIX is the one that was scanned and signed.
+   both pass signs the VSIX's build provenance, creates the GitHub release
+   with the VSIX, `wicker-X.Y.Z.sigstore.json` and both reports, and publishes
+   that exact VSIX to the VS Code Marketplace via OIDC Trusted Publishing
+   (`environment: marketplace`, restricted to `v*.*.*` tags) and to Open VSX
+   via OIDC Trusted Publishing (`environment: open-vsx`, while the
+   `OPEN_VSX_PUBLISH` repository variable is `true`). See SECURITY.md for
+   report contents.
+5. Never publish a local build. If a manual fallback upload to the Visual
+   Studio Marketplace is ever needed, download the VSIX from the GitHub release
+   (`gh release download vX.Y.Z --pattern 'wicker-*.vsix'`) and publish it with
+   `--packagePath` so the marketplace and GitHub serve identical bytes. The
+   fallback token is in the `Azure_DevOps_PAT` user environment variable; pass
+   it to `vsce` as `VSCE_PAT` inside the process, never on a command line and
+   never in output.
 
-The marketplace token is in the `Azure_DevOps_PAT` user environment variable.
-Pass it to vsce as `VSCE_PAT` inside the process, never on a command line and
-never in output. Publish with `--packagePath` pointing at the VSIX downloaded
-from the release, so the marketplace and GitHub serve identical bytes.
+#### Open VSX
+
+VSCodium, Gitpod, Theia and other VS Code builds install from
+[Open VSX](https://open-vsx.org). The `open-vsx` job in Publish uploads the
+release's VSIX there with `ovsx`, installed from `package-lock.json`. It stores
+no token: Open VSX exchanges the run's OIDC token for a short-lived publishing
+token (trusted publishing). The job uploads only on a `v*` tag while the
+`OPEN_VSX_PUBLISH` repository variable is `true`; otherwise, and on every dry
+run, it installs `ovsx`, locates the VSIX, and stops cleanly.
+
+- The `open-vsx` environment admits only `main` (for dry runs) and `v*` tags,
+  so a copy of the workflow on any other branch cannot publish.
+- Renaming `publish.yml` or either environment (`marketplace`, `open-vsx`)
+  breaks trusted publishing until the new name is registered in the respective
+  portal.
+- Never add an `OVSX_PAT` secret: `ovsx` would use it in place of trusted
+  publishing.
+- To pause Open VSX uploads, set `OPEN_VSX_PUBLISH` to anything other than
+  `true`. A missed release can be uploaded by hand from the GitHub release:
+
+      gh release download vX.Y.Z --pattern 'wicker-*.vsix'
+      npx ovsx publish --packagePath wicker-X.Y.Z.vsix -p <token>
 
 `packages/vscode/.vscodeignore` is written as exclude-everything-then-allow. A
 forgotten exclusion publishes something by accident and a marketplace version

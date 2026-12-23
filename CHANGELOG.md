@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.0
+
+### Changed
+
+- First stable 1.0.0 release of Wicker for Symfony and Twig development in VS Code
+  (with automated OIDC Trusted Publishing to the Visual Studio Marketplace and Open VSX,
+  build provenance attestation, and verified CI/security/malware gates).
+- Updated development tooling, GitHub Actions pins, and scanner images (ClamAV 1.5.5,
+  Semgrep 1.189.0, YARA Forge 20261220).
+
+### Security
+
+- Updated transitive `parse5` dependency from `8.0.1` to `8.1.1` to resolve
+  `GHSA-wp8c-jm64-5g84`.
+
 ## 0.12.6
 
 ### Changed

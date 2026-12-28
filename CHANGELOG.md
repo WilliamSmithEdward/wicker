@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.1.0
+
+### Added
+
+- **Stimulus controller IntelliSense, navigation, references, and hovers:** Added
+  rich editor support directly inside Stimulus controller files for `static targets`,
+  `static values` (including `String`/`Number`/`Boolean`/`Array`/`Object` types and
+  `{ type, default }` options), `static classes`, `static outlets`, `static shouldLoad`,
+  `static afterLoad`, lifecycle callbacks (`initialize`, `connect`, `disconnect`),
+  action methods, `this.dispatch(...)` event names (linked to template listeners),
+  `event.params.*` action parameters, and controller class headers. Includes completions,
+  explanatory hovers, Ctrl+Click navigation to template bindings, and Find All References
+  across Twig, JS/TS, and PHP bindings.
+- **Unused Stimulus member linting:** Report `static targets`, `values`, `classes`, and
+  `outlets` entries that are never read or handled inside the controller itself (alongside
+  unbound `targets`/`classes`/`outlets`), rendered faded with a blue squiggle by default
+  (`wicker.diagnostics.unusedStimulusMember: "information"`). Automatically stands down
+  for controllers extending custom base classes or using dynamic `this.targets` /
+  `this.classes` / `this.outlets` / `this.data` APIs.
+
+### Changed
+
+- Refactored Stimulus cursor-context resolution, frontend reference scanning,
+  extension activation, and `SessionManager` into smaller focused modules, and
+  unified cached Stimulus source lookups across providers and diagnostics.
+
 ## 1.0.0
 
 ### Changed

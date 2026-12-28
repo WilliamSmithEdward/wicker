@@ -82,30 +82,87 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     templateNames.refresh(editors);
   };
   const renderedBy = new RenderedByProvider(sessions);
+  const sidebar = new WickerSidebar(sessions, context.workspaceState);
+  const output = vscode.window.createOutputChannel('Wicker');
+  const diagnostics = vscode.languages.createDiagnosticCollection('wicker');
+  const state = { disposed: false };
+
+  context.subscriptions.push(
+    { dispose: () => { state.disposed = true; } },
+    sessions, output, diagnostics, renderedBy, sidebar,
+    semanticTokens, stimulusMembers, templateNames,
+  );
+
+  const refreshDiagnostics = (document: vscode.TextDocument): void => {
+    if (state.disposed) { return; }
+    // Scripts are not "supported" in the template sense, but their imports are
+    // checkable and nothing else in the editor checks them.
+    const script = /\.[jt]s$/.test(document.uri.path);
+    if (!isSupported(document) && !script) {
+      return;
+    }
+    const session = sessions.sessionFor(document);
+    if (session === undefined) {
+      diagnostics.delete(document.uri);
+      return;
+    }
+    diagnostics.set(document.uri, script
+      ? [...missingImportDiagnostics(sessions, session, document),
+        ...unusedStimulusMemberDiagnostics(sessions, session, document)]
+      : [...buildDiagnostics(session, document), ...twigCallableDiagnostics(session, document),
+        ...routeDiagnostics(sessions, session, document), ...twigBlockDiagnostics(sessions, session, document),
+        ...liveComponentDiagnostics(sessions, session, document),
+        ...stimulusMemberDiagnostics(sessions, session, document)]);
+  };
+
+  const refreshAllDiagnostics = (): void => {
+    if (state.disposed) { return; }
+    for (const document of vscode.workspace.textDocuments) {
+      refreshDiagnostics(document);
+    }
+  };
+
+  registerProviders(context, sessions, renderedBy, semanticTokens);
+  registerCommands(context, sessions, output, state, refreshAllDiagnostics);
+  registerEventListeners(context, sessions, output, diagnostics, semanticTokens, templateNames, state, refreshDiagnostics, refreshAllDiagnostics, repaint);
+
+  // The first index is built only now, with everything above registered:
+  // on a large or remote project the read takes long enough that a command
+  // or a hover asked for meanwhile should answer with nothing rather than not
+  // exist. Reading the whole template tree is also past the point where
+  // silence reads as a hang, so it shows progress.
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Window, title: 'Wicker: indexing templates' },
+    () => sessions.publishAll(),
+  );
+  if (state.disposed) {
+    return { sidebar, templateNames };
+  }
+  sidebar.finishLoading();
+  refreshAllDiagnostics();
+  // Editors already open when the extension activated get their colour too.
+  repaint();
+  // The console is asked with no progress of its own. The tree is drawn and
+  // usable, its row says what is still being asked, and nothing waits for the
+  // confirmation that follows; a status bar spinning through both, for a
+  // minute on a machine where Symfony boots slowly, read as a hang.
+  await sessions.askAll();
+  return { sidebar, templateNames };
+}
+
+function registerProviders(
+  context: vscode.ExtensionContext,
+  sessions: SessionManager,
+  renderedBy: RenderedByProvider,
+  semanticTokens: TemplateSemanticTokensProvider,
+): void {
   const twigVariables = new TwigVariableProvider(sessions);
   const twigCallables = new TwigCallableProvider(sessions);
   const twigComponents = new TwigComponentProvider(sessions);
   const twigBlocks = new TwigBlockProvider(sessions);
   const liveComponents = new LiveComponentProvider(sessions);
   const frontend = new FrontendProvider(sessions);
-  const sidebar = new WickerSidebar(sessions, context.workspaceState);
-  const output = vscode.window.createOutputChannel('Wicker');
-  const diagnostics = vscode.languages.createDiagnosticCollection('wicker');
-  let disposed = false;
-  // Presentation settings (enable, diagnostics, CodeLens) only re-evaluate open
-  // editors and never require booting Symfony or re-scanning 20,000 files.
-  // Sidebar settings are handled directly by the tree. Everything else from the
-  // manifest triggers a full refresh so new indexing settings are never missed.
-  const manifest = context.extension.packageJSON as { contributes: { configuration: { properties: Record<string, unknown> } } };
-  const allSettings = Object.keys(manifest.contributes.configuration.properties);
-  const isPresentationSetting = (key: string): boolean =>
-    key === 'wicker.enable' || key.startsWith('wicker.diagnostics.') || key.startsWith('wicker.codeLens.');
-  const presentationSettings = allSettings.filter(isPresentationSetting);
-  const indexingSettings = allSettings.filter((key) => !key.startsWith('wicker.sidebar.') && !isPresentationSetting(key));
 
-  context.subscriptions.push({ dispose: () => { disposed = true; } }, sessions, output, diagnostics, renderedBy, sidebar);
-
-  /** The template name under the cursor, and the project it is read in. */
   const locate = (
     document: vscode.TextDocument,
     position: vscode.Position,
@@ -121,10 +178,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     vscode.languages.registerDefinitionProvider(FRONTEND_AND_PHP, frontend),
     vscode.languages.registerHoverProvider(FRONTEND_AND_PHP, frontend),
     vscode.languages.registerReferenceProvider(FRONTEND_AND_PHP, frontend),
-    vscode.languages.registerCodeLensProvider(
-      TWIG_SELECTOR,
-      renderedBy,
-    ),
+    vscode.languages.registerCodeLensProvider(TWIG_SELECTOR, renderedBy),
     vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, twigVariables),
     vscode.languages.registerHoverProvider(TWIG_SELECTOR, twigVariables),
     vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, twigCallables, '|'),
@@ -156,14 +210,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
         ];
       },
     }),
-
     vscode.languages.registerHoverProvider(SELECTOR, {
       provideHover(document, position) {
         const found = locate(document, position);
         return found && new vscode.Hover(hoverContent(found.session, found.reference), found.reference.nameRange);
       },
     }),
-
     vscode.languages.registerCompletionItemProvider(
       SELECTOR,
       {
@@ -173,7 +225,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
             return undefined;
           }
           const { session, reference } = found;
-
           return session.index.allNames().map((name) => {
             const template = session.lookup(name);
             const item = new vscode.CompletionItem(name, vscode.CompletionItemKind.File);
@@ -188,148 +239,145 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
           });
         },
       },
-      "'",
-      '"',
-      '/',
-      '@',
+      "'", '"', '/', '@',
     ),
+    // Twig only: in PHP the names are decorated, so the PHP extension keeps
+    // the one semantic tokens slot VS Code gives a document.
+    vscode.languages.registerDocumentSemanticTokensProvider(TWIG_SELECTOR, semanticTokens, SEMANTIC_TOKENS_LEGEND),
+    vscode.languages.registerCodeActionsProvider(SELECTOR, new CreateTemplateActionProvider(sessions), CreateTemplateActionProvider.metadata),
+    vscode.languages.registerCodeActionsProvider(TWIG_SELECTOR, new StimulusMemberActionProvider(sessions), StimulusMemberActionProvider.metadata),
+    vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new ImportExtensionActionProvider(sessions), ImportExtensionActionProvider.metadata),
+  );
+}
 
+function registerCommands(
+  context: vscode.ExtensionContext,
+  sessions: SessionManager,
+  output: vscode.OutputChannel,
+  state: { readonly disposed: boolean },
+  refreshAllDiagnostics: () => void,
+): void {
+  context.subscriptions.push(
     vscode.commands.registerCommand('wicker.reindex', async () => {
-      if (disposed) { return; }
+      if (state.disposed) { return; }
       clearCache();
       await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Window, title: 'Wicker: rebuilding template index' },
         () => sessions.refreshAll(),
       );
-      if (!disposed) {
+      if (!state.disposed) {
         refreshAllDiagnostics();
       }
     }),
-
     vscode.commands.registerCommand('wicker.goToRoute', () => goToRoute(sessions)),
     vscode.commands.registerCommand('wicker.goToTemplate', () => goToTemplate(sessions)),
-
-    vscode.commands.registerCommand('wicker.showProjectInfo', (node?: SidebarNode) => {
-      let all = sessions.all();
-      if (node !== undefined) {
-        if (node.kind !== 'project') {
-          return;
-        }
-        const session = sessions.sessionFor({ uri: node.root });
-        if (session?.fileSystem.toUri(session.project.root).toString() !== node.root.toString()) {
-          return;
-        }
-        all = [session];
-      }
-      if (all.length === 0) {
-        // An empty state that says what was looked for and what to do, rather
-        // than reporting a dead end.
-        output.clear();
-        output.appendLine('Wicker found no Symfony project in this workspace.');
-        output.appendLine('');
-        output.appendLine('A folder is treated as a Symfony application when it contains');
-        output.appendLine('a composer.json alongside any one of:');
-        output.appendLine('  - a symfony/framework-bundle requirement');
-        output.appendLine('  - config/bundles.php');
-        output.appendLine('  - src/Kernel.php');
-        output.appendLine('');
-        output.appendLine('A bin/console script or a symfony/ package alone is not enough,');
-        output.appendLine('because those also describe a plain console tool or a library.');
-        output.appendLine('');
-        output.appendLine('If the project lives in a subfolder, open that folder or add it');
-        output.appendLine('to the workspace.');
-        output.show(true);
-        return;
-      }
-      const lines = all.map((session) => {
-        const namespaces = session.index
-          .allNames()
-          .filter((name) => name.startsWith('@'))
-          .map((name) => name.slice(1, name.indexOf('/')));
-        const loaderPaths = session.loaderPaths;
-        const unavailable =
-          loaderPaths.consoleError === undefined
-            ? ''
-            : ` (console unavailable: ${loaderPaths.consoleError})`;
-        const origin =
-          loaderPaths.source === 'console'
-            ? 'bin/console debug:twig'
-            : loaderPaths.source === 'remembered'
-              ? `an earlier bin/console debug:twig, remembered${unavailable}`
-              : `config/packages/twig.yaml${unavailable}`;
-
-        return [
-          session.project.root,
-          // A file can resolve under more than one template name.
-          `  templates      ${counted(session.index.fileCount, 'file')}, reachable under ${counted(
-            session.index.nameCount,
-            'name',
-          )}${session.index.truncated ? ' (truncated at the configured limit)' : ''}`,
-          `  namespaces     ${[...new Set(namespaces)].join(', ') || '(main only)'}`,
-          `  read from      ${origin}`,
-          `  Components     ${session.components.status}`,
-          `  Stimulus       ${session.frontend.stimulusStatus}`,
-          `  Routes         ${session.frontend.routesStatus}`,
-          `  Import map     ${describeImportMap(sessions, session)}`,
-          `  Console took   ${describeTimings(session.consoleTimings)}`,
-          `  Twig callables ${session.loaderPaths.callables === undefined ? 'unavailable; unknown-name checks suspended' :
-            `${session.loaderPaths.callables.filters.entries.length} filters, ${session.loaderPaths.callables.functions.entries.length} functions${session.canCheckCallables ? '' : ' (refresh pending or unsaved project changes)'}`}`,
-          `  detected by    ${session.project.evidence.join(', ')}`,
-        ].join('\n');
-      });
-
-      let report = `${all.length === 1 ? 'Symfony project' : `${all.length} Symfony projects`}\n\n${lines.join('\n\n')}`;
-      if (all.some((session) => session.loaderPaths.source === 'config')) {
-        report += '\n\nBundle namespaces such as @Twig are declared in no configuration\n' +
-          'file, so they can only be read from the console. Set\n' +
-          'wicker.console.command if PHP is not on this machine, for example:\n' +
-          '  ["docker", "exec", "my-php-1", "php", "bin/console"]';
-      }
-      output.clear();
-      output.appendLine(report);
-      output.show(true);
-      return report;
-    }),
+    vscode.commands.registerCommand('wicker.showProjectInfo', (node?: SidebarNode) => showProjectInfo(sessions, output, node)),
+    vscode.commands.registerCommand('wicker.connectOutlet', (uri: vscode.Uri, offset: number, name: string, peer?: string) =>
+      connectOutlet(sessions, uri, offset, name, peer)),
   );
+}
 
-  // Diagnostics.
-  const refreshDiagnostics = (document: vscode.TextDocument): void => {
-    if (disposed) { return; }
-    // Scripts are not "supported" in the template sense, but their imports are
-    // checkable and nothing else in the editor checks them.
-    const script = /\.[jt]s$/.test(document.uri.path);
-    if (!isSupported(document) && !script) {
-      return;
+function showProjectInfo(sessions: SessionManager, output: vscode.OutputChannel, node?: SidebarNode): string | undefined {
+  let all = sessions.all();
+  if (node !== undefined) {
+    if (node.kind !== 'project') {
+      return undefined;
     }
-    const session = sessions.sessionFor(document);
-    if (session === undefined) {
-      diagnostics.delete(document.uri);
-      return;
+    const session = sessions.sessionFor({ uri: node.root });
+    if (session?.fileSystem.toUri(session.project.root).toString() !== node.root.toString()) {
+      return undefined;
     }
-    diagnostics.set(document.uri, script
-      ? [...missingImportDiagnostics(sessions, session, document),
-        ...unusedStimulusMemberDiagnostics(sessions, session, document)]
-      : [...buildDiagnostics(session, document), ...twigCallableDiagnostics(session, document),
-        ...routeDiagnostics(sessions, session, document), ...twigBlockDiagnostics(sessions, session, document),
-        ...liveComponentDiagnostics(sessions, session, document),
-        ...stimulusMemberDiagnostics(sessions, session, document)]);
-  };
+    all = [session];
+  }
+  if (all.length === 0) {
+    output.clear();
+    output.appendLine('Wicker found no Symfony project in this workspace.');
+    output.appendLine('');
+    output.appendLine('A folder is treated as a Symfony application when it contains');
+    output.appendLine('a composer.json alongside any one of:');
+    output.appendLine('  - a symfony/framework-bundle requirement');
+    output.appendLine('  - config/bundles.php');
+    output.appendLine('  - src/Kernel.php');
+    output.appendLine('');
+    output.appendLine('A bin/console script or a symfony/ package alone is not enough,');
+    output.appendLine('because those also describe a plain console tool or a library.');
+    output.appendLine('');
+    output.appendLine('If the project lives in a subfolder, open that folder or add it');
+    output.appendLine('to the workspace.');
+    output.show(true);
+    return undefined;
+  }
+  const lines = all.map((session) => {
+    const namespaces = session.index
+      .allNames()
+      .filter((name) => name.startsWith('@'))
+      .map((name) => name.slice(1, name.indexOf('/')));
+    const loaderPaths = session.loaderPaths;
+    const unavailable = loaderPaths.consoleError === undefined ? '' : ` (console unavailable: ${loaderPaths.consoleError})`;
+    const origin =
+      loaderPaths.source === 'console'
+        ? 'bin/console debug:twig'
+        : loaderPaths.source === 'remembered'
+          ? `an earlier bin/console debug:twig, remembered${unavailable}`
+          : `config/packages/twig.yaml${unavailable}`;
 
-  const refreshAllDiagnostics = (): void => {
-    if (disposed) { return; }
-    for (const document of vscode.workspace.textDocuments) {
-      refreshDiagnostics(document);
-    }
-  };
+    return [
+      session.project.root,
+      `  templates      ${counted(session.index.fileCount, 'file')}, reachable under ${counted(
+        session.index.nameCount,
+        'name',
+      )}${session.index.truncated ? ' (truncated at the configured limit)' : ''}`,
+      `  namespaces     ${[...new Set(namespaces)].join(', ') || '(main only)'}`,
+      `  read from      ${origin}`,
+      `  Components     ${session.components.status}`,
+      `  Stimulus       ${session.frontend.stimulusStatus}`,
+      `  Routes         ${session.frontend.routesStatus}`,
+      `  Import map     ${describeImportMap(sessions, session)}`,
+      `  Console took   ${describeTimings(session.consoleTimings)}`,
+      `  Twig callables ${session.loaderPaths.callables === undefined ? 'unavailable; unknown-name checks suspended' :
+        `${session.loaderPaths.callables.filters.entries.length} filters, ${session.loaderPaths.callables.functions.entries.length} functions${session.canCheckCallables ? '' : ' (refresh pending or unsaved project changes)'}`}`,
+      `  detected by    ${session.project.evidence.join(', ')}`,
+    ].join('\n');
+  });
 
-  // Diagnostics and decorations follow typing at a pause, not at each key. A
-  // keystroke re-parsed the document for both, synchronously, on top of the
-  // three trackers that were already re-parsing it; none of that is read
-  // until the person stops, or until a query asks and the session settles.
+  let report = `${all.length === 1 ? 'Symfony project' : `${all.length} Symfony projects`}\n\n${lines.join('\n\n')}`;
+  if (all.some((session) => session.loaderPaths.source === 'config')) {
+    report += '\n\nBundle namespaces such as @Twig are declared in no configuration\n' +
+      'file, so they can only be read from the console. Set\n' +
+      'wicker.console.command if PHP is not on this machine, for example:\n' +
+      '  ["docker", "exec", "my-php-1", "php", "bin/console"]';
+  }
+  output.clear();
+  output.appendLine(report);
+  output.show(true);
+  return report;
+}
+
+function registerEventListeners(
+  context: vscode.ExtensionContext,
+  sessions: SessionManager,
+  output: vscode.OutputChannel,
+  diagnostics: vscode.DiagnosticCollection,
+  semanticTokens: TemplateSemanticTokensProvider,
+  templateNames: TemplateNameDecorator,
+  state: { readonly disposed: boolean },
+  refreshDiagnostics: (document: vscode.TextDocument) => void,
+  refreshAllDiagnostics: () => void,
+  repaint: (editors?: readonly vscode.TextEditor[]) => void,
+): void {
+  // Presentation settings (enable, diagnostics, CodeLens) only re-evaluate open
+  // editors and never require booting Symfony or re-scanning 20,000 files.
+  // Sidebar settings are handled directly by the tree. Everything else from the
+  // manifest triggers a full refresh so new indexing settings are never missed.
+  const manifest = context.extension.packageJSON as { contributes: { configuration: { properties: Record<string, unknown> } } };
+  const allSettings = Object.keys(manifest.contributes.configuration.properties);
+  const isPresentationSetting = (key: string): boolean =>
+    key === 'wicker.enable' || key.startsWith('wicker.diagnostics.') || key.startsWith('wicker.codeLens.');
+  const presentationSettings = allSettings.filter(isPresentationSetting);
+  const indexingSettings = allSettings.filter((key) => !key.startsWith('wicker.sidebar.') && !isPresentationSetting(key));
+
+  // Diagnostics and decorations follow typing at a pause, not at each key.
   const afterTyping = new Deferred<vscode.TextDocument>(300);
-  // Next tick, not a pause: a rebuild's several announcements arrive together
-  // and one pass after them is enough, while a query in between still sees
-  // diagnostics no older than the previous rebuild.
   const afterChange = new Deferred<undefined>(0);
   let changeScheduled = false;
   const scheduleFullRefresh = (): void => {
@@ -341,6 +389,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
       repaint();
     });
   };
+
   context.subscriptions.push(
     afterTyping,
     afterChange,
@@ -352,18 +401,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
         return;
       }
       afterTyping.schedule(changed.uri.toString(), changed, (document) => {
-        if (disposed || document.isClosed) { return; }
-        // Settle the trackers first: if this edit mutated a tracked index,
-        // scheduleFullRefresh() is already queued for the next tick and will
-        // re-diagnose and repaint every open document in one pass instead of
-        // duplicating the work on this document twice.
+        if (state.disposed || document.isClosed) { return; }
         sessions.sessionFor(document);
         if (changeScheduled) { return; }
         refreshDiagnostics(document);
-        // Only the editors showing this document, so typing in one file does
-        // not reparse every controller open in the window.
-        repaint(vscode.window.visibleTextEditors
-          .filter((editor) => editor.document === document));
+        repaint(vscode.window.visibleTextEditors.filter((editor) => editor.document === document));
       });
     }),
     vscode.window.onDidChangeVisibleTextEditors((editors) => repaint(editors)),
@@ -374,25 +416,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
       diagnostics.delete(document.uri);
     }),
     vscode.workspace.onDidChangeWorkspaceFolders((event) => {
-      // Tear down removed folders immediately so a slow or failing addFolder()
-      // can never delay disposal or leak watchers and child processes.
       for (const folder of event.removed) {
         sessions.removeFolder(folder);
       }
       void (async () => {
         try {
           for (const folder of event.added) {
-            if (disposed) { return; }
+            if (state.disposed) { return; }
             try {
               await sessions.addFolder(folder);
             } catch (error: unknown) {
-              if (!disposed) {
+              if (!state.disposed) {
                 output.appendLine(`Workspace folder update failed: ${error instanceof Error ? error.message : String(error)}`);
               }
             }
           }
         } finally {
-          if (!disposed) {
+          if (!state.disposed) {
             refreshAllDiagnostics();
           }
         }
@@ -400,23 +440,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => {
       void sessions.refreshAll().catch((error: unknown) => {
-        if (!disposed) {
+        if (!state.disposed) {
           output.appendLine(`Workspace trust refresh failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       });
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      // One by one: a change touching a presentation setting and an indexing
-      // setting at once still has to reindex.
       if (indexingSettings.some((setting) => event.affectsConfiguration(setting))) {
         void (async () => {
           await sessions.refreshAll();
-          if (disposed) { return; }
+          if (state.disposed) { return; }
           refreshAllDiagnostics();
           semanticTokens.refresh();
           repaint();
         })().catch((error: unknown) => {
-          if (!disposed) {
+          if (!state.disposed) {
             output.appendLine(`Configuration refresh failed: ${error instanceof Error ? error.message : String(error)}`);
           }
         });
@@ -426,70 +464,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
         repaint();
       }
     }),
-    // The index changing can turn a missing template into a found one. One
-    // rebuild announces itself several times over, once per project and per
-    // pass, and re-diagnosing every open document on each announcement did
-    // five times the work of doing it once after the burst.
     sessions.onDidChange(scheduleFullRefresh),
-    // A Stimulus binding is checked against a file that is not the one being
-    // edited, in both directions: a template's bindings against the
-    // controller, and a controller's declarations against every page. So a
-    // source changing re-checks what is open, coalesced into one pass the
-    // same way a rebuild's several announcements are.
     sessions.onDidChangeRenderSites(scheduleFullRefresh),
-
-    semanticTokens,
-    stimulusMembers,
-    templateNames,
-    // Twig only: in PHP the names are decorated, so the PHP extension keeps
-    // the one semantic tokens slot VS Code gives a document.
-    vscode.languages.registerDocumentSemanticTokensProvider(
-      TWIG_SELECTOR,
-      semanticTokens,
-      SEMANTIC_TOKENS_LEGEND,
-    ),
-
-    vscode.languages.registerCodeActionsProvider(
-      SELECTOR,
-      new CreateTemplateActionProvider(sessions),
-      CreateTemplateActionProvider.metadata,
-    ),
-    vscode.languages.registerCodeActionsProvider(
-      TWIG_SELECTOR,
-      new StimulusMemberActionProvider(sessions),
-      StimulusMemberActionProvider.metadata,
-    ),
-    vscode.languages.registerCodeActionsProvider(
-      SCRIPT_SELECTOR,
-      new ImportExtensionActionProvider(sessions),
-      ImportExtensionActionProvider.metadata,
-    ),
-    vscode.commands.registerCommand('wicker.connectOutlet', (uri: vscode.Uri, offset: number, name: string, peer?: string) =>
-      connectOutlet(sessions, uri, offset, name, peer)),
   );
-
-  // The first index is built only now, with everything above registered:
-  // on a large or remote project the read takes long enough that a command
-  // or a hover asked for meanwhile should answer with nothing rather than not
-  // exist. Reading the whole template tree is also past the point where
-  // silence reads as a hang, so it shows progress.
-  await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Window, title: 'Wicker: indexing templates' },
-    () => sessions.publishAll(),
-  );
-  if (disposed) {
-    return { sidebar, templateNames };
-  }
-  sidebar.finishLoading();
-  refreshAllDiagnostics();
-  // Editors already open when the extension activated get their colour too.
-  repaint();
-  // The console is asked with no progress of its own. The tree is drawn and
-  // usable, its row says what is still being asked, and nothing waits for the
-  // confirmation that follows; a status bar spinning through both, for a
-  // minute on a machine where Symfony boots slowly, read as a hang.
-  await sessions.askAll();
-  return { sidebar, templateNames };
 }
 
 export function deactivate(): void {
@@ -586,4 +563,3 @@ function buildDiagnostics(
   }
   return result;
 }
-

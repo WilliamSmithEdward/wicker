@@ -62,7 +62,7 @@ export function routesFromDebug(raw: string): readonly SymfonyRoute[] | undefine
  * its default in the generated URL. An inline `<\d+>` is the requirement;
  * so is an entry in the route's requirements.
  */
-export function routeParameters(path: string, host: string, defaults: Readonly<Record<string, unknown>>,
+function routeParameters(path: string, host: string, defaults: Readonly<Record<string, unknown>>,
   requirements: Readonly<Record<string, unknown>>): readonly RouteParameter[] {
   const parameters: RouteParameter[] = [];
   for (const match of `${host} ${path}`.matchAll(/\{!?(\w+)(?:<([^>]*)>)?(?:\?([^}]*))?\}/g)) {

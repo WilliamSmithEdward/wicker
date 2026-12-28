@@ -1,13 +1,13 @@
 import * as vscode from 'vscode';
 import { ACTION_OPTIONS, COMMON_EVENTS, EVENT_TARGETS, KEY_FILTERS,
   cssImports, cssUrls, importSpecifiers, joinProjectPath, phpRouteCalls, resolveRelativeImport, responseAccessAt,
-  stimulusCallbackOwners, stimulusGeneratedMembers, stimulusHtmlName, stimulusIdentifier, stimulusSource,
+  stimulusCallbackOwners, stimulusGeneratedMembers, stimulusHtmlName, stimulusIdentifier,
   type FrontendReference, type OffsetRange, type ResponseField, type StimulusMember, type StimulusValue,
   type SymfonyRoute } from '@wicker/core';
 import { basename, enginePathOf } from './paths.js';
 import { LineIndex, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
-import { fetchValuesOf, frontendIndex, generatedAliasPath, readDocumentText, readSourceText, resolveSpecifier, routeAction, routeConsumers, scanOf, stimulusMemberName } from './frontendProject.js';
+import { fetchValuesOf, frontendIndex, generatedAliasPath, readDocumentText, readSourceText, resolveSpecifier, routeAction, routeConsumers, scanOf, stimulusMemberName, stimulusSourceOf } from './frontendProject.js';
 import { OutletQueries } from './outletQueries.js';
 import { StimulusControllerQueries } from './stimulusControllerQueries.js';
 import type { FrontendTarget as Target, FrontendCandidate as Candidate, FrontendQuery as Query, StimulusDocSection } from './frontendQueries.js';
@@ -284,7 +284,7 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
    * the callback and the method is simply never called again, silently.
    */
   private callbackQuery(session: ProjectSession, path: string, source: string, offset: number): Query | undefined {
-    const owner = stimulusCallbackOwners(stimulusSource(source)).find((entry) =>
+    const owner = stimulusCallbackOwners(stimulusSourceOf(session, path, source)).find((entry) =>
       offset >= entry.callback.range.start && offset <= entry.callback.range.end);
     if (!owner) { return undefined; }
 
@@ -324,7 +324,7 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
       this.sessions.owns(session, controller.projectPath));
     if (!owned) { return query; }
 
-    const info = stimulusSource(source);
+    const info = stimulusSourceOf(session, path, source);
     const access = info.accesses.find((entry) => entry.receiver === undefined &&
       offset >= entry.range.start && offset <= entry.range.end);
     if (!access) { return query; }
@@ -565,9 +565,7 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     if (controller) {
       const text = await readSourceText(session, controller.projectPath);
       if (text !== undefined) {
-        const cached = session.frontendSources.index.get(controller.projectPath);
-        const info = cached?.sourceRetained && cached.source === text && cached.stimulus
-          ? cached.stimulus : stimulusSource(text);
+        const info = stimulusSourceOf(session, controller.projectPath, text);
         const members = ref.kind === 'action' ? info.actions : ref.kind === 'target' ? info.targets
           : ref.kind === 'class' ? info.classes : info.values;
         candidates.push(...members.map((member) => ({ name: html ? stimulusHtmlName(member.name) : member.name,

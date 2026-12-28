@@ -154,111 +154,7 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
     if (!verbatim && !inComment &&
       (region.kind === 'expression' || region.kind === 'statement')) {
       const tokens = tokenizeTwigExpression(source, region.innerStart, region.innerEnd);
-      const parens = twigParenMatches(tokens);
-      for (let i = 0; i < tokens.length; i++) {
-        const helper = tokens[i]!.value;
-        if (!TWIG_HELPERS.has(helper) ||
-          tokens[i + 1]?.value !== '(' || ['.', '?.'].includes(tokens[i - 1]?.value ?? '')) { continue; }
-        const matched = parens[i + 1] ?? -1;
-        const end = matched === -1 ? tokens.length : matched;
-        // Skip calls whose first token cannot begin a literal string, array,
-        // or named argument, avoiding O(N^2) tail slicing on nested/unclosed calls.
-        const head = tokens[i + 2];
-        const headIsNamed = head?.kind === 'name' && [':', '='].includes(tokens[i + 3]?.value ?? '');
-        if (head === undefined || (head.kind !== 'string' && head.value !== '[' && !headIsNamed)) {
-          continue;
-        }
-        const args = helperArguments(splitTwigTokens(tokens.slice(i + 2, end), ','), helper);
-        const first = args[0]?.[0];
-        const inside = (token: TwigExpressionToken): OffsetRange =>
-          ({ start: token.start + 1, end: token.end - (source[token.end - 1] === source[token.start] ? 1 : 0) });
-        // importmap() takes one entrypoint or a list of them, and a page that
-        // adds its own to the layout's writes the list. Each literal in it is
-        // an entrypoint; an element that is computed names nothing here.
-        if (helper === 'importmap' && first?.value === '[' && args[0]?.at(-1)?.value === ']') {
-          for (const element of splitTwigTokens(args[0].slice(1, -1), ',')) {
-            const only = element.length === 1 ? element[0] : undefined;
-            const entry = literalTwigString(only);
-            if (only !== undefined && entry !== undefined) { references.push({ kind: 'entrypoint', name: entry, range: inside(only) }); }
-          }
-          i = end;
-          continue;
-        }
-        const name = literalTwigString(first);
-        if (first === undefined || name === undefined || args[0]?.length !== 1) { continue; }
-        const firstRange = inside(first);
-        const helperKind = helper === 'path' || helper === 'url' ? 'route'
-          : helper === 'asset' ? 'asset' : helper === 'importmap' ? 'entrypoint' : 'controller';
-        const resolvedName = helperKind === 'controller' ? normalizeStimulusControllerName(name) : name;
-        const ref: FrontendReference = { kind: helperKind, name: resolvedName, range: firstRange };
-        references.push(ref);
-        if (helperKind === 'route') { routeReferences.push(ref); routeCalls.push(routeCall(name, firstRange, args[1], references)); i = end; continue; }
-        // The remaining arguments belong to the Stimulus helpers only.
-        if (helper === 'asset' || helper === 'importmap') { i = end; continue; }
-        const second = args[1]?.[0];
-        const secondName = literalTwigString(second);
-        if (second && secondName !== undefined && args[1]?.length === 1 && ['stimulus_action', 'stimulus_target'].includes(helper)) {
-          // The helper spells the event as its own argument rather than inside
-          // a descriptor, so it is picked up here instead.
-          const rawEvent = helper === 'stimulus_action' ? literalTwigString(args[2]?.[0]) : undefined;
-          const eventName = rawEvent === undefined ? undefined : normalizeStimulusEventName(rawEvent);
-          addWords(references, source, second.start + 1, second.end - 1,
-            helper === 'stimulus_action' ? 'action' : 'target', resolvedName, eventName);
-        }
-        const actionParams = args[3];
-        if (helper === 'stimulus_action' && actionParams?.[0]?.value === '{') {
-          for (const entry of splitTwigTokens(actionParams.slice(1, actionParams.at(-1)?.value === '}' ? -1 : undefined), ',')) {
-            const key = entry[0];
-            const paramName = key?.kind === 'name' ? key.value : literalTwigString(key);
-            if (!key || paramName === undefined || entry[1]?.value !== ':') { continue; }
-            references.push({
-              kind: 'actionParam',
-              name: `${resolvedName}-${stimulusHtmlName(paramName).replaceAll('_', '-')}`,
-              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end },
-            });
-          }
-        }
-        if (helper === 'stimulus_controller' && second?.value === '{') {
-          for (const entry of splitTwigTokens(args[1]!.slice(1, args[1]!.at(-1)?.value === '}' ? -1 : undefined), ',')) {
-            const key = entry[0];
-            const value = key?.kind === 'name' ? key.value : literalTwigString(key);
-            if (!key || value === undefined || entry[1]?.value !== ':') { continue; }
-            references.push({ kind: 'value', controller: resolvedName, name: value,
-              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end } });
-            const routeName = literalTwigString(entry[4]);
-            if (['path', 'url'].includes(entry[2]?.value ?? '') && entry[3]?.value === '(' && routeName !== undefined &&
-              [')', ','].includes(entry[5]?.value ?? '')) {
-              bindings.push({ controller: resolvedName, value, endpoint: { kind: 'route', name: routeName,
-                range: { start: entry[4]!.start + 1, end: entry[4]!.end - 1 } } });
-            }
-          }
-        }
-        // The third argument maps a logical class name to the CSS classes it
-        // stands for. Only the key is a declaration; the value is ordinary CSS
-        // and belongs to the stylesheet, not to Stimulus.
-        const classMap = args[2];
-        if (helper === 'stimulus_controller' && classMap?.[0]?.value === '{') {
-          for (const entry of splitTwigTokens(classMap.slice(1, classMap.at(-1)?.value === '}' ? -1 : undefined), ',')) {
-            const key = entry[0];
-            const logical = key?.kind === 'name' ? key.value : literalTwigString(key);
-            if (!key || logical === undefined || entry[1]?.value !== ':') { continue; }
-            references.push({ kind: 'class', controller: resolvedName, name: logical,
-              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end } });
-          }
-        }
-        const outletMap = args[3];
-        if (helper === 'stimulus_controller' && outletMap?.[0]?.value === '{') {
-          for (const entry of splitTwigTokens(outletMap.slice(1, outletMap.at(-1)?.value === '}' ? -1 : undefined), ',')) {
-            const key = entry[0], selector = entry[2];
-            const outlet = key?.kind === 'name' ? key.value : literalTwigString(key);
-            if (!key || outlet === undefined || entry[1]?.value !== ':') { continue; }
-            const selectorName = entry.length === 3 ? literalTwigString(selector) : undefined;
-            references.push({ kind: 'outlet', name: normalizeStimulusControllerName(outlet), controller: resolvedName,
-              range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end },
-              ...(selector && selectorName !== undefined ? { selector: { name: selectorName, range: { start: selector.start + 1, end: selector.end - 1 } } } : {}) });
-          }
-        }
-      }
+      scanTwigHelperCalls(tokens, source, references, routeReferences, routeCalls, bindings);
       // Twig hashes carrying Stimulus data-* attributes, e.g. `attributes.defaults({ 'data-dialog-target': 'trigger' })`.
       scanTwigDataAttributes(tokens, source, references, routeReferences, bindings);
     }
@@ -266,16 +162,136 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
     if (region.kind === 'statement' && /^verbatim\b/.test(body)) { verbatim = true; }
     else if (region.kind === 'statement' && /^endverbatim\b/.test(body)) { verbatim = false; }
   }
-  /*
-   * The Twig blanked out, so what is left is the HTML alone and every offset
-   * still lines up with the source.
-   *
-   * Assembled from slices rather than by holding one string per source
-   * character: that array cost half a millisecond of pure allocation on a
-   * 50 KB template, paid for every file the index scans and again for every
-   * document parsed without a cached scan. The regions arrive in order and do
-   * not overlap, and the clamp keeps it correct if that ever stops being true.
-   */
+  const html = blankTwigRegions(source, blanked, htmlComment);
+  scanHtmlTags(html, source, references, routeReferences, bindings, scripts, requests);
+  return { references, requests, bindings, scripts, routeCalls };
+}
+
+function scanTwigHelperCalls(
+  tokens: readonly TwigExpressionToken[],
+  source: string,
+  references: FrontendReference[],
+  routeReferences: FrontendReference[],
+  routeCalls: RouteCall[],
+  bindings: StimulusEndpointBinding[],
+): void {
+  const parens = twigParenMatches(tokens);
+  const inside = (token: TwigExpressionToken): OffsetRange =>
+    ({ start: token.start + 1, end: token.end - (source[token.end - 1] === source[token.start] ? 1 : 0) });
+  for (let i = 0; i < tokens.length; i++) {
+    const helper = tokens[i]!.value;
+    if (!TWIG_HELPERS.has(helper) ||
+      tokens[i + 1]?.value !== '(' || ['.', '?.'].includes(tokens[i - 1]?.value ?? '')) { continue; }
+    const matched = parens[i + 1] ?? -1;
+    const end = matched === -1 ? tokens.length : matched;
+    // Skip calls whose first token cannot begin a literal string, array,
+    // or named argument, avoiding O(N^2) tail slicing on nested/unclosed calls.
+    const head = tokens[i + 2];
+    const headIsNamed = head?.kind === 'name' && [':', '='].includes(tokens[i + 3]?.value ?? '');
+    if (head === undefined || (head.kind !== 'string' && head.value !== '[' && !headIsNamed)) {
+      continue;
+    }
+    const args = helperArguments(splitTwigTokens(tokens.slice(i + 2, end), ','), helper);
+    const first = args[0]?.[0];
+    // importmap() takes one entrypoint or a list of them, and a page that
+    // adds its own to the layout's writes the list. Each literal in it is
+    // an entrypoint; an element that is computed names nothing here.
+    if (helper === 'importmap' && first?.value === '[' && args[0]?.at(-1)?.value === ']') {
+      for (const element of splitTwigTokens(args[0].slice(1, -1), ',')) {
+        const only = element.length === 1 ? element[0] : undefined;
+        const entry = literalTwigString(only);
+        if (only !== undefined && entry !== undefined) { references.push({ kind: 'entrypoint', name: entry, range: inside(only) }); }
+      }
+      i = end;
+      continue;
+    }
+    const name = literalTwigString(first);
+    if (first === undefined || name === undefined || args[0]?.length !== 1) { continue; }
+    const firstRange = inside(first);
+    const helperKind = helper === 'path' || helper === 'url' ? 'route'
+      : helper === 'asset' ? 'asset' : helper === 'importmap' ? 'entrypoint' : 'controller';
+    const resolvedName = helperKind === 'controller' ? normalizeStimulusControllerName(name) : name;
+    const ref: FrontendReference = { kind: helperKind, name: resolvedName, range: firstRange };
+    references.push(ref);
+    if (helperKind === 'route') { routeReferences.push(ref); routeCalls.push(routeCall(name, firstRange, args[1], references)); i = end; continue; }
+    if (helper === 'asset' || helper === 'importmap') { i = end; continue; }
+    recordStimulusHelperArguments(helper, resolvedName, args, source, references, bindings);
+  }
+}
+
+function recordStimulusHelperArguments(
+  helper: string,
+  resolvedName: string,
+  args: readonly (readonly TwigExpressionToken[])[],
+  source: string,
+  references: FrontendReference[],
+  bindings: StimulusEndpointBinding[],
+): void {
+  const second = args[1]?.[0];
+  const secondName = literalTwigString(second);
+  if (second && secondName !== undefined && args[1]?.length === 1 && ['stimulus_action', 'stimulus_target'].includes(helper)) {
+    const rawEvent = helper === 'stimulus_action' ? literalTwigString(args[2]?.[0]) : undefined;
+    const eventName = rawEvent === undefined ? undefined : normalizeStimulusEventName(rawEvent);
+    addWords(references, source, second.start + 1, second.end - 1,
+      helper === 'stimulus_action' ? 'action' : 'target', resolvedName, eventName);
+  }
+  const actionParams = args[3];
+  if (helper === 'stimulus_action' && actionParams?.[0]?.value === '{') {
+    for (const entry of splitTwigTokens(actionParams.slice(1, actionParams.at(-1)?.value === '}' ? -1 : undefined), ',')) {
+      const key = entry[0];
+      const paramName = key?.kind === 'name' ? key.value : literalTwigString(key);
+      if (!key || paramName === undefined || entry[1]?.value !== ':') { continue; }
+      references.push({
+        kind: 'actionParam',
+        name: `${resolvedName}-${stimulusHtmlName(paramName).replaceAll('_', '-')}`,
+        range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end },
+      });
+    }
+  }
+  if (helper === 'stimulus_controller' && second?.value === '{') {
+    for (const entry of splitTwigTokens(args[1]!.slice(1, args[1]!.at(-1)?.value === '}' ? -1 : undefined), ',')) {
+      const key = entry[0];
+      const value = key?.kind === 'name' ? key.value : literalTwigString(key);
+      if (!key || value === undefined || entry[1]?.value !== ':') { continue; }
+      references.push({ kind: 'value', controller: resolvedName, name: value,
+        range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end } });
+      const routeName = literalTwigString(entry[4]);
+      if (['path', 'url'].includes(entry[2]?.value ?? '') && entry[3]?.value === '(' && routeName !== undefined &&
+        [')', ','].includes(entry[5]?.value ?? '')) {
+        bindings.push({ controller: resolvedName, value, endpoint: { kind: 'route', name: routeName,
+          range: { start: entry[4]!.start + 1, end: entry[4]!.end - 1 } } });
+      }
+    }
+  }
+  const classMap = args[2];
+  if (helper === 'stimulus_controller' && classMap?.[0]?.value === '{') {
+    for (const entry of splitTwigTokens(classMap.slice(1, classMap.at(-1)?.value === '}' ? -1 : undefined), ',')) {
+      const key = entry[0];
+      const logical = key?.kind === 'name' ? key.value : literalTwigString(key);
+      if (!key || logical === undefined || entry[1]?.value !== ':') { continue; }
+      references.push({ kind: 'class', controller: resolvedName, name: logical,
+        range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end } });
+    }
+  }
+  const outletMap = args[3];
+  if (helper === 'stimulus_controller' && outletMap?.[0]?.value === '{') {
+    for (const entry of splitTwigTokens(outletMap.slice(1, outletMap.at(-1)?.value === '}' ? -1 : undefined), ',')) {
+      const key = entry[0], selector = entry[2];
+      const outlet = key?.kind === 'name' ? key.value : literalTwigString(key);
+      if (!key || outlet === undefined || entry[1]?.value !== ':') { continue; }
+      const selectorName = entry.length === 3 ? literalTwigString(selector) : undefined;
+      references.push({ kind: 'outlet', name: normalizeStimulusControllerName(outlet), controller: resolvedName,
+        range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end },
+        ...(selector && selectorName !== undefined ? { selector: { name: selectorName, range: { start: selector.start + 1, end: selector.end - 1 } } } : {}) });
+    }
+  }
+}
+
+/**
+ * Replaces Twig regions and HTML comments with spaces so remaining HTML keeps
+ * exact character offsets relative to `source`.
+ */
+function blankTwigRegions(source: string, blanked: readonly OffsetRange[], htmlComment: RegExp): string {
   const pieces: string[] = [];
   let mask = 0;
   for (const region of blanked) {
@@ -285,8 +301,18 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
     mask = region.end;
   }
   pieces.push(source.slice(mask));
-  let html = pieces.join('');
-  html = html.replace(htmlComment, (comment) => ' '.repeat(comment.length));
+  return pieces.join('').replace(htmlComment, (comment) => ' '.repeat(comment.length));
+}
+
+function scanHtmlTags(
+  html: string,
+  source: string,
+  references: FrontendReference[],
+  routeReferences: readonly FrontendReference[],
+  bindings: StimulusEndpointBinding[],
+  scripts: OffsetRange[],
+  requests: FrontendReference[],
+): void {
   const tag = /<([a-z][\w:-]*)\b/gi;
   let match: RegExpExecArray | null;
   while ((match = tag.exec(html))) {
@@ -346,7 +372,6 @@ export function scanFrontend(source: string, twig: boolean): FrontendScan {
       tag.lastIndex = finish ? closing.lastIndex : html.length;
     }
   }
-  return { references, requests, bindings, scripts, routeCalls };
 }
 
 /** Named arguments are reordered to the public helper signature. Filters have
@@ -415,42 +440,7 @@ function recordDataAttribute(
     return;
   }
   if (attrName === 'data-action') {
-    const rawAttr = source.slice(start, stop);
-    const hasTwig = rawAttr.includes('{');
-    const pattern = hasTwig ? /\S+/g : /\S+|^$/g;
-    for (const word of html.slice(start, stop).matchAll(pattern)) {
-      const text = word[0];
-      if (text.includes('{')) { continue; }
-      const offset = start + word.index;
-      // Skip fragments glued to a blanked Twig expression such as `{{ ctrl }}#act`.
-      if (hasTwig && offset > start && source[offset - 1] === '}') { continue; }
-      const touchesTrailingTwig = hasTwig && offset + text.length < stop && source[offset + text.length] === '{';
-      const from = text.includes('->') ? text.indexOf('->') + 2 : 0;
-      const hash = text.indexOf('#', from);
-      const controller = text.slice(from, hash < 0 ? undefined : hash);
-      if (hasTwig && controller.length === 0) { continue; }
-      // The halves that are not the controller or method. Pushed first so
-      // the method stays last, which is where an empty name marks the
-      // editing position. None of these ranges overlap.
-      const descriptor = parseActionDescriptor(text, offset);
-      if (descriptor.event) { references.push({ kind: 'event', ...descriptor.event }); }
-      if (descriptor.keyFilter) { references.push({ kind: 'keyFilter', ...descriptor.keyFilter }); }
-      if (descriptor.eventTarget) { references.push({ kind: 'eventTarget', ...descriptor.eventTarget }); }
-      for (const option of descriptor.options) { references.push({ kind: 'actionOption', ...option }); }
-
-      if (!(touchesTrailingTwig && hash < 0)) {
-        references.push({ kind: 'controller', name: controller, range: { start: offset + from, end: offset + (hash < 0 ? text.length : hash) } });
-      }
-      if (hash >= 0 && !touchesTrailingTwig) {
-        const action = text.slice(hash + 1).split(':')[0]!;
-        const implied = tagName !== undefined && Object.hasOwn(DEFAULT_EVENTS, tagName)
-          ? DEFAULT_EVENTS[tagName] : undefined;
-        references.push({ kind: 'action', controller, name: action,
-          range: { start: offset + hash + 1, end: offset + hash + 1 + action.length },
-          ...(descriptor.event && descriptor.event.name ? { event: descriptor.event.name }
-            : implied === undefined ? {} : { defaultEvent: implied }) });
-      }
-    }
+    recordDataActionAttribute(start, stop, html, source, tagName, references);
     return;
   }
   if (attrName.startsWith('data-') && attrName.endsWith('-target') && attrName.length > 12) {
@@ -493,6 +483,52 @@ function recordDataAttribute(
       if (route || /^\/(?!\/)[^{}\s]*$/.test(raw)) {
         bindings.push({ controller: '', value: combined, endpoint: route ?? { kind: 'url', name: raw, range: { start, end: stop } } });
       }
+    }
+  }
+}
+
+function recordDataActionAttribute(
+  start: number,
+  stop: number,
+  html: string,
+  source: string,
+  tagName: string | undefined,
+  references: FrontendReference[],
+): void {
+  const rawAttr = source.slice(start, stop);
+  const hasTwig = rawAttr.includes('{');
+  const pattern = hasTwig ? /\S+/g : /\S+|^$/g;
+  for (const word of html.slice(start, stop).matchAll(pattern)) {
+    const text = word[0];
+    if (text.includes('{')) { continue; }
+    const offset = start + word.index;
+    // Skip fragments glued to a blanked Twig expression such as `{{ ctrl }}#act`.
+    if (hasTwig && offset > start && source[offset - 1] === '}') { continue; }
+    const touchesTrailingTwig = hasTwig && offset + text.length < stop && source[offset + text.length] === '{';
+    const from = text.includes('->') ? text.indexOf('->') + 2 : 0;
+    const hash = text.indexOf('#', from);
+    const controller = text.slice(from, hash < 0 ? undefined : hash);
+    if (hasTwig && controller.length === 0) { continue; }
+    // The halves that are not the controller or method. Pushed first so
+    // the method stays last, which is where an empty name marks the
+    // editing position. None of these ranges overlap.
+    const descriptor = parseActionDescriptor(text, offset);
+    if (descriptor.event) { references.push({ kind: 'event', ...descriptor.event }); }
+    if (descriptor.keyFilter) { references.push({ kind: 'keyFilter', ...descriptor.keyFilter }); }
+    if (descriptor.eventTarget) { references.push({ kind: 'eventTarget', ...descriptor.eventTarget }); }
+    for (const option of descriptor.options) { references.push({ kind: 'actionOption', ...option }); }
+
+    if (!(touchesTrailingTwig && hash < 0)) {
+      references.push({ kind: 'controller', name: controller, range: { start: offset + from, end: offset + (hash < 0 ? text.length : hash) } });
+    }
+    if (hash >= 0 && !touchesTrailingTwig) {
+      const action = text.slice(hash + 1).split(':')[0]!;
+      const implied = tagName !== undefined && Object.hasOwn(DEFAULT_EVENTS, tagName)
+        ? DEFAULT_EVENTS[tagName] : undefined;
+      references.push({ kind: 'action', controller, name: action,
+        range: { start: offset + hash + 1, end: offset + hash + 1 + action.length },
+        ...(descriptor.event && descriptor.event.name ? { event: descriptor.event.name }
+          : implied === undefined ? {} : { defaultEvent: implied }) });
     }
   }
 }

@@ -7,7 +7,6 @@ import {
   stimulusHtmlName,
   stimulusMemberUseRanges,
   stimulusOutletStem,
-  stimulusSource,
   stimulusTargetProperties,
   stimulusValueProperties,
   type StimulusController,
@@ -17,7 +16,7 @@ import {
   type StimulusStaticKind,
   type StimulusValue,
 } from '@wicker/core';
-import { frontendIndex, stimulusMemberName } from './frontendProject.js';
+import { frontendIndex, stimulusMemberName, stimulusSourceOf } from './frontendProject.js';
 import type { FrontendCandidate, FrontendQuery, FrontendTarget, StimulusDocSection } from './frontendQueries.js';
 import type { ProjectSession, SessionManager } from './session.js';
 
@@ -135,7 +134,7 @@ export class StimulusControllerQueries {
     const controller = this.ownedController(session, path);
     if (!controller) { return undefined; }
 
-    const info = this.sourceInfo(session, path, source);
+    const info = stimulusSourceOf(session, path, source);
     const ctx = stimulusControllerContextAt(source, info, offset);
     if (!ctx) { return undefined; }
 
@@ -176,7 +175,7 @@ export class StimulusControllerQueries {
     kind: 'target' | 'value' | 'class', name: string): FrontendTarget[] {
     const controller = this.ownedController(session, path);
     if (!controller) { return []; }
-    const info = this.sourceInfo(session, path, source);
+    const info = stimulusSourceOf(session, path, source);
     const bindings = this.bindingsFor(session, controller);
     const list = lookupBindingList(kind === 'target' ? bindings.targets : kind === 'value' ? bindings.values : bindings.classes, name);
     const useRanges = stimulusMemberUseRanges(info, kind, name);
@@ -545,11 +544,6 @@ export class StimulusControllerQueries {
   private ownedController(session: ProjectSession, path: string): StimulusController | undefined {
     return session.frontend.controllers.find((entry) =>
       entry.projectPath === path && this.sessions.owns(session, entry.projectPath));
-  }
-
-  private sourceInfo(session: ProjectSession, path: string, source: string): StimulusSource {
-    const cached = session.frontendSources.index.get(path);
-    return cached?.sourceRetained && cached.source === source && cached.stimulus ? cached.stimulus : stimulusSource(source);
   }
 
   /**

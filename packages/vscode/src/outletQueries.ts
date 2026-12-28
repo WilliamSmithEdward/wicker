@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
-import { outletAccessAt, outletUseRanges, resolveOutletReference, stimulusGeneratedMembers, stimulusOutletProperties, stimulusOutletStem, stimulusSource,
+import { outletAccessAt, outletUseRanges, resolveOutletReference, stimulusGeneratedMembers, stimulusOutletProperties, stimulusOutletStem,
   type FrontendReference, type StimulusController, type StimulusSource } from '@wicker/core';
 import type { ProjectSession, SessionManager } from './session.js';
-import { frontendIndex, readSourceText } from './frontendProject.js';
+import { frontendIndex, readSourceText, stimulusSourceOf } from './frontendProject.js';
 import type { FrontendCandidate, FrontendQuery, FrontendTarget, OutletConnection } from './frontendQueries.js';
 
 /** Outlet relationships use registered identifiers and current source buffers.
@@ -35,7 +35,7 @@ export class OutletQueries {
   async javascript(session: ProjectSession, path: string, source: string, offset: number): Promise<FrontendQuery | undefined> {
     const controller = this.controllers(session).find((controller) => controller.projectPath === path);
     if (!controller) { return undefined; }
-    const info = this.sourceInfo(session, path, source), access = outletAccessAt(source, info, offset);
+    const info = stimulusSourceOf(session, path, source), access = outletAccessAt(source, info, offset);
     if (!access) { return undefined; }
     const declaration = (name: string): FrontendTarget[] => info.outlets.filter((member) => member.name === name)
       .map((member) => ({ ...member, projectPath: path, label: `Outlet declared in ${controller.name}` }));
@@ -96,13 +96,7 @@ export class OutletQueries {
     const controller = this.controllers(session).find((controller) => controller.name === name);
     if (!controller) { return undefined; }
     const text = await readSourceText(session, controller.projectPath);
-    return text === undefined ? undefined : { controller, info: this.sourceInfo(session, controller.projectPath, text) };
-  }
-  private sourceInfo(session: ProjectSession, path: string, source: string): StimulusSource {
-    // The tracker normally parsed this version already. Vendor controllers are
-    // deliberately outside its index, so retain a direct-source fallback.
-    const cached = session.frontendSources.index.get(path);
-    return cached?.sourceRetained && cached.source === source && cached.stimulus ? cached.stimulus : stimulusSource(source);
+    return text === undefined ? undefined : { controller, info: stimulusSourceOf(session, controller.projectPath, text) };
   }
 }
 

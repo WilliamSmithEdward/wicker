@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { controllerForReference, fetchValueReferences, joinProjectPath, resolveRelativeImport, scanFrontend, type FrontendIndex, type FrontendReference, type FrontendScan, type EndpointAction, type EndpointUse, type OffsetRange, type StimulusController, type SymfonyRoute, type PhpTypeDeclaration, type PhpDependency } from '@wicker/core';
+import { controllerForReference, fetchValueReferences, joinProjectPath, resolveRelativeImport, scanFrontend, stimulusSource, type FrontendIndex, type FrontendReference, type FrontendScan, type EndpointAction, type EndpointUse, type OffsetRange, type StimulusController, type StimulusSource, type SymfonyRoute, type PhpTypeDeclaration, type PhpDependency } from '@wicker/core';
 import { isEnabled, type ProjectSession, type SessionManager } from './session.js';
 
 /** Maximum file size parsed synchronously for active-editor providers and diagnostics. */
@@ -67,6 +67,12 @@ export function fetchValuesOf(session: ProjectSession, path: string, source: str
   scan: FrontendScan): readonly { name: string; range: OffsetRange }[] {
   const indexed = session.frontendSources.index.get(path);
   return indexed?.sourceRetained && indexed.source === source ? indexed.fetchValues : fetchValueReferences(source, scan.scripts);
+}
+
+/** The parsed Stimulus controller source for this text, reusing the indexed parse when current. */
+export function stimulusSourceOf(session: ProjectSession, path: string, source: string): StimulusSource {
+  const cached = session.frontendSources.index.get(path);
+  return cached?.sourceRetained && cached.source === source && cached.stimulus ? cached.stimulus : stimulusSource(source);
 }
 
 export function isStylesheet(projectPath: string): boolean {

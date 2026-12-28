@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
 
-import { controllerForReference, outletUseRanges, resolveOutletReference, stimulusHtmlName, stimulusMemberUseRanges, stimulusOutletStem, stimulusSource,
+import { controllerForReference, outletUseRanges, resolveOutletReference, stimulusHtmlName, stimulusMemberUseRanges, stimulusOutletStem,
   type FrontendReference, type StimulusController, type StimulusMember, type StimulusSource } from '@wicker/core';
 
-import { frontendIndex, readDocumentText, scanOf, stimulusMemberName } from './frontendProject.js';
+import { frontendIndex, readDocumentText, scanOf, stimulusMemberName, stimulusSourceOf } from './frontendProject.js';
 import { unresolvedReason } from './frontendProvider.js';
 import { enginePathOf } from './paths.js';
 import { rangeOf } from './ranges.js';
@@ -64,8 +64,8 @@ export function stimulusMemberDiagnostics(sessions: SessionManager, session: Pro
     if (split.name.length === 0) { continue; }
 
     if (!declarations.has(controller.projectPath)) {
-      const source = frontendIndex(sessions, session).get(controller.projectPath)?.source;
-      declarations.set(controller.projectPath, source === undefined ? undefined : stimulusSource(source));
+      const entry = frontendIndex(sessions, session).get(controller.projectPath);
+      declarations.set(controller.projectPath, entry?.stimulus ?? (entry?.source === undefined ? undefined : stimulusSourceOf(session, controller.projectPath, entry.source)));
     }
     const declared = declarations.get(controller.projectPath);
     // Only direct members are read, so a controller on a base class of the
@@ -115,7 +115,7 @@ export function unusedStimulusMemberDiagnostics(sessions: SessionManager, sessio
 
   const source = readDocumentText(document);
   if (source === undefined) { return []; }
-  const declared = stimulusSource(source);
+  const declared = stimulusSourceOf(session, controller.projectPath, source);
   if (declared.bodyRange === undefined || declared.superClass !== STIMULUS_BASE) { return []; }
 
   const bound = boundMembers(sessions, session);

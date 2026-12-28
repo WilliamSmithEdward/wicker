@@ -31,12 +31,20 @@ export function enginePathOf(uri: vscode.Uri): string {
  * the loader paths and the console, rather than by walking the tree.
  */
 const IGNORED_DIRECTORIES = ['vendor', 'var', 'node_modules', '.git'] as const;
-/** Compiled frontend output trees that should not be scanned as authored sources. */
+/**
+ * Top-level Symfony web root (`public/`) holds compiled/deployed production
+ * assets (AssetMapper, Encore, Vite, static copies) rather than authored
+ * sources. Scoped to the project root so authored folders such as
+ * `templates/public/` or `assets/controllers/public/` stay indexed.
+ */
+const IGNORED_ROOT_TREES = ['public'] as const;
+/** Compiled frontend output trees that should never be scanned anywhere. */
 const IGNORED_TREES = ['public/build', 'public/bundles', 'public/assets'] as const;
 
 /** The exclude pattern for `findFiles`. */
 export const IGNORED_GLOB = `{${[
   ...IGNORED_DIRECTORIES.map((name) => `**/${name}/**`),
+  ...IGNORED_ROOT_TREES.map((tree) => `${tree}/**`),
   ...IGNORED_TREES.map((tree) => `**/${tree}/**`),
 ].join(',')}}`;
 
@@ -45,6 +53,11 @@ const IGNORED = new Set<string>(IGNORED_DIRECTORIES);
 /** Whether a project-relative path passes through an ignored directory or compiled tree. */
 export function inIgnoredDirectory(projectPath: string): boolean {
   if (projectPath.split('/').some((segment) => IGNORED.has(segment))) { return true; }
+  for (const rootTree of IGNORED_ROOT_TREES) {
+    if (projectPath === rootTree || projectPath.startsWith(`${rootTree}/`)) {
+      return true;
+    }
+  }
   for (const tree of IGNORED_TREES) {
     if (projectPath === tree || projectPath.startsWith(`${tree}/`) || projectPath.includes(`/${tree}/`)) {
       return true;

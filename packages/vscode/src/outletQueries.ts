@@ -3,6 +3,7 @@ import { outletAccessAt, outletUseRanges, resolveOutletReference, stimulusGenera
   type FrontendReference, type StimulusController, type StimulusSource } from '@wicker/core';
 import type { ProjectSession, SessionManager } from './session.js';
 import { frontendIndex, readSourceText, stimulusSourceOf } from './frontendProject.js';
+import { codeBlock, inlineCode } from './hoverFormat.js';
 import type { FrontendCandidate, FrontendQuery, FrontendTarget, OutletConnection } from './frontendQueries.js';
 
 /** Outlet relationships use registered identifiers and current source buffers.
@@ -22,14 +23,14 @@ export class OutletQueries {
     const target = await this.controllerSource(session, ref.name);
     const declaration = candidates.find((candidate) => candidate.name === ref.name);
     const explanation = explainOutlet(ref.controller, ref.name) + (ref.selector
-      ? `\n\nSelector: ${ref.selector.name}\nStimulus looks for elements matching this CSS selector with the ${ref.name} controller attached. They can be anywhere on the page, including outside ${ref.controller}'s element.` : '') +
-      (!declaration ? `\n\n${ref.controller} has no direct static outlets declaration for ${ref.name}.` : '') +
-      (!target ? `\n\nNo readable registered controller named ${ref.name} was found.` : '');
+      ? `\n\n**Selector:** ${inlineCode(ref.selector.name)}\n\nStimulus looks for elements matching this CSS selector with the ${inlineCode(ref.name)} controller attached. They can be anywhere on the page, including outside ${inlineCode(ref.controller)}'s element.` : '') +
+      (!declaration ? `\n\n$(warning) ${inlineCode(ref.controller)} has no direct \`static outlets\` declaration for ${inlineCode(ref.name)}.` : '') +
+      (!target ? `\n\n$(warning) No readable registered controller named ${inlineCode(ref.name)} was found.` : '');
     return { name: onSelector ? ref.selector.name : ref.name, range: onSelector ? ref.selector.range : ref.range,
       candidates: onSelector ? [] : candidates,
       targets: [...(onSelector && declaration ? [declaration] : []), ...(target ? [{ projectPath: target.controller.projectPath,
         range: target.info.range, label: `Connected controller · ${ref.name}` }] : [])],
-      documentation: explanation, docSection: 'outlets', outlet: { controller: ref.controller, outlet: ref.name }, declarations: declaration ? [declaration] : [] };
+      documentation: explanation, markdown: true, docSection: 'outlets', outlet: { controller: ref.controller, outlet: ref.name }, declarations: declaration ? [declaration] : [] };
   }
 
   async javascript(session: ProjectSession, path: string, source: string, offset: number): Promise<FrontendQuery | undefined> {
@@ -43,7 +44,7 @@ export class OutletQueries {
       const candidates = this.controllers(session).map((target): FrontendCandidate => ({ ...target, range: { start: 0, end: 0 },
         label: `Stimulus outlet controller · ${target.name}`, kind: vscode.CompletionItemKind.Class,
         documentation: explainOutlet(controller.name, target.name) }));
-      return { name: access.name, range: access.range, candidates, docSection: 'outlets', ...(access.name ? { documentation: explainOutlet(controller.name, access.name) } : {}),
+      return { name: access.name, range: access.range, candidates, docSection: 'outlets', ...(access.name ? { documentation: explainOutlet(controller.name, access.name), markdown: true } : {}),
         outlet: { controller: controller.name, outlet: access.name }, declarations: declaration(access.name) };
     }
     if (access.kind === 'method') {
@@ -102,8 +103,11 @@ export class OutletQueries {
 
 function explainOutlet(host: string, outlet: string): string {
   const properties = stimulusOutletProperties(outlet), stem = stimulusOutletStem(outlet);
-  return `${host} → ${outlet}\nAn outlet gives this controller access to another controller instance on the page. A target gives it an HTML element inside its own scope.\n\n` +
-    `Use this.${stem}Outlet to call that controller's methods. For an optional connection, check this.${properties[4]} first; singular outlet access throws when no matching controller is connected.\n\nUse Find All References to find this outlet's Twig bindings and JS/TS accesses.`;
+  return `$(plug) **Stimulus outlet** · ${inlineCode(host)} → ${inlineCode(outlet)}\n\n` +
+    `An outlet gives this controller access to another controller instance on the page. A target gives it an HTML element inside its own scope.\n\n` +
+    codeBlock('ts', `this.${stem}Outlet\nthis.${properties[4]}`) + '\n\n' +
+    `Use ${inlineCode(`this.${stem}Outlet`)} to call that controller's methods. For an optional connection, check ${inlineCode(`this.${properties[4]}`)} first; singular outlet access throws when no matching controller is connected.\n\n` +
+    `*Use Find All References to find this outlet's Twig bindings and JS/TS accesses.*`;
 }
 function explainProperty(host: string, outlet: string, property: string): string {
   const meaning = property === stimulusOutletProperties(outlet)[4] ? 'Whether at least one matching controller is connected.'

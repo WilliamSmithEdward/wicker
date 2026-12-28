@@ -4,6 +4,7 @@ import { classToProjectPaths, liveComponentSource, liveReferences,
   type LiveComponentSource, type LiveMember, type LiveReference, type TwigComponent } from '@wicker/core';
 
 import { frontendIndex, readDocumentText } from './frontendProject.js';
+import { escapeMarkdown, fileLink, hoverMarkdown, inlineCode } from './hoverFormat.js';
 import { enginePathOf } from './paths.js';
 import { rangeInSource, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
@@ -55,9 +56,12 @@ export class LiveComponentProvider implements vscode.CompletionItemProvider, vsc
   provideHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
     const at = this.locate(document, position);
     if (at === undefined) { return undefined; }
-    const content = new vscode.MarkdownString();
-    content.isTrusted = false;
-    content.appendText(at.member === undefined ? missing(at.live, at.reference) : explain(at.live, at.reference.kind, at.member));
+    const content = hoverMarkdown();
+    const kindLabel = at.reference.kind === 'model' ? 'Live prop' : 'Live action';
+    const icon = at.member === undefined ? '$(warning)' : '$(zap)';
+    content.appendMarkdown(`${icon} **${kindLabel}** · ${inlineCode(at.reference.name)}\n\n`);
+    content.appendMarkdown(`${fileLink(at.live.session, at.live.classPath)}\n\n---\n\n`);
+    content.appendMarkdown(escapeMarkdown(at.member === undefined ? missing(at.live, at.reference) : explain(at.live, at.reference.kind, at.member)));
     return new vscode.Hover(content, rangeOf(document, at.reference.range));
   }
 

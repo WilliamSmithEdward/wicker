@@ -7,6 +7,7 @@ import {
 } from '@wicker/core';
 
 import { readDocumentText } from './frontendProject.js';
+import { hoverMarkdown, inlineCode } from './hoverFormat.js';
 import type { ProjectSession, SessionManager } from './session.js';
 import { rangeOf } from './ranges.js';
 
@@ -69,23 +70,18 @@ export function twigCallableDiagnostics(session: ProjectSession, document: vscod
 }
 
 function documentation(entry: TwigCallable, name: string): vscode.MarkdownString {
-  const markdown = new vscode.MarkdownString();
-  markdown.isTrusted = false;
-  markdown.appendMarkdown(`**Twig ${entry.kind}**\n\n`);
-  markdown.appendText(name);
-  markdown.appendMarkdown('\n\nDiscovered in this project');
-  if (entry.name !== name) {
-    markdown.appendMarkdown(' through ');
-    markdown.appendText(entry.name);
-  }
-  markdown.appendMarkdown('.');
+  const markdown = hoverMarkdown();
+  const icon = entry.kind === 'filter' ? '$(filter)' : '$(symbol-function)';
+  markdown.appendMarkdown(`${icon} **Twig ${entry.kind}** · ${inlineCode(name)}\n\n---\n\n`);
+  markdown.appendMarkdown(entry.name === name
+    ? 'Discovered in this project.'
+    : `Discovered in this project through ${inlineCode(entry.name)}.`);
   if (entry.reportedArguments !== undefined && entry.reportedArguments.length > 0) {
-    markdown.appendMarkdown('\n\n**Arguments reported by Symfony**\n\n');
-    markdown.appendText(entry.reportedArguments.join(', '));
-    markdown.appendMarkdown('\n\nThis list can include implicit PHP arguments; it is not a Twig call signature.');
+    markdown.appendMarkdown(`\n\n**Arguments reported by Symfony:** ${entry.reportedArguments.map((arg) => inlineCode(arg)).join(', ')}`);
+    markdown.appendMarkdown('\n\n*This list can include implicit PHP arguments; it is not a Twig call signature.*');
   }
   const link = referenceLink(entry);
-  if (link !== undefined) { markdown.appendMarkdown(`\n\n[Official reference](${link})`); }
+  if (link !== undefined) { markdown.appendMarkdown(`\n\n$(book) [Official reference](${link})`); }
   return markdown;
 }
 

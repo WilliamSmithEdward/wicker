@@ -8,6 +8,7 @@ import { basename, enginePathOf } from './paths.js';
 import { LineIndex, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
 import { fetchValuesOf, frontendIndex, generatedAliasPath, readDocumentText, readSourceText, resolveSpecifier, routeAction, routeConsumers, scanOf, stimulusMemberName, stimulusSourceOf } from './frontendProject.js';
+import { escapeMarkdown, fileLink, fileLinkList, hoverMarkdown, iconForLabel, inlineCode } from './hoverFormat.js';
 import { OutletQueries } from './outletQueries.js';
 import { StimulusControllerQueries } from './stimulusControllerQueries.js';
 import type { FrontendTarget as Target, FrontendCandidate as Candidate, FrontendQuery as Query, StimulusDocSection } from './frontendQueries.js';
@@ -78,26 +79,65 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     if (!query || token?.isCancellationRequested) { return undefined; }
     const candidates = query.candidates.filter((candidate) => candidate.name === query.name);
     if (!candidates.length && !query.routes?.length && !query.documentation) { return undefined; }
-    const content = new vscode.MarkdownString();
-    content.appendText(query.routes?.map((route) => `${route.methods} ${route.path}\n${route.name}\n${route.controller}`).join('\n\n') ??
-      candidates.map((candidate) => `${candidate.label}\n${candidate.projectPath}`).join('\n\n'));
-    const explanation = query.documentation ?? candidates.find((candidate) => candidate.documentation)?.documentation;
-    const docSection = query.docSection ?? candidates.find((candidate) => candidate.docSection)?.docSection;
-    if (explanation) { content.appendMarkdown(`${content.value ? '\n\n' : ''}${stimulusDocumentation(explanation, docSection).value}`); }
+
+    const session = this.sessions.sessionFor(document);
+    const content = hoverMarkdown();
+
     if (query.routes?.length) {
-      const session = this.sessions.sessionFor(document);
       if (session === undefined) { return undefined; }
+      const sections: string[] = [];
       for (const route of query.routes) {
+        const lines: string[] = [
+          `$(globe) **${escapeMarkdown(route.methods)}** ${inlineCode(route.path)}`,
+          `${inlineCode(route.name)} · ${inlineCode(route.controller)}`,
+        ];
         const action = routeAction(this.sessions, session, route)?.action;
-        if (action?.fields.length) { content.appendText(`\n\nJSON fields: ${action.fields.map((field) => field.name).join(', ')}`); }
-        if (action?.templates.length) { content.appendText(`\n\nRenders: ${action.templates.join(', ')}`); }
+        const details: string[] = [];
         if (route.parameters.length) {
-          content.appendText(`\n\nParameters: ${route.parameters.map((parameter) => `{${parameter.name}}`
-            + (parameter.required ? '' : ` = ${parameter.default ?? ''}`)
-            + (parameter.requirement === undefined ? '' : ` (${parameter.requirement})`)).join(', ')}`);
+          const params = route.parameters.map((parameter) =>
+            inlineCode(`{${parameter.name}}`
+              + (parameter.required ? '' : ` = ${parameter.default ?? ''}`)
+              + (parameter.requirement === undefined ? '' : ` (${parameter.requirement})`)),
+          ).join(', ');
+          details.push(`**Parameters:** ${params}`);
+        }
+        if (action?.fields.length) {
+          details.push(`**JSON fields:** ${action.fields.map((field) => inlineCode(field.name)).join(', ')}`);
+        }
+        if (action?.templates.length) {
+          details.push(`**Renders:** ${action.templates.map((tpl) => inlineCode(tpl)).join(', ')}`);
+        }
+        if (details.length) {
+          lines.push('---', details.join('\n\n'));
         }
         const consumers = [...new Set(routeConsumers(this.sessions, session, route).map((use) => use.projectPath))];
-        if (consumers.length) { content.appendText(`\n\nUsed in:\n${consumers.join('\n')}\n\nUse Find All References to open consumers.`); }
+        if (consumers.length) {
+          lines.push('---', `**Used in:**\n${fileLinkList(session, consumers)}\n\n*Use Find All References to open consumers.*`);
+        }
+        sections.push(lines.join('\n\n'));
+      }
+      content.appendMarkdown(sections.join('\n\n---\n\n'));
+    } else if (candidates.length && !query.markdown) {
+      const blocks = candidates.map((candidate) => {
+        const icon = iconForLabel(candidate.label);
+        const pathLine = candidate.projectPath
+          ? (session ? fileLink(session, candidate.projectPath) : inlineCode(candidate.projectPath))
+          : '';
+        return pathLine
+          ? `${icon} **${escapeMarkdown(candidate.label)}**\n\n${pathLine}`
+          : `${icon} **${escapeMarkdown(candidate.label)}**`;
+      });
+      content.appendMarkdown(blocks.join('\n\n'));
+    }
+
+    const explanation = query.documentation ?? candidates.find((candidate) => candidate.documentation)?.documentation;
+    const docSection = query.docSection ?? candidates.find((candidate) => candidate.docSection)?.docSection;
+    if (explanation) {
+      const formatted = stimulusDocumentation(explanation, docSection, query.markdown === true);
+      if (content.value) {
+        content.appendMarkdown(`\n\n---\n\n${formatted.value}`);
+      } else {
+        content.appendMarkdown(formatted.value);
       }
     }
     return new vscode.Hover(content, rangeOf(document, query.range));
@@ -610,13 +650,18 @@ function memberDocSection(kind: 'target' | 'value' | 'class' | 'outlet'): Stimul
   return kind === 'target' ? 'targets' : kind === 'value' ? 'values' : kind === 'class' ? 'css-classes' : 'outlets';
 }
 
-function stimulusDocumentation(text: string, section?: StimulusDocSection): vscode.MarkdownString {
-  const content = new vscode.MarkdownString(); content.appendText(text);
-  // appendText escapes source names safely, but turns spaces into nonbreaking
-  // spaces. Let explanatory paragraphs wrap in a narrow hover or suggest panel.
-  content.value = content.value.replaceAll('&nbsp;', ' ');
+function stimulusDocumentation(text: string, section?: StimulusDocSection, preformattedMarkdown = false): vscode.MarkdownString {
+  const content = hoverMarkdown();
+  if (preformattedMarkdown) {
+    content.appendMarkdown(text);
+  } else {
+    content.appendText(text);
+    // appendText escapes source names safely, but turns spaces into nonbreaking
+    // spaces. Let explanatory paragraphs wrap in a narrow hover or suggest panel.
+    content.value = content.value.replaceAll('&nbsp;', ' ');
+  }
   const link = section ? STIMULUS_DOC_LINKS[section] : undefined;
-  if (link) { content.appendMarkdown(`\n\n[${link[0]}](${link[1]})`); }
+  if (link) { content.appendMarkdown(`\n\n$(book) [${link[0]}](${link[1]})`); }
   return content;
 }
 

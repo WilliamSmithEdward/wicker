@@ -20,6 +20,9 @@ import { describeImportMap, missingImportDiagnostics } from './importDiagnostics
 import { stimulusMemberDiagnostics, unusedStimulusMemberDiagnostics } from './stimulusDiagnostics.js';
 import { ImportExtensionActionProvider } from './importActions.js';
 import { StimulusMemberActionProvider, connectOutlet } from './stimulusActions.js';
+import { StimulusCodeLensProvider } from './stimulusCodeLens.js';
+import { UnusedStimulusActionProvider } from './stimulusUnusedActions.js';
+import { WickerInlayHintsProvider } from './inlayHints.js';
 import { LiveComponentProvider, liveComponentDiagnostics } from './liveComponents.js';
 import { ConsoleMemory } from './consoleMemory.js';
 import { describeTimings } from './consoleTimings.js';
@@ -38,7 +41,8 @@ import { TwigCallableProvider, twigCallableDiagnostics } from './twigCallables.j
 import { TwigBlockProvider, twigBlockDiagnostics } from './twigBlocks.js';
 import { TwigComponentProvider } from './twigComponents.js';
 import { FrontendProvider } from './frontendProvider.js';
-import { goToRoute, goToTemplate } from './pickers.js';
+import { fileLink, hoverMarkdown, inlineCode } from './hoverFormat.js';
+import { goToComponent, goToRoute, goToStimulusController, goToTemplate } from './pickers.js';
 
 const TWIG_SELECTOR: vscode.DocumentFilter[] = [
   { language: 'twig' },
@@ -82,6 +86,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     templateNames.refresh(editors);
   };
   const renderedBy = new RenderedByProvider(sessions);
+  const stimulusCodeLens = new StimulusCodeLensProvider(sessions);
+  const inlayHints = new WickerInlayHintsProvider(sessions);
   const sidebar = new WickerSidebar(sessions, context.workspaceState);
   const output = vscode.window.createOutputChannel('Wicker');
   const diagnostics = vscode.languages.createDiagnosticCollection('wicker');
@@ -89,7 +95,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
 
   context.subscriptions.push(
     { dispose: () => { state.disposed = true; } },
-    sessions, output, diagnostics, renderedBy, sidebar,
+    sessions, output, diagnostics, renderedBy, stimulusCodeLens, inlayHints, sidebar,
     semanticTokens, stimulusMembers, templateNames,
   );
 
@@ -122,7 +128,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     }
   };
 
-  registerProviders(context, sessions, renderedBy, semanticTokens);
+  registerProviders(context, sessions, renderedBy, stimulusCodeLens, inlayHints, semanticTokens);
   registerCommands(context, sessions, output, state, refreshAllDiagnostics);
   registerEventListeners(context, sessions, output, diagnostics, semanticTokens, templateNames, state, refreshDiagnostics, refreshAllDiagnostics, repaint);
 
@@ -154,6 +160,8 @@ function registerProviders(
   context: vscode.ExtensionContext,
   sessions: SessionManager,
   renderedBy: RenderedByProvider,
+  stimulusCodeLens: StimulusCodeLensProvider,
+  inlayHints: WickerInlayHintsProvider,
   semanticTokens: TemplateSemanticTokensProvider,
 ): void {
   const twigVariables = new TwigVariableProvider(sessions);
@@ -179,6 +187,8 @@ function registerProviders(
     vscode.languages.registerHoverProvider(FRONTEND_AND_PHP, frontend),
     vscode.languages.registerReferenceProvider(FRONTEND_AND_PHP, frontend),
     vscode.languages.registerCodeLensProvider(TWIG_SELECTOR, renderedBy),
+    vscode.languages.registerCodeLensProvider(SCRIPT_SELECTOR, stimulusCodeLens),
+    vscode.languages.registerInlayHintsProvider(SELECTOR, inlayHints),
     vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, twigVariables),
     vscode.languages.registerHoverProvider(TWIG_SELECTOR, twigVariables),
     vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, twigCallables, '|'),
@@ -247,6 +257,7 @@ function registerProviders(
     vscode.languages.registerCodeActionsProvider(SELECTOR, new CreateTemplateActionProvider(sessions), CreateTemplateActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(TWIG_SELECTOR, new StimulusMemberActionProvider(sessions), StimulusMemberActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new ImportExtensionActionProvider(sessions), ImportExtensionActionProvider.metadata),
+    vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new UnusedStimulusActionProvider(sessions), UnusedStimulusActionProvider.metadata),
   );
 }
 
@@ -271,6 +282,8 @@ function registerCommands(
     }),
     vscode.commands.registerCommand('wicker.goToRoute', () => goToRoute(sessions)),
     vscode.commands.registerCommand('wicker.goToTemplate', () => goToTemplate(sessions)),
+    vscode.commands.registerCommand('wicker.goToStimulusController', () => goToStimulusController(sessions)),
+    vscode.commands.registerCommand('wicker.goToComponent', () => goToComponent(sessions)),
     vscode.commands.registerCommand('wicker.showProjectInfo', (node?: SidebarNode) => showProjectInfo(sessions, output, node)),
     vscode.commands.registerCommand('wicker.connectOutlet', (uri: vscode.Uri, offset: number, name: string, peer?: string) =>
       connectOutlet(sessions, uri, offset, name, peer)),
@@ -372,7 +385,7 @@ function registerEventListeners(
   const manifest = context.extension.packageJSON as { contributes: { configuration: { properties: Record<string, unknown> } } };
   const allSettings = Object.keys(manifest.contributes.configuration.properties);
   const isPresentationSetting = (key: string): boolean =>
-    key === 'wicker.enable' || key.startsWith('wicker.diagnostics.') || key.startsWith('wicker.codeLens.');
+    key === 'wicker.enable' || key.startsWith('wicker.diagnostics.') || key.startsWith('wicker.codeLens.') || key.startsWith('wicker.inlayHints.');
   const presentationSettings = allSettings.filter(isPresentationSetting);
   const indexingSettings = allSettings.filter((key) => !key.startsWith('wicker.sidebar.') && !isPresentationSetting(key));
 
@@ -477,34 +490,32 @@ function hoverContent(
   session: ProjectSession,
   reference: DocumentTemplateReference,
 ): vscode.MarkdownString {
-  const markdown = new vscode.MarkdownString();
-  markdown.isTrusted = false;
-
+  const markdown = hoverMarkdown();
   const kind = describeKind(reference);
 
   const template = session.lookup(reference.templateName);
   if (template === undefined) {
-    markdown.appendMarkdown(`**Template not found**\n\n`);
-    markdown.appendMarkdown(`\`${reference.templateName}\` from ${articleFor(kind)} ${kind}.\n\n`);
+    markdown.appendMarkdown(`$(warning) **Template not found**\n\n`);
+    markdown.appendMarkdown(`${inlineCode(reference.templateName)} from ${articleFor(kind)} ${kind}.\n\n`);
 
     const parsed = parseTemplateName(reference.templateName);
     if (!parsed.ok) {
       markdown.appendMarkdown(`${parsed.problem.message}\n`);
     } else if (parsed.value.namespace !== null) {
       markdown.appendMarkdown(
-        `The \`@${parsed.value.namespace}\` namespace is not registered in this project.\n`,
+        `The ${inlineCode(`@${parsed.value.namespace}`)} namespace is not registered in this project.\n`,
       );
     }
     return markdown;
   }
 
-  markdown.appendMarkdown(`**${template.name}**\n\n`);
-  markdown.appendMarkdown(`\`${template.projectPath}\`\n\n`);
-  markdown.appendMarkdown(`Referenced by ${articleFor(kind)} ${kind}.`);
+  markdown.appendMarkdown(`$(file-code) **${template.name}**\n\n`);
+  markdown.appendMarkdown(`${fileLink(session, template.projectPath)}\n\n`);
+  markdown.appendMarkdown(`---\n\nReferenced by ${articleFor(kind)} ${kind}.`);
 
   if (reference.contextKeys.length > 0) {
-    const keys = reference.contextKeys.map((key) => `\`${key}\``).join(', ');
-    markdown.appendMarkdown(`\n\nPasses ${keys}`);
+    const keys = reference.contextKeys.map((key) => inlineCode(key)).join(', ');
+    markdown.appendMarkdown(`\n\n**Passes:** ${keys}`);
     if (reference.contextIsDynamic) {
       markdown.appendMarkdown(', and more that are not statically known');
     }
@@ -516,7 +527,7 @@ function hoverContent(
   const shadowed = session.index.candidatesFor(template.name).filter((entry) => entry.shadowed);
   if (shadowed.length > 0) {
     markdown.appendMarkdown(
-      `\n\nOverrides ${shadowed.map((entry) => `\`${entry.projectPath}\``).join(', ')}.`,
+      `\n\n**Overrides:** ${shadowed.map((entry) => fileLink(session, entry.projectPath)).join(', ')}.`,
     );
   }
 

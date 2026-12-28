@@ -15,6 +15,8 @@ export type FrontendCandidate = FrontendTarget & {
   name: string;
   kind: vscode.CompletionItemKind;
   documentation?: string;
+  /** True when `documentation` is pre-formatted, safely escaped Markdown. */
+  markdown?: boolean;
   docSection?: StimulusDocSection;
   insertText?: string | vscode.SnippetString;
 };
@@ -28,6 +30,8 @@ export type FrontendQuery = {
   /** Explicit reference locations (template bindings and in-controller uses) for Find All References. */
   references?: FrontendTarget[];
   documentation?: string;
+  /** True when `documentation` is pre-formatted, safely escaped Markdown. */
+  markdown?: boolean;
   docSection?: StimulusDocSection;
   outlet?: OutletConnection;
   declarations?: FrontendTarget[];

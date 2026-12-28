@@ -2,10 +2,11 @@ import * as vscode from 'vscode';
 
 import type { OffsetRange } from '@wicker/core';
 
-import { compareRoutePaths, routeAction } from './frontendProject.js';
+import { compareRoutePaths, routeAction, stimulusControllers, templatesBinding } from './frontendProject.js';
 import { basename } from './paths.js';
 import { rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
+import { counted } from './text.js';
 
 /** Where choosing a row goes: a file, and the text in it to select when there is one. */
 interface Destination {
@@ -16,6 +17,8 @@ interface Destination {
 
 export interface RoutePick extends vscode.QuickPickItem, Destination { readonly range: OffsetRange }
 export interface TemplatePick extends vscode.QuickPickItem, Destination {}
+export interface StimulusControllerPick extends vscode.QuickPickItem, Destination {}
+export interface ComponentPick extends vscode.QuickPickItem, Destination {}
 
 /**
  * Every route whose action is in the workspace, sorted by path.
@@ -58,6 +61,39 @@ export function templatePicks(sessions: SessionManager): TemplatePick[] {
     }));
 }
 
+/** Every Stimulus controller owned by the workspace, with its mount count. */
+export function stimulusControllerPicks(sessions: SessionManager): StimulusControllerPick[] {
+  const projects = sessions.all();
+  return projects.flatMap((session) => stimulusControllers(sessions, session).map((controller) => {
+    const mounts = templatesBinding(sessions, session, controller.name).length;
+    return {
+      label: controller.name,
+      description: `${controller.projectPath}${whose(projects, session)}`,
+      detail: mounts > 0 ? `Mounted in ${counted(mounts, 'template')}` : 'No indexed template mount',
+      session,
+      projectPath: controller.projectPath,
+    };
+  }));
+}
+
+/** Every registered Twig Component whose template is in the workspace. */
+export function componentPicks(sessions: SessionManager): ComponentPick[] {
+  const projects = sessions.all();
+  return projects.flatMap((session) => [...session.components.components]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .flatMap((component) => {
+      const template = session.lookup(component.template);
+      if (template === undefined || !sessions.owns(session, template.projectPath)) { return []; }
+      return [{
+        label: `<twig:${component.name}>`,
+        description: `${template.projectPath}${whose(projects, session)}`,
+        ...(component.className === undefined ? {} : { detail: component.className }),
+        session,
+        projectPath: template.projectPath,
+      }];
+    }));
+}
+
 /** Asks for a route and opens its action, with the method name selected. */
 export async function goToRoute(sessions: SessionManager): Promise<void> {
   const picks = routePicks(sessions);
@@ -83,6 +119,32 @@ export async function goToTemplate(sessions: SessionManager): Promise<void> {
     return;
   }
   const pick = await vscode.window.showQuickPick(picks, { placeHolder: 'Template name', matchOnDescription: true });
+  if (pick !== undefined) { await open(pick); }
+}
+
+/** Asks for a Stimulus controller by identifier and opens its source file. */
+export async function goToStimulusController(sessions: SessionManager): Promise<void> {
+  const picks = stimulusControllerPicks(sessions);
+  if (picks.length === 0) {
+    void vscode.window.showInformationMessage('Wicker found no Stimulus controllers in this workspace.');
+    return;
+  }
+  const pick = await vscode.window.showQuickPick(picks, {
+    placeHolder: 'Stimulus controller identifier', matchOnDescription: true, matchOnDetail: true,
+  });
+  if (pick !== undefined) { await open(pick); }
+}
+
+/** Asks for a Twig Component by name and opens its template. */
+export async function goToComponent(sessions: SessionManager): Promise<void> {
+  const picks = componentPicks(sessions);
+  if (picks.length === 0) {
+    void vscode.window.showInformationMessage('Wicker found no Twig Components in this workspace.');
+    return;
+  }
+  const pick = await vscode.window.showQuickPick(picks, {
+    placeHolder: 'Twig Component name', matchOnDescription: true, matchOnDetail: true,
+  });
   if (pick !== undefined) { await open(pick); }
 }
 

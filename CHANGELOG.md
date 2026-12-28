@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.1
+
+### Added
+
+- **Rich, syntax-colored hovers with clickable file links:** Upgraded Stimulus
+  controller, Twig binding, Symfony route, and Twig template hovers with VS Code
+  theme icons, syntax-highlighted TypeScript/HTML/Twig code blocks, horizontal
+  dividers, and clickable project file links.
+- **Stimulus Controller CodeLens (`Mounted in N templates`):** Shows how many
+  Twig templates mount a Stimulus controller above its class declaration, clicking
+  opens the template or a quick picker of mount sites (controlled by
+  `wicker.codeLens.enabled`).
+- **Quick Fix to remove unused Stimulus declarations:** Offers a one-click
+  `Remove unused declaration` Quick Fix on `unused-stimulus-member` and
+  `unused-stimulus-member-in-controller` diagnostics.
+- **Inlay Hints for routes and Stimulus default events:** Shows resolved route
+  paths beside `path()`, `url()`, `redirectToRoute()`, and `generateUrl()`, and
+  implied default DOM events (such as `click→` or `submit→`) on `data-action`
+  attributes (toggleable via `wicker.inlayHints.enabled`).
+- **Quick Pickers for Stimulus controllers and Twig Components:** Added
+  `Wicker: Go to Stimulus Controller...` (`wicker.goToStimulusController`) and
+  `Wicker: Go to Twig Component...` (`wicker.goToComponent`) to the Command Palette.
+
 ## 1.1.0
 
 ### Added

@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { ProjectTreeProvider, type SidebarNode } from '../sidebar.js';
 import { completionItems, definitionsAt, fixture, memorySessions, replace, tooltipOf, until } from './support.js';
 import { sidebarIcon } from '../sidebarIcons.js';
-import { routePicks } from '../pickers.js';
+import { routePicks, stimulusControllerPicks } from '../pickers.js';
 
 const JS = 'assets/controllers/wicker_test_controller.js';
 const PEER = 'assets/controllers/wicker_peer_controller.ts';
@@ -1184,7 +1184,7 @@ class WickerFrontendTestController {
     assert.deepEqual([...(await parameters(`{{ path('wicker_test_show', {id: 1, § }) }}`)).keys()], ['page']);
     assert.deepEqual([...(await parameters(`{{ path('wicker_test_show', {id: it§em.id}) }}`)).keys()], []);
     // Hover on the route lists its placeholders; on a key, what the key fills.
-    assert.match(await hoverText(`{{ path('wicker_test_s§how') }}`), /Parameters: \{id\} \(d\+\), \{page\} = 1/);
+    assert.match(await hoverText(`{{ path('wicker_test_s§how') }}`), /\*\*Parameters:\*\* `\{id\} \(d\+\)`, `\{page\} = 1`/);
     assert.match(await hoverText(`{{ path('wicker_test_show', {i§d: 1}) }}`), /Fills \{id\} in \/_wicker-test\/items\/\{id\}\/\{page\}, which must match d\+/);
     assert.match(await hoverText(`{{ path('wicker_test_show', {so§rt: 1}) }}`), /appended to the URL as a query string/);
 
@@ -1220,7 +1220,7 @@ class WickerFrontendTestController {
       assert.deepEqual([...(await detailsAt(`public function go() { return $this->generateUrl('wicker_test_show', ['id' => 1, '§']); }`, 'Route parameter')).keys()], ['page']);
       assert.deepEqual([...(await detailsAt(`public function go() { return $this->generateUrl('wicker_test_show', ['id' => §]); }`, 'Route parameter')).keys()], []);
       assert.match(await hoverTextOf(php, inClass(`public function go() { return $this->redirectToRoute('wicker_test_s§how'); }`)),
-        /Parameters: \{id\} \(d\+\), \{page\} = 1/);
+        /\*\*Parameters:\*\* `\{id\} \(d\+\)`, `\{page\} = 1`/);
       assert.match(await hoverTextOf(php, inClass(`public function go() { return $this->redirectToRoute('wicker_test_show', ['i§d' => 1]); }`)), /Fills \{id\}/);
 
       const codes = (): unknown[] => vscode.languages.getDiagnostics(php.uri).map((entry) => entry.code)
@@ -1768,7 +1768,7 @@ export default class WickerTestController extends Controller {
     // 5. Action method, this.dispatch(), event.params, controller class header, and outlet receiver generated members.
     await replace(js, richJs);
     const actionHover = await hoverTextOf(js, richJs.replace('async refresh(event)', 'async ref§resh(event)'));
-    assert.match(actionHover, /Stimulus action · wicker-test#refresh/);
+    assert.match(actionHover, /\*\*Stimulus action\*\* · `wicker-test#refresh\(\)`/);
     assert.match(actionHover, /wicker_frontend_test\.html\.twig/);
 
     const dispatchPos = await at(js, richJs.replace("'saved'", "'sa§ved'"));
@@ -1787,7 +1787,7 @@ export default class WickerTestController extends Controller {
     assert.ok(paramCompletions.some((item) => item.label === 'itemId'));
 
     const classHeaderHover = await hoverTextOf(js, richJs.replace('WickerTestController', 'WickerTest§Controller'));
-    assert.match(classHeaderHover, /Stimulus controller · wicker-test/);
+    assert.match(classHeaderHover, /\*\*Stimulus controller\*\* · `wicker-test`/);
     assert.match(classHeaderHover, /wicker_frontend_test\.html\.twig/);
 
     const outletValuePos = await at(js, richJs.replace('this.wickerPeerOutlet.totalValue', 'this.wickerPeerOutlet.total§Value'));
@@ -1827,6 +1827,76 @@ export default class extends Controller {
       'this.outputTarget.textContent = `${this.urlValue}:${this.itemCountValue}:${this.deadTargetTarget.textContent}:${this.hasLoadingClass}:${this.hasWickerPeerOutlet}`;',
     ));
     await eventually(() => unusedInCtrl().length === 0);
+  });
+
+  test('provides formatted hovers, Stimulus CodeLens, unused-member Quick Fix, Inlay Hints, and controller pickers', async () => {
+    const js = await vscode.workspace.openTextDocument(fixture(JS));
+    const twig = await vscode.workspace.openTextDocument(fixture(TWIG));
+
+    const ctrl = [
+      "import { Controller } from '@hotwired/stimulus';",
+      'export default class extends Controller {',
+      "  static targets = ['output', 'unusedTarget'];",
+      '  static values = { url: String };',
+      '  refresh() { this.outputTarget.textContent = this.urlValue; }',
+      '}',
+    ].join('\n');
+    await replace(js, ctrl);
+    await replace(twig, [
+      '<div data-controller="wicker-test" data-wicker-test-url-value="{{ path(\'wicker_test_json\') }}">',
+      '  <button data-action="wicker-test#refresh">Go</button>',
+      '  <span data-wicker-test-target="output"></span>',
+      '</div>',
+    ].join('\n'));
+
+    // 1. Formatted hover with theme icon, fenced code block, and clickable file link
+    const targetPos = js.positionAt(ctrl.indexOf('output') + 2);
+    const hovers = await vscode.commands.executeCommand<vscode.Hover[]>('vscode.executeHoverProvider', js.uri, targetPos);
+    const hoverMd = hovers.flatMap((h) => h.contents.map((c) => typeof c === 'string' ? c : c.value)).join('\n');
+    assert.match(hoverMd, /\$\(target\)/);
+    assert.match(hoverMd, /```ts/);
+    assert.match(hoverMd, /```html/);
+    assert.match(hoverMd, /file:\/\//);
+
+    // 2. Stimulus Controller CodeLens shows mount count
+    const lenses = await vscode.commands.executeCommand<vscode.CodeLens[]>('vscode.executeCodeLensProvider', js.uri);
+    assert.ok(lenses.some((lens) => lens.command?.title === 'Mounted in 1 template'));
+
+    // 3. Unused Stimulus declaration Quick Fix removes the unused entry cleanly
+    const unusedDiag = (): vscode.Diagnostic | undefined =>
+      vscode.languages.getDiagnostics(js.uri).find((d) =>
+        (d.code === 'unused-stimulus-member' || d.code === 'unused-stimulus-member-in-controller')
+        && js.getText(d.range) === 'unusedTarget');
+    await eventually(() => unusedDiag() !== undefined);
+    const diag = unusedDiag()!;
+    const actions = await vscode.commands.executeCommand<vscode.CodeAction[]>(
+      'vscode.executeCodeActionProvider', js.uri, diag.range, vscode.CodeActionKind.QuickFix.value,
+    );
+    const removeAction = actions.find((a) => a.title.includes('Remove unused declaration'));
+    assert.ok(removeAction?.edit);
+    await vscode.workspace.applyEdit(removeAction.edit);
+    assert.ok(!js.getText().includes('unusedTarget'));
+
+    // 4. Inlay Hints show resolved route path and implied default DOM event
+    const fullTwigRange = new vscode.Range(0, 0, twig.lineCount, 0);
+    const hints = await vscode.commands.executeCommand<vscode.InlayHint[]>(
+      'vscode.executeInlayHintProvider', twig.uri, fullTwigRange,
+    );
+    const labels = hints.map((h) => typeof h.label === 'string' ? h.label : h.label.map((p) => p.value).join(''));
+    assert.ok(labels.some((l) => l.includes('/_wicker-test/api')));
+    assert.ok(labels.some((l) => l === 'click→'));
+
+    // 5. Stimulus controller quick picker lists owned controller with mount count
+    const sessions = memorySessions();
+    try {
+      await sessions.initialize();
+      const picks = stimulusControllerPicks(sessions);
+      const hit = picks.find((p) => p.label === 'wicker-test');
+      assert.ok(hit);
+      assert.match(hit.detail ?? '', /Mounted in 1 template/);
+    } finally {
+      sessions.dispose();
+    }
   });
 });
 

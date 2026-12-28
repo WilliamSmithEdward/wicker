@@ -17,6 +17,7 @@ import {
   type StimulusValue,
 } from '@wicker/core';
 import { frontendIndex, stimulusMemberName, stimulusSourceOf } from './frontendProject.js';
+import { codeBlock, escapeMarkdown, fileLinkList, inlineCode } from './hoverFormat.js';
 import type { FrontendCandidate, FrontendQuery, FrontendTarget, StimulusDocSection } from './frontendQueries.js';
 import type { ProjectSession, SessionManager } from './session.js';
 
@@ -267,7 +268,7 @@ export class StimulusControllerQueries {
       targets,
       references,
       declarations,
-      ...(documentation ? { documentation, docSection } : {}),
+      ...(documentation ? { documentation, markdown: true, docSection } : {}),
     };
   }
 
@@ -336,7 +337,7 @@ export class StimulusControllerQueries {
     }));
     const files = uniqueFiles(bindings);
     const events = [...new Set(bindings.map((entry) => entry.event ?? entry.defaultEvent).filter((e): e is string => !!e))];
-    const eventNote = events.length ? `Triggered by: ${events.join(', ')}.\n\n` : '';
+    const eventNote = events.length ? `**Events:** ${events.map((e) => inlineCode(e)).join(', ')}\n\n` : '';
     return {
       name,
       range,
@@ -344,7 +345,8 @@ export class StimulusControllerQueries {
       targets,
       references: targets,
       declarations: [{ projectPath: controller.projectPath, range, label: `${controller.name}#${name}` }],
-      documentation: `Stimulus action · ${controller.name}#${name}()\n\n${eventNote}Bound in:\n${files.join('\n')}\n\nUse Find All References to open every template binding.`,
+      documentation: `$(symbol-event) **Stimulus action** · ${inlineCode(`${controller.name}#${name}()`)}\n\n---\n\n${eventNote}**Bound in:**\n${fileLinkList(session, files)}\n\n*Use Find All References to open every template binding.*`,
+      markdown: true,
       docSection: 'actions',
     };
   }
@@ -360,13 +362,14 @@ export class StimulusControllerQueries {
     }));
     const files = uniqueFiles(listeners);
     const summary = composed
-      ? `Dispatches custom event "${composed}" from ${controller.name}.\n\n`
-        + `Templates listen with data-action="${composed}@window->other#handle" (or without @window on ancestor elements).`
+      ? `$(symbol-event) **Stimulus event** · ${inlineCode(composed)}\n\n`
+        + `Dispatched from ${inlineCode(controller.name)}.\n\n`
+        + codeBlock('html', `data-action="${composed}@window->other#handle"`)
         + (files.length
-          ? `\n\nListened in:\n${files.join('\n')}\n\nUse Find All References to open listeners.`
-          : '\n\nNo template listener for this event was found in the project.')
-      : `Dispatches custom event "${dispatch.name}" with a custom prefix option.\n\n`
-        + 'Because a custom prefix is passed, the composed event name is determined at runtime.';
+          ? `\n\n---\n\n**Listened in:**\n${fileLinkList(session, files)}\n\n*Use Find All References to open listeners.*`
+          : '\n\n*No template listener for this event was found in the project.*')
+      : `$(symbol-event) **Stimulus event** · ${inlineCode(dispatch.name)}\n\n`
+        + 'Dispatched with a custom `prefix` option; the composed event name is determined at runtime.';
     return {
       name: dispatch.name,
       range: dispatch.range,
@@ -375,6 +378,7 @@ export class StimulusControllerQueries {
       references: targets,
       declarations: [{ projectPath: controller.projectPath, range: dispatch.range, label: `Dispatched in ${controller.name}` }],
       documentation: summary,
+      markdown: true,
       docSection: 'actions',
     };
   }
@@ -404,9 +408,9 @@ export class StimulusControllerQueries {
     }));
     const files = uniqueFiles(matched);
     const documentation = matched.length > 0
-      ? `Stimulus action parameter · event.params.${name}\n\n`
-        + `HTML attribute: data-${controller.name}-${stimulusHtmlName(name)}-param\n\n`
-        + `Bound in:\n${files.join('\n')}\n\nUse Find All References to open bindings.`
+      ? `$(symbol-parameter) **Stimulus action parameter** · ${inlineCode(`event.params.${name}`)}\n\n`
+        + codeBlock('html', `data-${controller.name}-${stimulusHtmlName(name)}-param="..."`)
+        + `\n\n---\n\n**Bound in:**\n${fileLinkList(session, files)}\n\n*Use Find All References to open bindings.*`
       : undefined;
     return {
       name,
@@ -414,7 +418,7 @@ export class StimulusControllerQueries {
       candidates,
       targets,
       references: targets,
-      ...(documentation ? { documentation, docSection: 'actions' as const } : {}),
+      ...(documentation ? { documentation, markdown: true, docSection: 'actions' as const } : {}),
     };
   }
 
@@ -524,8 +528,8 @@ export class StimulusControllerQueries {
     }));
     const files = uniqueFiles(mounts);
     const mountSummary = files.length
-      ? `Mounted in:\n${files.join('\n')}\n\nUse Find All References to open mounts.`
-      : 'No template mount found in the project yet.';
+      ? `---\n\n**Mounted in:**\n${fileLinkList(session, files)}\n\n*Use Find All References to open mounts.*`
+      : '*No template mount found in the project yet.*';
     return {
       name: controller.name,
       range,
@@ -533,10 +537,11 @@ export class StimulusControllerQueries {
       targets,
       references: targets,
       declarations: [{ projectPath: controller.projectPath, range, label: `Stimulus controller · ${controller.name}` }],
-      documentation: `Stimulus controller · ${controller.name}\n\n`
-        + `HTML: data-controller="${controller.name}"\n`
-        + `Twig: stimulus_controller('${controller.name}')\n\n`
+      documentation: `$(symbol-class) **Stimulus controller** · ${inlineCode(controller.name)}\n\n`
+        + codeBlock('html', `data-controller="${controller.name}"`) + '\n\n'
+        + codeBlock('twig', `{{ stimulus_controller('${controller.name}') }}`) + '\n\n'
         + mountSummary,
+      markdown: true,
       docSection: 'controllers',
     };
   }
@@ -616,34 +621,35 @@ function describeMemberDeclaration(session: ProjectSession, sessions: SessionMan
 
   if (kind === 'target') {
     const props = stimulusTargetProperties(name).map((p) => `this.${p}`);
-    lines.push(`Stimulus target · ${controller.name}`);
-    lines.push(`Properties: ${props.join(', ')}\nCallbacks: ${name}TargetConnected(element), ${name}TargetDisconnected(element)`);
-    lines.push(`HTML: data-${controller.name}-target="${name}"\nTwig: stimulus_target('${controller.name}', '${name}')`);
+    lines.push(`$(target) **Stimulus target** ${inlineCode(name)} · ${inlineCode(controller.name)}`);
+    lines.push(codeBlock('ts', `${props.join('\n')}\n// Callbacks: ${name}TargetConnected(element), ${name}TargetDisconnected(element)`));
+    lines.push(codeBlock('html', `data-${controller.name}-target="${name}"`) + '\n\n' + codeBlock('twig', `{{ stimulus_target('${controller.name}', '${name}') }}`));
   } else if (kind === 'value') {
     const props = stimulusValueProperties(name).map((p) => `this.${p}`);
     const val = declared as StimulusValue | undefined;
     const shape = val?.type !== undefined || val?.defaultText !== undefined
       ? `${val.type ?? 'Untyped'}${val.defaultText === undefined ? '' : `, default ${val.defaultText}`}`
       : undefined;
-    lines.push(`Stimulus value · ${controller.name}${shape ? ` (${shape})` : ''}`);
-    lines.push(`Properties: ${props.join(', ')}\nCallback: ${name}ValueChanged(value, previousValue)`);
-    lines.push(`HTML: data-${controller.name}-${htmlName}-value="..."\nTwig: stimulus_controller('${controller.name}', { ${name}: ... })`);
+    lines.push(`$(symbol-variable) **Stimulus value** ${inlineCode(name)} · ${inlineCode(controller.name)}${shape ? ` *(${escapeMarkdown(shape)})*` : ''}`);
+    lines.push(codeBlock('ts', `${props.join('\n')}\n// Callback: ${name}ValueChanged(value, previousValue)`));
+    lines.push(codeBlock('html', `data-${controller.name}-${htmlName}-value="..."`) + '\n\n' + codeBlock('twig', `{{ stimulus_controller('${controller.name}', { ${name}: ... }) }}`));
     const routes = frontendIndex(sessions, session).routesForValue(
       controller.projectPath, name, session.frontend.routes, session.frontend.controllers);
     if (routes.length) {
-      lines.push(`Bound routes: ${routes.map((r) => `${r.name} (${r.path})`).join(', ')}`);
+      lines.push(`**Bound routes:** ${routes.map((r) => `${inlineCode(r.name)} (${inlineCode(r.path)})`).join(', ')}`);
     }
   } else {
     const props = stimulusClassProperties(name).map((p) => `this.${p}`);
-    lines.push(`Stimulus CSS class · ${controller.name}`);
-    lines.push(`"${name}" is a logical class slot, not a literal CSS class name. The template supplies the actual CSS class(es).`);
-    lines.push(`Properties: ${props.join(', ')}`);
-    lines.push(`HTML: data-${controller.name}-${htmlName}-class="..."\nTwig: stimulus_controller('${controller.name}', {}, { '${name}': '...' })`);
+    lines.push(`$(symbol-color) **Stimulus CSS class** ${inlineCode(name)} · ${inlineCode(controller.name)}`);
+    lines.push(`${inlineCode(name)} is a logical class slot, not a literal CSS class name. The template supplies the actual CSS class(es).`);
+    lines.push(codeBlock('ts', props.join('\n')));
+    lines.push(codeBlock('html', `data-${controller.name}-${htmlName}-class="..."`) + '\n\n' + codeBlock('twig', `{{ stimulus_controller('${controller.name}', {}, { '${name}': '...' }) }}`));
   }
 
+  lines.push('---');
   lines.push(files.length
-    ? `Bound in:\n${files.join('\n')}\n\nUse Ctrl+Click or Find All References to open bindings.`
-    : `No page binds this ${kind} yet.`);
+    ? `**Bound in:**\n${fileLinkList(session, files)}\n\n*Use Ctrl+Click or Find All References to open bindings.*`
+    : `*No page binds this ${kind} yet.*`);
   return lines.join('\n\n');
 }
 

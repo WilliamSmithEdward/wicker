@@ -2,7 +2,7 @@
   "name": "wicker",
   "displayName": "Wicker: Symfony & Twig Tooling",
   "description": "Symfony and Twig navigation, variables, filters, functions and components.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -377,7 +377,12 @@
         "wicker.codeLens.enabled": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Show what points at a Twig template above its first line: the controller actions that render it, and how many templates extend it. These are the connections the file cannot state about itself; what it extends is on its own first line and already navigates."
+          "markdownDescription": "Show what points at a Twig template or Stimulus controller above its first line: the controller actions that render a template, how many templates extend it, and how many templates mount a Stimulus controller."
+        },
+        "wicker.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show subtle inline hints for resolved Symfony route paths beside `path()`, `url()`, `redirectToRoute()`, and `generateUrl()`, and implied default DOM events (such as `click→` or `submit→`) on `data-action` attributes."
         },
         "wicker.console.enabled": {
           "type": "boolean",
@@ -455,6 +460,16 @@
         "enablement": "config.wicker.enable"
       },
       {
+        "command": "wicker.goToStimulusController",
+        "title": "Wicker: Go to Stimulus Controller...",
+        "enablement": "config.wicker.enable"
+      },
+      {
+        "command": "wicker.goToComponent",
+        "title": "Wicker: Go to Twig Component...",
+        "enablement": "config.wicker.enable"
+      },
+      {
         "command": "wicker.openToSide",
         "title": "Open to the Side",
         "enablement": "config.wicker.enable"
@@ -496,7 +511,7 @@
     "vsix": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {
-    "@wicker/core": "1.1.0"
+    "@wicker/core": "1.1.1"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

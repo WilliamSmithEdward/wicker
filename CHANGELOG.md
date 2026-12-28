@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.2
+
+### Fixed
+
+- **Exclude compiled files under top-level `public/` from Stimulus references and indexing:**
+  Expanded ignored output paths to exclude top-level `public/**` (such as `public/dist/`,
+  `public/js/`, `public/assets/`, and `public/build/`) from source scanning and Stimulus
+  Find All References, while preserving authored subdirectories such as `templates/public/`
+  and `assets/controllers/public/`.
+- Added `**/public/assets/**` and `**/public/build/**` to `files.watcherExclude` defaults
+  alongside `**/var/**` to avoid file-watcher churn on compiled assets.
+
+### Changed
+
+- **Unified hover formatting across all remaining providers:** Upgraded Twig variable,
+  Twig Component, Twig block, Twig filter/function, UX Live Component, and Stimulus
+  outlet hovers to use shared theme icons, inline code spans and syntax-highlighted
+  blocks, horizontal dividers, and clickable project file links.
+
 ## 1.1.1
 
 ### Added

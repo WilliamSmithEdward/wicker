@@ -808,9 +808,11 @@ class WickerFrontendTestController {
 
   test('reports imports the browser could not resolve, and only those', async () => {
     const original = js.getText();
+    const importDiags = (): vscode.Diagnostic[] => vscode.languages.getDiagnostics(js.uri)
+      .filter((entry) => typeof entry.code === 'string' && entry.code.includes('import'));
     const messages = async (): Promise<string[]> => {
-      await eventually(() => vscode.languages.getDiagnostics(js.uri).length > 0);
-      return vscode.languages.getDiagnostics(js.uri).map((entry) => entry.message);
+      await eventually(() => importDiags().length > 0);
+      return importDiags().map((entry) => entry.message);
     };
     try {
       await replace(js, [
@@ -964,12 +966,12 @@ class WickerFrontendTestController {
     await eventually(() => problems(page).length === 0 && problems(js).length === 0);
 
     // A target no page fills throws when the controller reads it, so it is
-    // greyed where it is declared rather than squiggled where it is used.
+    // faded with a blue squiggle (Information + Unnecessary) where declared.
     await replace(js, jsSource.replace("['output']", "['output', 'orphan']"));
     await eventually(() => problems(js).length === 1);
     const unused = problems(js)[0]!;
     assert.match(unused.message, /No page binds the target "orphan"\. Reading it throws/);
-    assert.equal(unused.severity, vscode.DiagnosticSeverity.Hint);
+    assert.equal(unused.severity, vscode.DiagnosticSeverity.Information);
     assert.deepEqual(unused.tags, [vscode.DiagnosticTag.Unnecessary]);
     assert.equal(js.getText(unused.range), 'orphan');
 
@@ -1793,6 +1795,38 @@ export default class WickerTestController extends Controller {
     assert.ok(outletValueCompletions.some((item) => item.label === 'totalValue' && item.detail?.startsWith('Stimulus outlet value')));
     const outletValueDefs = await definitions(js, outletValuePos);
     assert.ok(outletValueDefs.some((link) => link.targetUri.toString() === peer.uri.toString() && peer.getText(link.targetSelectionRange) === 'total'));
+
+    // 6. Unused declarations in the controller (targets, values, classes, outlets) show faded blue squiggles.
+    const unusedCtrl = `import { Controller } from '@hotwired/stimulus';
+export default class extends Controller {
+  static targets = ['output', 'deadTarget'];
+  static values = { url: String, itemCount: Number };
+  static classes = ['loading'];
+  static outlets = ['wicker-peer'];
+  async refresh() {
+    this.outputTarget.textContent = this.urlValue;
+  }
+}`;
+    await replace(page, `<div {{ stimulus_controller('wicker-test', {url: path('wicker_test_json'), itemCount: 2}, {loading: 'opacity-50'}) }}
+  data-wicker-test-wicker-peer-outlet="#peer">
+  <output data-wicker-test-target="output"></output>
+  <span data-wicker-test-target="deadTarget"></span>
+</div>`);
+    await replace(js, unusedCtrl);
+    const unusedInCtrl = (): vscode.Diagnostic[] => vscode.languages.getDiagnostics(js.uri)
+      .filter((d) => d.code === 'unused-stimulus-member-in-controller');
+    await eventually(() => unusedInCtrl().length === 4);
+    for (const d of unusedInCtrl()) {
+      assert.equal(d.severity, vscode.DiagnosticSeverity.Information);
+      assert.deepEqual(d.tags, [vscode.DiagnosticTag.Unnecessary]);
+    }
+    assert.deepEqual(unusedInCtrl().map((d) => js.getText(d.range)).sort(), ['deadTarget', 'itemCount', 'loading', 'wicker-peer']);
+    // Reading them via generated properties or callbacks clears the unused diagnostics.
+    await replace(js, unusedCtrl.replace(
+      'this.outputTarget.textContent = this.urlValue;',
+      'this.outputTarget.textContent = `${this.urlValue}:${this.itemCountValue}:${this.deadTargetTarget.textContent}:${this.hasLoadingClass}:${this.hasWickerPeerOutlet}`;',
+    ));
+    await eventually(() => unusedInCtrl().length === 0);
   });
 });
 

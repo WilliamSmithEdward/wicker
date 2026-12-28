@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 
-import { controllerForReference, resolveOutletReference, stimulusHtmlName, stimulusOutletStem, stimulusSource,
+import { controllerForReference, outletUseRanges, resolveOutletReference, stimulusHtmlName, stimulusMemberUseRanges, stimulusOutletStem, stimulusSource,
   type FrontendReference, type StimulusController, type StimulusMember, type StimulusSource } from '@wicker/core';
 
 import { frontendIndex, readDocumentText, scanOf, stimulusMemberName } from './frontendProject.js';
@@ -91,21 +91,24 @@ export function stimulusMemberDiagnostics(sessions: SessionManager, session: Pro
 }
 
 /**
- * Reports a target, class or outlet no page fills.
+ * Reports unused Stimulus declarations in a controller:
  *
- * Reading one throws where a page has not provided it, and a declaration
- * nothing fills is usually a rename the markup did not follow. Values are
- * left out: a value declares its own default and a page that sets none is
- * the ordinary case. Actions are left out too, since a method is callable
- * from the controller itself.
+ * 1. A `static targets`, `classes` or `outlets` entry no page binds (for a
+ *    controller mounted somewhere in the project), since reading it throws
+ *    where nothing provides it.
+ * 2. A `static targets`, `values`, `classes` or `outlets` entry that the
+ *    controller never reads through any generated `this.*` property or
+ *    handles through a connected/disconnected/changed callback (when the
+ *    controller does not use Stimulus's dynamic `this.targets` / `this.classes`
+ *    / `this.outlets` / `this.data` API).
  *
- * Only for a controller some page does bind. One nothing mounts may be
- * mounted by markup this cannot see, and reporting every member of it would
- * be a wall of hints about a file that is merely new.
+ * Rendered faded (`DiagnosticTag.Unnecessary`) with a blue squiggle by default
+ * (`DiagnosticSeverity.Information`). Suspended for controllers extending a
+ * custom base class, whose inherited uses cannot be read here.
  */
 export function unusedStimulusMemberDiagnostics(sessions: SessionManager, session: ProjectSession,
   document: vscode.TextDocument): vscode.Diagnostic[] {
-  const severity = severityFromSettings('unusedStimulusMember', 'hint');
+  const severity = severityFromSettings('unusedStimulusMember', 'information');
   const path = session.relativePathOf(enginePathOf(document.uri));
   const controller = path === undefined ? undefined : session.frontend.controllers.find((entry) => entry.projectPath === path);
   if (severity === undefined || controller === undefined || !sessions.owns(session, controller.projectPath)) { return []; }
@@ -114,30 +117,61 @@ export function unusedStimulusMemberDiagnostics(sessions: SessionManager, sessio
   if (source === undefined) { return []; }
   const declared = stimulusSource(source);
   if (declared.bodyRange === undefined || declared.superClass !== STIMULUS_BASE) { return []; }
-  const bound = boundMembers(sessions, session);
-  if (!bound.has(controller.name)) { return []; }
 
-  const result: vscode.Diagnostic[] = [];
+  const bound = boundMembers(sessions, session);
+  const mounted = bound.has(controller.name);
   const controllerBindings = bound.get(controller.name);
-  for (const kind of ['target', 'class', 'outlet'] as const) {
+  const result: vscode.Diagnostic[] = [];
+  const reportedRanges = new Set<number>();
+
+  if (mounted) {
+    for (const kind of ['target', 'class', 'outlet'] as const) {
+      for (const member of membersOf(declared, kind)) {
+        if (
+          controllerBindings?.has(`${kind}\u0000${member.name}`) === true ||
+          controllerBindings?.has(`${kind}\u0000${stimulusHtmlName(member.name)}`) === true ||
+          controllerBindings?.has(`${kind}\u0000${stimulusHtmlName(member.name).replaceAll('_', '-')}`) === true
+        ) { continue; }
+        const guarded = hasGuardAccess(declared, kind, member.name);
+        const message = guarded
+          ? `No page binds the ${NOUNS[kind]} "${member.name}".`
+          : `No page binds the ${NOUNS[kind]} "${member.name}". Reading it throws where nothing provides it.`;
+        const diagnostic = new vscode.Diagnostic(rangeOf(document, member.range), message, severity);
+        diagnostic.source = 'wicker';
+        diagnostic.code = 'unused-stimulus-member';
+        diagnostic.tags = [vscode.DiagnosticTag.Unnecessary];
+        result.push(diagnostic);
+        reportedRanges.add(member.range.start);
+      }
+    }
+  }
+
+  for (const kind of ['target', 'value', 'class', 'outlet'] as const) {
+    if (hasDynamicApiAccess(declared, kind)) { continue; }
     for (const member of membersOf(declared, kind)) {
-      if (
-        controllerBindings?.has(`${kind}\u0000${member.name}`) === true ||
-        controllerBindings?.has(`${kind}\u0000${stimulusHtmlName(member.name)}`) === true ||
-        controllerBindings?.has(`${kind}\u0000${stimulusHtmlName(member.name).replaceAll('_', '-')}`) === true
-      ) { continue; }
-      const guarded = hasGuardAccess(declared, kind, member.name);
-      const message = guarded
-        ? `No page binds the ${NOUNS[kind]} "${member.name}".`
-        : `No page binds the ${NOUNS[kind]} "${member.name}". Reading it throws where nothing provides it.`;
-      const diagnostic = new vscode.Diagnostic(rangeOf(document, member.range), message, severity);
+      if (reportedRanges.has(member.range.start)) { continue; }
+      const uses = kind === 'outlet'
+        ? outletUseRanges(declared, member.name)
+        : stimulusMemberUseRanges(declared, kind, member.name);
+      if (uses.length > 0) { continue; }
+      const staticName = kind === 'target' ? 'targets' : kind === 'value' ? 'values' : kind === 'class' ? 'classes' : 'outlets';
+      const diagnostic = new vscode.Diagnostic(
+        rangeOf(document, member.range),
+        `The ${NOUNS[kind]} "${member.name}" is declared in static ${staticName} but never used in this controller.`,
+        severity,
+      );
       diagnostic.source = 'wicker';
-      diagnostic.code = 'unused-stimulus-member';
+      diagnostic.code = 'unused-stimulus-member-in-controller';
       diagnostic.tags = [vscode.DiagnosticTag.Unnecessary];
       result.push(diagnostic);
     }
   }
   return sessions.sessionFor(document) === session ? result : [];
+}
+
+function hasDynamicApiAccess(source: StimulusSource, kind: 'target' | 'value' | 'class' | 'outlet'): boolean {
+  const api = kind === 'target' ? 'targets' : kind === 'class' ? 'classes' : kind === 'outlet' ? 'outlets' : 'data';
+  return source.accesses.some((access) => access.receiver === undefined && (access.name === api || access.name === 'data'));
 }
 
 function hasGuardAccess(source: StimulusSource, kind: 'target' | 'class' | 'outlet', name: string): boolean {

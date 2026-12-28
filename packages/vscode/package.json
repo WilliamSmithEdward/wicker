@@ -351,8 +351,8 @@
             "hint",
             "off"
           ],
-          "default": "hint",
-          "markdownDescription": "How to report a `static targets`, `classes` or `outlets` entry no page binds, which throws when the controller reads it. Values are not reported, since a value declares its own default. Only for a controller some page does bind, and not for one built on a base class of the project's own."
+          "default": "information",
+          "markdownDescription": "How to report unused Stimulus declarations: a `static targets`, `classes` or `outlets` entry no page binds (which throws when read), or a `static targets`, `values`, `classes` or `outlets` entry never read or handled in the controller itself. Shown faded with a blue squiggle by default (`information`). Suspended for a controller built on a base class of the project's own."
         },
         "wicker.sidebar.colors": {
           "type": "boolean",

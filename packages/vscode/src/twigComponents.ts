@@ -5,6 +5,7 @@ import { anonymousComponentProps, classToProjectPaths, componentClassSource, com
 
 import type { ProjectSession, SessionManager } from './session.js';
 import { readDocumentText, readSourceText } from './frontendProject.js';
+import { fileLink, hoverMarkdown, inlineCode } from './hoverFormat.js';
 import { rangeInSource, rangeOf } from './ranges.js';
 
 interface Source { readonly uri: vscode.Uri; readonly text: string; readonly path: string }
@@ -75,10 +76,9 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
     const { session, reference, component, version, source } = found;
     const prop = source?.props.find((entry) => entry.name === reference.prop);
     if (!this.current(document, version, session, component) || (reference.kind === 'prop' && !prop)) { return undefined; }
-    const content = prop && source ? propDocumentation(prop, source.path) : documentation(component);
+    const content = prop && source ? propDocumentation(prop, source.path, session) : documentation(component, session);
     if (reference.kind === 'name' && source && source.props.length > 0) {
-      content.appendMarkdown('\n\nProps found in source: ');
-      content.appendText(source.props.map((entry) => entry.name).join(', '));
+      content.appendMarkdown(`\n\n**Props found in source:** ${source.props.map((entry) => inlineCode(entry.name)).join(', ')}`);
     }
     return new vscode.Hover(content, rangeOf(document, reference.range));
   }
@@ -143,26 +143,23 @@ function location(document: vscode.TextDocument, reference: ComponentReference, 
     targetRange: target, targetSelectionRange: target };
 }
 
-function documentation(component: TwigComponent): vscode.MarkdownString {
-  const content = new vscode.MarkdownString();
-  content.isTrusted = false;
-  content.appendMarkdown('**Twig component**\n\n');
-  content.appendText(component.name);
-  content.appendMarkdown('\n\n');
-  content.appendText(component.className ? `Class: ${component.className}` : 'Anonymous component');
-  content.appendMarkdown('\n\n');
-  content.appendText(`Template: ${component.template}`);
-  if (component.live) { content.appendMarkdown('\n\nLive Component'); }
-  content.appendMarkdown('\n\nRegistered by Symfony. Use Go to Definition to open its source.');
+function documentation(component: TwigComponent, session?: ProjectSession): vscode.MarkdownString {
+  const content = hoverMarkdown();
+  const badge = component.live ? ' · *Live Component*' : '';
+  content.appendMarkdown(`$(symbol-class) **Twig component** · ${inlineCode(component.name)}${badge}\n\n---\n\n`);
+  content.appendMarkdown(component.className ? `**Class:** ${inlineCode(component.className)}\n\n` : '*Anonymous component*\n\n');
+  const templateEntry = session?.lookup(component.template);
+  const templateLink = session && templateEntry
+    ? fileLink(session, templateEntry.projectPath, component.template)
+    : inlineCode(component.template);
+  content.appendMarkdown(`**Template:** ${templateLink}\n\n*Registered by Symfony. Use Go to Definition to open its source.*`);
   return content;
 }
 
-function propDocumentation(prop: ComponentProp, path: string): vscode.MarkdownString {
-  const content = new vscode.MarkdownString();
-  content.isTrusted = false;
-  content.appendMarkdown('**Component prop**\n\n');
-  content.appendText(`${prop.name}: ${prop.kind === 'props' ? 'Twig props declaration' : prop.kind}`);
-  content.appendMarkdown('\n\n');
-  content.appendText(path);
+function propDocumentation(prop: ComponentProp, path: string, session?: ProjectSession): vscode.MarkdownString {
+  const content = hoverMarkdown();
+  const kind = prop.kind === 'props' ? 'Twig props declaration' : prop.kind;
+  content.appendMarkdown(`$(symbol-property) **Component prop** · ${inlineCode(prop.name)} *(${kind})*\n\n---\n\n`);
+  content.appendMarkdown(session ? fileLink(session, path) : inlineCode(path));
   return content;
 }

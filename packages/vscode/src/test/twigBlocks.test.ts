@@ -52,16 +52,16 @@ suite('Twig blocks', () => {
       assert.ok(links[0]!.targetUri.path.endsWith('/templates/base.html.twig'));
       assert.equal(layout.getText(links[0]!.targetSelectionRange), 'title');
     }
-    assert.match(await hoverText(child, at(child, 'title')), /Overrides \{% block title %\} in base\.html\.twig\./);
+    assert.match(await hoverText(child, at(child, 'title')), /Overrides `\{% block title %\}` in \[`base\.html\.twig`\]\(/);
     // A block no ancestor defines is said so on hover, in the same words as the diagnostic.
-    assert.match(await hoverText(child, at(child, 'bdy')), /No ancestor of this template defines a block named "bdy"/);
+    assert.match(await hoverText(child, at(child, 'bdy')), /No ancestor of this template defines a block named `bdy`/);
 
     // From the layout, the block is found in every template overriding it.
     const references = await vscode.commands.executeCommand<vscode.Location[]>(
       'vscode.executeReferenceProvider', layout.uri, at(layout, 'body', 'block body'));
     assert.ok(references.some((location) => location.uri.path.endsWith('/templates/task/index.html.twig')),
       `expected the override in task/index.html.twig, got ${references.map((location) => location.uri.path).join(', ')}`);
-    assert.match(await hoverText(layout, at(layout, 'body', 'block body')), /Overridden in [^.]*task\/index\.html\.twig/);
+    assert.match(await hoverText(layout, at(layout, 'body', 'block body')), /\*\*Overridden in:\*\* [^.]*task\/index\.html\.twig/);
   });
 
   test('completes the names the layout declares, and reports a block it never renders', async () => {
@@ -121,7 +121,7 @@ suite('Twig blocks', () => {
       await until(() => unknownBlocks(child).length === 0,
         'parent block() queries, self block() calls, and PHP renderBlock targets should not be flagged');
       assert.match(await hoverText(child, at(child, 'demo_title')),
-        /Provides optional \{% block demo_title %\}, queried via block\('demo_title'\) in an ancestor\./);
+        /Provides optional `\{% block demo_title %\}`, queried via `block\('demo_title'\)` in an ancestor\./);
 
       // A template declaring `{% form_theme ... _self %}` defines form widget blocks at top level.
       await replace(child, "{% extends 'base.html.twig' %}\n{% form_theme form _self %}\n{% block custom_widget %}{% endblock %}\n");

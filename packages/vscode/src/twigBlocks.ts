@@ -17,6 +17,7 @@ import {
 } from '@wicker/core';
 
 import { frontendIndex, readDocumentText } from './frontendProject.js';
+import { fileLink, hoverMarkdown, inlineCode } from './hoverFormat.js';
 import { enginePathOf } from './paths.js';
 import { LineIndex, rangeInSource, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
@@ -106,20 +107,23 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     const chain = ancestorsOf(this.sessions, at.session, at.root);
     const nearest = chain.definitions.find((entry) => entry.block.name === at.block.name);
     const below = this.below(at);
-    const content = new vscode.MarkdownString();
-    content.isTrusted = false;
+    const content = hoverMarkdown();
+    content.appendMarkdown(`$(symbol-namespace) **Twig block** · ${inlineCode(`{% block ${at.block.name} %}`)}\n\n---\n\n`);
     if (nearest) {
-      content.appendText(`Overrides {% block ${at.block.name} %} in ${nearest.template.name}.`);
+      content.appendMarkdown(`Overrides ${inlineCode(`{% block ${at.block.name} %}`)} in ${fileLink(at.session, nearest.template.projectPath, nearest.template.name)}.`);
     } else if (at.root.dynamic) {
-      content.appendText(`Extends a template named at runtime, so what {% block ${at.block.name} %} overrides cannot be known.`);
+      content.appendMarkdown(`Extends a template named at runtime, so what ${inlineCode(`{% block ${at.block.name} %}`)} overrides cannot be known.`);
     } else if (at.root.name !== undefined && chain.referenced.has(at.block.name)) {
-      content.appendText(`Provides optional {% block ${at.block.name} %}, queried via block('${at.block.name}') in an ancestor.`);
+      content.appendMarkdown(`Provides optional ${inlineCode(`{% block ${at.block.name} %}`)}, queried via ${inlineCode(`block('${at.block.name}')`)} in an ancestor.`);
     } else if (at.root.name !== undefined && chain.complete && !chain.hasDynamicBlockCall && !hasDynamicBlockCall(at.source)) {
-      content.appendText(`No ancestor of this template defines a block named "${at.block.name}", so Twig never renders it.`);
+      content.appendMarkdown(`No ancestor of this template defines a block named ${inlineCode(at.block.name)}, so Twig never renders it.`);
     } else {
-      content.appendText(`Defines {% block ${at.block.name} %}.`);
+      content.appendMarkdown(`Defines ${inlineCode(`{% block ${at.block.name} %}`)}.`);
     }
-    if (below.length > 0) { content.appendText(`\n\nOverridden in ${[...new Set(below.map((entry) => entry.template.name))].join(', ')}.`); }
+    if (below.length > 0) {
+      const uniqueBelow = [...new Map(below.map((entry) => [entry.template.name, entry.template])).values()];
+      content.appendMarkdown(`\n\n**Overridden in:** ${uniqueBelow.map((tpl) => fileLink(at.session, tpl.projectPath, tpl.name)).join(', ')}.`);
+    }
     return new vscode.Hover(content, at.origin);
   }
 

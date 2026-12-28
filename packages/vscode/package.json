@@ -45,7 +45,9 @@
   "contributes": {
     "configurationDefaults": {
       "files.watcherExclude": {
-        "**/var/**": true
+        "**/var/**": true,
+        "**/public/assets/**": true,
+        "**/public/build/**": true
       },
       "[twig]": {
         "editor.minimap.showRegionSectionHeaders": false

@@ -1897,6 +1897,23 @@ export default class extends Controller {
     } finally {
       sessions.dispose();
     }
+
+    // 6. Compiled output deployed under public/ is excluded from Stimulus references
+    const publicCompiled = fixture('public/dist/wicker_test_compiled.js');
+    await vscode.workspace.fs.writeFile(publicCompiled, Buffer.from(
+      'const html = `<span data-wicker-test-target="output"></span>`;\n', 'utf8',
+    ));
+    try {
+      await vscode.commands.executeCommand('wicker.reindex');
+      const outputPos = js.positionAt(js.getText().indexOf('output') + 2);
+      const refs = await vscode.commands.executeCommand<vscode.Location[]>(
+        'vscode.executeReferenceProvider', js.uri, outputPos,
+      );
+      assert.ok(!refs.some((loc) => loc.uri.fsPath.replace(/\\/g, '/').includes('/public/dist/')));
+    } finally {
+      await vscode.workspace.fs.delete(publicCompiled, { useTrash: false });
+      await vscode.commands.executeCommand('wicker.reindex');
+    }
   });
 });
 

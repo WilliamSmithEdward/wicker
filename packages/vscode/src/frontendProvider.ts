@@ -4,7 +4,7 @@ import { ACTION_OPTIONS, COMMON_EVENTS, EVENT_TARGETS, KEY_FILTERS,
   stimulusCallbackOwners, stimulusGeneratedMembers, stimulusHtmlName, stimulusIdentifier,
   type FrontendReference, type OffsetRange, type ResponseField, type StimulusMember, type StimulusValue,
   type SymfonyRoute } from '@wicker/core';
-import { basename, enginePathOf } from './paths.js';
+import { basename, enginePathOf, inIgnoredDirectory } from './paths.js';
 import { LineIndex, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
 import { fetchValuesOf, frontendIndex, generatedAliasPath, readDocumentText, readSourceText, resolveSpecifier, routeAction, routeConsumers, scanOf, stimulusMemberName, stimulusSourceOf } from './frontendProject.js';
@@ -46,7 +46,7 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
       for (const target of matches) {
         if (token?.isCancellationRequested) { return undefined; }
         const uri = session.uriOf(target.projectPath);
-        if (!this.sessions.owns(session, target.projectPath)) { continue; }
+        if (!this.sessions.owns(session, target.projectPath) || inIgnoredDirectory(target.projectPath)) { continue; }
         // File-level links (assets, stylesheets, Stimulus controllers, templates)
         // need only a stat check, avoiding openTextDocument() on binary or huge assets.
         if (target.range.start === 0 && target.range.end === 0) {
@@ -153,7 +153,7 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
       const lineCache = new Map<string, LineIndex | undefined>();
       for (const target of targets) {
         if (token?.isCancellationRequested) { return undefined; }
-        if (!this.sessions.owns(session, target.projectPath)) { continue; }
+        if (!this.sessions.owns(session, target.projectPath) || inIgnoredDirectory(target.projectPath)) { continue; }
         let lineIndex: LineIndex | undefined;
         if (lineCache.has(target.projectPath)) {
           lineIndex = lineCache.get(target.projectPath);

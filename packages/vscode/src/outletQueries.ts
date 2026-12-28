@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { outletAccessAt, outletUseRanges, resolveOutletReference, stimulusOutletProperties, stimulusOutletStem, stimulusSource,
+import { outletAccessAt, outletUseRanges, resolveOutletReference, stimulusGeneratedMembers, stimulusOutletProperties, stimulusOutletStem, stimulusSource,
   type FrontendReference, type StimulusController, type StimulusSource } from '@wicker/core';
 import type { ProjectSession, SessionManager } from './session.js';
 import { frontendIndex, readSourceText } from './frontendProject.js';
@@ -29,7 +29,7 @@ export class OutletQueries {
       candidates: onSelector ? [] : candidates,
       targets: [...(onSelector && declaration ? [declaration] : []), ...(target ? [{ projectPath: target.controller.projectPath,
         range: target.info.range, label: `Connected controller · ${ref.name}` }] : [])],
-      documentation: explanation, outlet: { controller: ref.controller, outlet: ref.name }, declarations: declaration ? [declaration] : [] };
+      documentation: explanation, docSection: 'outlets', outlet: { controller: ref.controller, outlet: ref.name }, declarations: declaration ? [declaration] : [] };
   }
 
   async javascript(session: ProjectSession, path: string, source: string, offset: number): Promise<FrontendQuery | undefined> {
@@ -43,26 +43,32 @@ export class OutletQueries {
       const candidates = this.controllers(session).map((target): FrontendCandidate => ({ ...target, range: { start: 0, end: 0 },
         label: `Stimulus outlet controller · ${target.name}`, kind: vscode.CompletionItemKind.Class,
         documentation: explainOutlet(controller.name, target.name) }));
-      return { name: access.name, range: access.range, candidates, ...(access.name ? { documentation: explainOutlet(controller.name, access.name) } : {}),
+      return { name: access.name, range: access.range, candidates, docSection: 'outlets', ...(access.name ? { documentation: explainOutlet(controller.name, access.name) } : {}),
         outlet: { controller: controller.name, outlet: access.name }, declarations: declaration(access.name) };
     }
     if (access.kind === 'method') {
       const target = await this.controllerSource(session, access.outlet!);
       if (!target) { return undefined; }
-      return { name: access.name, range: access.range, candidates: target.info.actions.map((method) => ({ ...method, projectPath: target.controller.projectPath,
-        label: `Stimulus outlet method · ${target.controller.name}`, kind: vscode.CompletionItemKind.Method,
-        documentation: `Calls ${method.name}() on the ${target.controller.name} controller selected by ${controller.name}'s outlet.` })) };
+      const methodCandidates: FrontendCandidate[] = target.info.actions.map((method) => ({ ...method, projectPath: target.controller.projectPath,
+        label: `Stimulus outlet method · ${target.controller.name}`, kind: vscode.CompletionItemKind.Method, docSection: 'outlets',
+        documentation: `Calls ${method.name}() on the ${target.controller.name} controller selected by ${controller.name}'s outlet.` }));
+      const memberCandidates: FrontendCandidate[] = stimulusGeneratedMembers(target.info).map((member) => ({
+        name: member.name, range: member.declaration.range, projectPath: target.controller.projectPath,
+        label: `Stimulus outlet ${member.kind} · ${target.controller.name}`, kind: vscode.CompletionItemKind.Property, docSection: 'outlets',
+        documentation: `Reads the ${member.kind} "${member.declaration.name}" on the ${target.controller.name} controller selected by ${controller.name}'s outlet.`,
+      }));
+      return { name: access.name, range: access.range, docSection: 'outlets', candidates: [...methodCandidates, ...memberCandidates] };
     }
     const candidates: FrontendCandidate[] = info.outlets.flatMap((outlet) => stimulusOutletProperties(outlet.name).map((property) => ({
-      name: property, range: outlet.range, projectPath: path, kind: vscode.CompletionItemKind.Property,
+      name: property, range: outlet.range, projectPath: path, kind: vscode.CompletionItemKind.Property, docSection: 'outlets',
       label: `Stimulus outlet · ${outlet.name}`, documentation: explainProperty(controller.name, outlet.name, property),
     })));
     const outlet = access.outlet ?? info.outlets.find((outlet) => stimulusOutletProperties(outlet.name).includes(access.name))?.name;
     if (access.kind === 'callback') {
       candidates.splice(0, candidates.length, ...declaration(outlet!).map((target) => ({ ...target, name: access.name,
-        kind: vscode.CompletionItemKind.Method, documentation: `${access.name}(outlet, element) runs when a matching ${outlet} controller ${access.name.endsWith('Disconnected') ? 'disconnects' : 'connects'}.\n\n${explainOutlet(controller.name, outlet!)}` })));
+        kind: vscode.CompletionItemKind.Method, docSection: 'outlets' as const, documentation: `${access.name}(outlet, element) runs when a matching ${outlet} controller ${access.name.endsWith('Disconnected') ? 'disconnects' : 'connects'}.\n\n${explainOutlet(controller.name, outlet!)}` })));
     }
-    return { name: access.name, range: access.range, candidates,
+    return { name: access.name, range: access.range, candidates, docSection: 'outlets',
       ...(outlet ? { outlet: { controller: controller.name, outlet }, declarations: declaration(outlet) } : {}) };
   }
 

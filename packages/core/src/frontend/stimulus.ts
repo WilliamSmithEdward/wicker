@@ -3,6 +3,11 @@ import { closingToken, javascriptTokens, stringRange, type JsToken } from './jav
 
 export interface StimulusMember { readonly name: string; readonly range: OffsetRange }
 export interface StimulusAccess extends StimulusMember { readonly receiver?: string }
+export type StimulusStaticKind = 'targets' | 'values' | 'classes' | 'outlets' | 'shouldLoad' | 'afterLoad';
+export interface StimulusStaticDeclaration {
+  readonly kind: StimulusStaticKind;
+  readonly range: OffsetRange;
+}
 export interface StimulusValue extends StimulusMember {
   /**
    * `String`, `Number`, `Boolean`, `Array` or `Object` as written.
@@ -27,6 +32,8 @@ export interface StimulusDispatch extends StimulusMember {
 }
 export interface StimulusSource {
   readonly range: OffsetRange;
+  /** The controller class identifier when named, falling back to `range` (`class`). */
+  readonly classNameRange?: OffsetRange;
   /**
    * The class body's braces, so an edit can add a member.
    *
@@ -50,6 +57,14 @@ export interface StimulusSource {
   readonly classes: readonly StimulusMember[];
   /** Events the controller emits through `this.dispatch(...)`. */
   readonly dispatches: readonly StimulusDispatch[];
+  /** Stimulus `static` declaration names (`targets`, `values`, `classes`, `outlets`, `shouldLoad`, `afterLoad`). */
+  readonly staticDeclarations: readonly StimulusStaticDeclaration[];
+  /** Lifecycle hooks (`initialize`, `connect`, `disconnect`). */
+  readonly lifecycleCallbacks: readonly StimulusMember[];
+  /** Action parameter reads (`event.params.<name>` or `params.<name>`). */
+  readonly paramAccesses: readonly StimulusMember[];
+  readonly targetsRange?: OffsetRange;
+  readonly classesRange?: OffsetRange;
   readonly valuesRange?: OffsetRange;
   readonly outletsRange?: OffsetRange;
   readonly outletCallbacks: readonly StimulusMember[];
@@ -60,7 +75,7 @@ export interface StimulusSource {
 export interface StimulusController { readonly name: string; readonly projectPath: string }
 
 /** The only types Stimulus converts a value attribute to. */
-const VALUE_TYPES: readonly string[] = ['String', 'Number', 'Boolean', 'Array', 'Object'];
+export const STIMULUS_VALUE_TYPES: readonly string[] = ['String', 'Number', 'Boolean', 'Array', 'Object'];
 
 export function stimulusIdentifier(relativePath: string): string | undefined {
   if (!/[-_]controller\.[jt]s$/.test(relativePath)) { return undefined; }
@@ -129,15 +144,23 @@ function findNamedClass(tokens: readonly JsToken[], name: string): number {
  * declarations and runtime registrations deliberately remain unknown. */
 export function stimulusSource(source: string): StimulusSource {
   const tokens = javascriptTokens(source);
-  const empty = { range: { start: 0, end: 0 }, actions: [], targets: [], values: [], outlets: [], classes: [], dispatches: [], outletCallbacks: [], memberCallbacks: [], accesses: [] };
+  const empty: StimulusSource = {
+    range: { start: 0, end: 0 }, actions: [], targets: [], values: [], outlets: [], classes: [],
+    dispatches: [], staticDeclarations: [], lifecycleCallbacks: [], paramAccesses: [],
+    outletCallbacks: [], memberCallbacks: [], accesses: [],
+  };
   const klass = findDefaultExportClass(tokens);
   if (klass < 0 || tokens[klass]?.text !== 'class') { return empty; }
   // Walk the class header, skipping TS generics like `extends Controller<Element & { ... }>`
   // so an object type inside `<...>` is never mistaken for the class body.
   let cursor = klass + 1;
   let superClass: string | undefined;
+  let classNameRange: OffsetRange | undefined;
   let headerAngleUnclosed = false;
-  if (tokens[cursor]?.kind === 'name' && !['extends', 'implements'].includes(tokens[cursor]!.text)) { cursor++; }
+  if (tokens[cursor]?.kind === 'name' && !['extends', 'implements'].includes(tokens[cursor]!.text)) {
+    classNameRange = { start: tokens[cursor]!.start, end: tokens[cursor]!.end };
+    cursor++;
+  }
   if (tokens[cursor]?.text === '<') {
     const next = skipAngleBrackets(tokens, cursor, tokens.length);
     if (next > cursor) { cursor = next; } else { headerAngleUnclosed = true; }
@@ -170,13 +193,19 @@ export function stimulusSource(source: string): StimulusSource {
   const actions: StimulusMember[] = [], targets: StimulusMember[] = [], values: StimulusValue[] = [];
   const outlets: StimulusMember[] = [], classes: StimulusMember[] = [], outletCallbacks: StimulusMember[] = [];
   const memberCallbacks: StimulusMember[] = [];
+  const staticDeclarations: StimulusStaticDeclaration[] = [];
+  const lifecycleCallbacks: StimulusMember[] = [];
   const staticBodies: OffsetRange[] = [];
+  let targetsRange: OffsetRange | undefined;
+  let classesRange: OffsetRange | undefined;
   let valuesRange: OffsetRange | undefined;
   let outletsRange: OffsetRange | undefined;
   const lifecycle = new Set(['constructor', 'initialize', 'connect', 'disconnect']);
   for (let i = open + 1; i < close; i++) {
     const t = tokens[i]!;
-    if (t.text === 'static' && ['targets', 'values', 'outlets', 'classes'].includes(tokens[i + 1]?.text ?? '')) {
+    if (t.text === 'static' && ['targets', 'values', 'outlets', 'classes', 'shouldLoad'].includes(tokens[i + 1]?.text ?? '')) {
+      const staticName = tokens[i + 1]!;
+      const kind = staticName.text as StimulusStaticKind;
       let eq = i + 2;
       // Optional TS field type annotation before `=`, e.g. `static targets: string[] = [...]`.
       if (tokens[eq]?.text === ':') {
@@ -190,9 +219,12 @@ export function stimulusSource(source: string): StimulusSource {
         }
       }
       if (tokens[eq]?.text === '=') {
-        const kind = tokens[i + 1]!.text;
+        staticDeclarations.push({ kind, range: { start: staticName.start, end: staticName.end } });
+        if (kind === 'shouldLoad') { continue; }
         const from = eq + 1, end = closingToken(tokens, from);
         if (end < 0) { continue; }
+        if (kind === 'targets' && tokens[from]?.text === '[') { targetsRange = { start: tokens[from].end, end: tokens[end]!.start }; }
+        if (kind === 'classes' && tokens[from]?.text === '[') { classesRange = { start: tokens[from].end, end: tokens[end]!.start }; }
         if (kind === 'values' && tokens[from]?.text === '{') { valuesRange = { start: tokens[from].end, end: tokens[end]!.start }; }
         if (kind === 'outlets' && tokens[from]?.text === '[') { outletsRange = { start: tokens[from].end, end: tokens[end]!.start }; }
         for (let j = from + 1; j < end; j++) {
@@ -257,6 +289,12 @@ export function stimulusSource(source: string): StimulusSource {
         }
         const instance = !modifiers.some((m) => ['#', 'private', 'protected', 'static', '=', 'function'].includes(m));
         const tokenRange = { start: t.start, end: t.end };
+        if (modifiers.includes('static') && (t.text === 'shouldLoad' || t.text === 'afterLoad')) {
+          staticDeclarations.push({ kind: t.text, range: tokenRange });
+        }
+        if (instance && ['initialize', 'connect', 'disconnect'].includes(t.text) && !modifiers.some((m) => ['get', 'set'].includes(m))) {
+          lifecycleCallbacks.push({ name: t.text, range: tokenRange });
+        }
         if (instance && /(?:OutletConnected|OutletDisconnected)$/.test(t.text)) { outletCallbacks.push({ name: t.text, range: tokenRange }); }
         if (instance && /(?:TargetConnected|TargetDisconnected|ValueChanged)$/.test(t.text)) {
           memberCallbacks.push({ name: t.text, range: tokenRange });
@@ -275,6 +313,7 @@ export function stimulusSource(source: string): StimulusSource {
   }
   const accesses: StimulusAccess[] = [];
   const dispatches: StimulusDispatch[] = [];
+  const paramAccesses: StimulusMember[] = [];
   let staticCursor = 0;
   for (let i = open + 1; i < close; i++) {
     const token = tokens[i]!;
@@ -303,6 +342,15 @@ export function stimulusSource(source: string): StimulusSource {
         if (end >= 0) { i = end; continue; }
       }
     }
+    if (token.text === 'params' && ['.', '?.'].includes(tokens[i + 1]?.text ?? '') &&
+      !(prevText === '.' && tokens[i - 2]?.text === 'this') &&
+      !(prevText === '?.' && tokens[i - 2]?.text === 'this')) {
+      const param = tokens[i + 2];
+      paramAccesses.push(param?.kind === 'name'
+        ? { name: param.text, range: { start: param.start, end: param.end } }
+        : { name: '', range: { start: tokens[i + 1]!.end, end: tokens[i + 1]!.end } });
+      continue;
+    }
     if (token.text !== 'this' || !['.', '?.'].includes(tokens[i + 1]?.text ?? '')) { continue; }
     const property = tokens[i + 2];
     accesses.push(property?.kind === 'name'
@@ -327,9 +375,19 @@ export function stimulusSource(source: string): StimulusSource {
     }
   }
   const klassToken = tokens[klass];
-  return { range: { start: klassToken.start, end: klassToken.end }, bodyRange: { start: tokens[open]!.start, end: tokens[close]!.end },
-    ...(superClass === undefined ? {} : { superClass }), actions, targets, values,
-    outlets, classes, dispatches, ...(valuesRange ? { valuesRange } : {}), ...(outletsRange ? { outletsRange } : {}), outletCallbacks, memberCallbacks, accesses };
+  return {
+    range: { start: klassToken.start, end: klassToken.end },
+    ...(classNameRange === undefined ? {} : { classNameRange }),
+    bodyRange: { start: tokens[open]!.start, end: tokens[close]!.end },
+    ...(superClass === undefined ? {} : { superClass }),
+    actions, targets, values, outlets, classes, dispatches,
+    staticDeclarations, lifecycleCallbacks, paramAccesses,
+    ...(targetsRange ? { targetsRange } : {}),
+    ...(classesRange ? { classesRange } : {}),
+    ...(valuesRange ? { valuesRange } : {}),
+    ...(outletsRange ? { outletsRange } : {}),
+    outletCallbacks, memberCallbacks, accesses,
+  };
 }
 
 /** Stimulus removes namespace separators when generating outlet accessors. */
@@ -344,12 +402,12 @@ export function stimulusOutletProperties(identifier: string): readonly string[] 
 }
 
 /** `output` becomes `this.outputTarget`, and the plural and presence forms. */
-function stimulusTargetProperties(name: string): readonly string[] {
+export function stimulusTargetProperties(name: string): readonly string[] {
   return [`${name}Target`, `${name}Targets`, `has${capitalize(name)}Target`];
 }
 
 /** `statusUrl` becomes `this.statusUrlValue` and `this.hasStatusUrlValue`. */
-function stimulusValueProperties(name: string): readonly string[] {
+export function stimulusValueProperties(name: string): readonly string[] {
   return [`${name}Value`, `has${capitalize(name)}Value`];
 }
 
@@ -429,7 +487,7 @@ function valueShape(source: string, tokens: readonly JsToken[], at: number,
   if (first.text !== '{') {
     // A name that is not one of the five constructors is a variable holding
     // one. Which it holds cannot be read here, so no type is claimed.
-    return VALUE_TYPES.includes(first.text) ? { type: first.text } : {};
+    return STIMULUS_VALUE_TYPES.includes(first.text) ? { type: first.text } : {};
   }
 
   const close = closingToken(tokens, at);
@@ -440,7 +498,7 @@ function valueShape(source: string, tokens: readonly JsToken[], at: number,
     if (key.kind !== 'name' || tokens[i + 1]?.text !== ':') { continue; }
     const value = tokens[i + 2];
     if (value === undefined) { break; }
-    if (key.text === 'type' && VALUE_TYPES.includes(value.text)) { shape.type = value.text; }
+    if (key.text === 'type' && STIMULUS_VALUE_TYPES.includes(value.text)) { shape.type = value.text; }
     if (key.text === 'default') {
       // A default may be an array or object literal, so the whole expression
       // is taken verbatim rather than just its first token.
@@ -491,4 +549,242 @@ export function stimulusCallbackOwners(source: StimulusSource): readonly Callbac
     }
     return [];
   });
+}
+
+/**
+ * Every in-controller reference to a declared target, value or class:
+ * generated `this.*` property accesses plus matching lifecycle callbacks
+ * (`xTargetConnected`, `xTargetDisconnected`, `xValueChanged`).
+ */
+export function stimulusMemberUseRanges(info: StimulusSource, kind: 'target' | 'value' | 'class',
+  name: string): readonly OffsetRange[] {
+  const properties = kind === 'target' ? stimulusTargetProperties(name)
+    : kind === 'value' ? stimulusValueProperties(name) : stimulusClassProperties(name);
+  const callbacks = kind === 'target' ? [`${name}TargetConnected`, `${name}TargetDisconnected`]
+    : kind === 'value' ? [`${name}ValueChanged`] : [];
+  return [
+    ...info.accesses.filter((member) => member.receiver === undefined && properties.includes(member.name)),
+    ...info.memberCallbacks.filter((member) => callbacks.includes(member.name)),
+  ].map((member) => member.range);
+}
+
+export type StimulusControllerContext =
+  | { readonly kind: 'static-keyword'; readonly name: string; readonly range: OffsetRange }
+  | { readonly kind: 'target-declaration'; readonly name: string; readonly range: OffsetRange }
+  | { readonly kind: 'class-declaration'; readonly name: string; readonly range: OffsetRange }
+  | { readonly kind: 'value-declaration'; readonly name: string; readonly range: OffsetRange }
+  | { readonly kind: 'value-type'; readonly valueName: string; readonly name: string; readonly range: OffsetRange }
+  | { readonly kind: 'value-option'; readonly valueName: string; readonly name: string; readonly range: OffsetRange }
+  | { readonly kind: 'lifecycle-callback'; readonly name: 'initialize' | 'connect' | 'disconnect'; readonly range: OffsetRange }
+  | { readonly kind: 'action-method'; readonly name: string; readonly range: OffsetRange }
+  | { readonly kind: 'dispatch'; readonly dispatch: StimulusDispatch }
+  | { readonly kind: 'action-param'; readonly name: string; readonly range: OffsetRange }
+  | { readonly kind: 'class-body-member'; readonly name: string; readonly range: OffsetRange }
+  | { readonly kind: 'controller-class'; readonly range: OffsetRange };
+
+/**
+ * Identifies the Stimulus-specific cursor context inside a controller file.
+ *
+ * Returns `undefined` inside ordinary expressions and method bodies (except
+ * `this.dispatch(...)` and `params.<name>`), so built-in JS/TS language
+ * features stay unaffected everywhere else.
+ */
+export function stimulusControllerContextAt(source: string, info: StimulusSource,
+  offset: number): StimulusControllerContext | undefined {
+  if (info.targetsRange && contains(info.targetsRange, offset)) {
+    const token = javascriptTokens(source, info.targetsRange.start, info.targetsRange.end)
+      .find((entry) => entry.kind === 'string' && contains(stringRange(entry), offset));
+    if (token) { return { kind: 'target-declaration', name: token.value ?? '', range: stringRange(token) }; }
+    return undefined;
+  }
+  if (info.classesRange && contains(info.classesRange, offset)) {
+    const token = javascriptTokens(source, info.classesRange.start, info.classesRange.end)
+      .find((entry) => entry.kind === 'string' && contains(stringRange(entry), offset));
+    if (token) { return { kind: 'class-declaration', name: token.value ?? '', range: stringRange(token) }; }
+    return undefined;
+  }
+  if (info.valuesRange && contains(info.valuesRange, offset)) {
+    return valuesContextAt(source, info.valuesRange, offset);
+  }
+  const staticDecl = info.staticDeclarations.find((decl) => contains(decl.range, offset));
+  if (staticDecl) { return { kind: 'static-keyword', name: staticDecl.kind, range: staticDecl.range }; }
+  const dispatch = info.dispatches.find((entry) => contains(entry.range, offset));
+  if (dispatch) { return { kind: 'dispatch', dispatch }; }
+  const param = info.paramAccesses.find((entry) => contains(entry.range, offset));
+  if (param) { return { kind: 'action-param', name: param.name, range: param.range }; }
+  const lifecycle = info.lifecycleCallbacks.find((entry) => contains(entry.range, offset));
+  if (lifecycle && (lifecycle.name === 'initialize' || lifecycle.name === 'connect' || lifecycle.name === 'disconnect')) {
+    return { kind: 'lifecycle-callback', name: lifecycle.name, range: lifecycle.range };
+  }
+  const action = info.actions.find((entry) => contains(entry.range, offset));
+  if (action) { return { kind: 'action-method', name: action.name, range: action.range }; }
+  const headerRange = info.classNameRange ?? info.range;
+  if (headerRange.end > headerRange.start && contains(headerRange, offset)) {
+    return { kind: 'controller-class', range: headerRange };
+  }
+  if (info.bodyRange && offset > info.bodyRange.start && offset < info.bodyRange.end) {
+    return classBodyMemberContextAt(source, info.bodyRange, offset);
+  }
+  return undefined;
+}
+
+/** Resolves key, type, or `{ type, default }` option positions inside `static values = { ... }`. */
+function valuesContextAt(source: string, range: OffsetRange, offset: number): StimulusControllerContext | undefined {
+  const tokens = javascriptTokens(source, range.start, range.end);
+  let i = 0;
+  while (i < tokens.length) {
+    if (tokens[i]!.text === ',') { i++; continue; }
+    const key = tokens[i]!;
+    if (!['name', 'string'].includes(key.kind)) {
+      if (['{', '[', '('].includes(key.text)) {
+        const close = closingToken(tokens, i);
+        if (close >= 0) { i = close + 1; continue; }
+      }
+      i++;
+      continue;
+    }
+    const keyRange = key.kind === 'string' ? stringRange(key) : { start: key.start, end: key.end };
+    const valueName = key.value ?? key.text;
+    if (contains(keyRange, offset)) {
+      return { kind: 'value-declaration', name: valueName, range: keyRange };
+    }
+    if (tokens[i + 1]?.text !== ':') { i++; continue; }
+    const colon = tokens[i + 1]!;
+    let entryEnd = tokens.length;
+    for (let k = i + 2; k < tokens.length; k++) {
+      if (tokens[k]!.text === ',') { entryEnd = k; break; }
+      if (['{', '[', '('].includes(tokens[k]!.text)) {
+        const close = closingToken(tokens, k);
+        if (close >= 0) { k = close; }
+      }
+    }
+    const valueStart = colon.end;
+    const valueEnd = entryEnd < tokens.length ? tokens[entryEnd]!.start : range.end;
+    if (offset >= valueStart && offset <= valueEnd) {
+      const first = tokens[i + 2];
+      if (first?.text === '{') {
+        const close = closingToken(tokens, i + 2);
+        const innerEnd = close >= 0 ? tokens[close]!.start : valueEnd;
+        if (offset >= first.end && offset <= innerEnd) {
+          return valueObjectContextAt(source, valueName, first.end, innerEnd, offset);
+        }
+        return undefined;
+      }
+      if (first?.kind === 'name' && contains({ start: first.start, end: first.end }, offset)) {
+        return { kind: 'value-type', valueName, name: first.text, range: { start: first.start, end: first.end } };
+      }
+      const prefix = source.slice(valueStart, offset);
+      const match = /^\s*([A-Za-z_$][\w$]*)?$/.exec(prefix);
+      if (match) {
+        const typed = match[1] ?? '';
+        return { kind: 'value-type', valueName, name: typed, range: { start: offset - typed.length, end: offset } };
+      }
+      return undefined;
+    }
+    i = entryEnd + 1;
+  }
+  // Empty slot at top level of `static values = { ... }` (before a colon).
+  const before = source.slice(range.start, offset);
+  const lastComma = before.lastIndexOf(',');
+  const segment = before.slice(lastComma + 1);
+  if (!segment.includes(':')) {
+    const match = /^\s*([A-Za-z_$][\w$]*)?$/.exec(segment);
+    if (match) {
+      const typed = match[1] ?? '';
+      return { kind: 'value-declaration', name: typed, range: { start: offset - typed.length, end: offset } };
+    }
+  }
+  return undefined;
+}
+
+/** Resolves `type` / `default` keys and `type: <Constructor>` inside `{ type: ..., default: ... }`. */
+function valueObjectContextAt(source: string, valueName: string, start: number, end: number,
+  offset: number): StimulusControllerContext | undefined {
+  const tokens = javascriptTokens(source, start, end);
+  let i = 0;
+  while (i < tokens.length) {
+    if (tokens[i]!.text === ',') { i++; continue; }
+    const key = tokens[i]!;
+    if (key.kind !== 'name') {
+      if (['{', '[', '('].includes(key.text)) {
+        const close = closingToken(tokens, i);
+        if (close >= 0) { i = close + 1; continue; }
+      }
+      i++;
+      continue;
+    }
+    if (contains({ start: key.start, end: key.end }, offset)) {
+      return { kind: 'value-option', valueName, name: key.text, range: { start: key.start, end: key.end } };
+    }
+    if (tokens[i + 1]?.text !== ':') { i++; continue; }
+    const colon = tokens[i + 1]!;
+    let entryEnd = tokens.length;
+    for (let k = i + 2; k < tokens.length; k++) {
+      if (tokens[k]!.text === ',') { entryEnd = k; break; }
+      if (['{', '[', '('].includes(tokens[k]!.text)) {
+        const close = closingToken(tokens, k);
+        if (close >= 0) { k = close; }
+      }
+    }
+    const valueEnd = entryEnd < tokens.length ? tokens[entryEnd]!.start : end;
+    if (key.text === 'type' && offset >= colon.end && offset <= valueEnd) {
+      const first = tokens[i + 2];
+      if (first?.kind === 'name' && contains({ start: first.start, end: first.end }, offset)) {
+        return { kind: 'value-type', valueName, name: first.text, range: { start: first.start, end: first.end } };
+      }
+      const match = /^\s*([A-Za-z_$][\w$]*)?$/.exec(source.slice(colon.end, offset));
+      if (match) {
+        const typed = match[1] ?? '';
+        return { kind: 'value-type', valueName, name: typed, range: { start: offset - typed.length, end: offset } };
+      }
+      return undefined;
+    }
+    i = entryEnd + 1;
+  }
+  const before = source.slice(start, offset);
+  const segment = before.slice(before.lastIndexOf(',') + 1);
+  if (!segment.includes(':')) {
+    const match = /^\s*([A-Za-z_$][\w$]*)?$/.exec(segment);
+    if (match) {
+      const typed = match[1] ?? '';
+      return { kind: 'value-option', valueName, name: typed, range: { start: offset - typed.length, end: offset } };
+    }
+  }
+  return undefined;
+}
+
+/** Resolves `static <keyword>` or a new method/callback name directly inside the class body. */
+function classBodyMemberContextAt(source: string, bodyRange: OffsetRange,
+  offset: number): StimulusControllerContext | undefined {
+  const tokens = javascriptTokens(source, bodyRange.start + 1, bodyRange.end);
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.start >= offset) { break; }
+    if (['{', '[', '('].includes(token.text)) {
+      const close = closingToken(tokens, i);
+      // Cursor sits inside a method body, initializer, or parameter list.
+      if (close < 0 || offset <= tokens[close]!.start) { return undefined; }
+      i = close;
+    }
+  }
+  const lineStart = source.lastIndexOf('\n', offset - 1) + 1;
+  const linePrefix = source.slice(lineStart, offset);
+  const staticMatch = /^\s*static\s+([A-Za-z_$][\w$]*)?$/.exec(linePrefix);
+  if (staticMatch) {
+    const typed = staticMatch[1] ?? '';
+    return { kind: 'static-keyword', name: typed, range: { start: offset - typed.length, end: offset } };
+  }
+  const memberMatch = /^\s*(?:async\s+)?([A-Za-z_$][\w$]*)$/.exec(linePrefix);
+  if (memberMatch) {
+    const typed = memberMatch[1]!;
+    if (['static', 'async', 'get', 'set', 'private', 'protected', 'public', 'readonly', 'declare', 'override'].includes(typed)) {
+      return undefined;
+    }
+    return { kind: 'class-body-member', name: typed, range: { start: offset - typed.length, end: offset } };
+  }
+  return undefined;
+}
+
+function contains(range: OffsetRange, offset: number): boolean {
+  return offset >= range.start && offset <= range.end;
 }

@@ -5,7 +5,7 @@ import { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttribute
 import { responseAccessAt } from './responseAccess.js';
 import { endpointActions, routeForUrl, routesFromDebug, type SymfonyRoute } from './routes.js';
 import { typescriptSourceForJavascript } from './sourceMaps.js';
-import { stimulusClassProperties, stimulusDeclarationRanges, stimulusGeneratedMembers, stimulusIdentifier, stimulusSource } from './stimulus.js';
+import { stimulusClassProperties, stimulusControllerContextAt, stimulusDeclarationRanges, stimulusGeneratedMembers, stimulusIdentifier, stimulusMemberUseRanges, stimulusSource } from './stimulus.js';
 
 const route: SymfonyRoute = { name: 'api_status', path: '/api/status', methods: 'GET', controller: 'App\\Controller\\StatusController::status', format: '', parameters: [] };
 
@@ -837,5 +837,63 @@ class RealController {
     // Unterminated block comments do not trigger O(N^2) backtracking in sourceMappingUrl.
     const mapped = await typescriptSourceForJavascript('a.js', '/*a'.repeat(10_000), () => Promise.resolve(undefined));
     expect(mapped).toBeUndefined();
+  });
+
+  it('extracts Stimulus controller static declarations, lifecycle hooks, action params, contexts and use ranges', () => {
+    const src = `export default class SearchController extends Controller {
+  static targets = ['output', 'input'];
+  static classes = ['loading'];
+  static values = { url: String, count: { type: Number, default: 1 } };
+  static get shouldLoad() { return true; }
+  static afterLoad(id, app) {}
+  connect() { this.outputTarget.textContent = this.urlValue; }
+  outputTargetConnected(el) {}
+  urlValueChanged(v) {}
+  submit(event) {
+    const id = event.params.itemId;
+    const ignored = this.params.localOnly;
+    this.dispatch('submitted');
+    if (this.hasLoadingClass) { this.outputTarget.classList.add(this.loadingClass); }
+  }
+}`;
+    const info = stimulusSource(src);
+    expect(info.staticDeclarations.map((d) => d.kind)).toEqual(['targets', 'classes', 'values', 'shouldLoad', 'afterLoad']);
+    expect(info.lifecycleCallbacks.map((c) => c.name)).toEqual(['connect']);
+    expect(info.paramAccesses.map((p) => p.name)).toEqual(['itemId']);
+    expect(info.targetsRange).toBeDefined();
+    expect(info.classesRange).toBeDefined();
+    expect(info.valuesRange).toBeDefined();
+    expect(info.classNameRange).toBeDefined();
+
+    // Context resolution across every controller position.
+    const at = (needle: string): number => src.indexOf(needle) + 1;
+    expect(stimulusControllerContextAt(src, info, at("'output'") + 1)?.kind).toBe('target-declaration');
+    expect(stimulusControllerContextAt(src, info, at("'loading'") + 1)?.kind).toBe('class-declaration');
+    expect(stimulusControllerContextAt(src, info, at('url: String'))?.kind).toBe('value-declaration');
+    expect(stimulusControllerContextAt(src, info, at('String'))?.kind).toBe('value-type');
+    expect(stimulusControllerContextAt(src, info, at('type: Number'))?.kind).toBe('value-option');
+    expect(stimulusControllerContextAt(src, info, at('Number'))?.kind).toBe('value-type');
+    expect(stimulusControllerContextAt(src, info, at('targets ='))?.kind).toBe('static-keyword');
+    expect(stimulusControllerContextAt(src, info, at('shouldLoad()'))?.kind).toBe('static-keyword');
+    expect(stimulusControllerContextAt(src, info, at('afterLoad('))?.kind).toBe('static-keyword');
+    expect(stimulusControllerContextAt(src, info, at('connect()'))?.kind).toBe('lifecycle-callback');
+    expect(stimulusControllerContextAt(src, info, at('submit(event)'))?.kind).toBe('action-method');
+    expect(stimulusControllerContextAt(src, info, at("'submitted'") + 1)?.kind).toBe('dispatch');
+    expect(stimulusControllerContextAt(src, info, at('itemId'))?.kind).toBe('action-param');
+    expect(stimulusControllerContextAt(src, info, at('SearchController'))?.kind).toBe('controller-class');
+
+    // Member use ranges cover both `this.*` accesses and callbacks.
+    expect(stimulusMemberUseRanges(info, 'target', 'output')).toHaveLength(3);
+    expect(stimulusMemberUseRanges(info, 'value', 'url')).toHaveLength(2);
+    expect(stimulusMemberUseRanges(info, 'class', 'loading')).toHaveLength(2);
+
+    // Typing `static ` or a callback name at class body level resolves cleanly without firing inside method bodies.
+    const typing = `export default class extends Controller {\n  static \n  con\n  run() { const x = 1; }\n}`;
+    const typingInfo = stimulusSource(typing);
+    expect(stimulusControllerContextAt(typing, typingInfo, typing.indexOf('static ') + 'static '.length))
+      .toMatchObject({ kind: 'static-keyword', name: '' });
+    expect(stimulusControllerContextAt(typing, typingInfo, typing.indexOf('  con') + '  con'.length))
+      .toMatchObject({ kind: 'class-body-member', name: 'con' });
+    expect(stimulusControllerContextAt(typing, typingInfo, typing.indexOf('const x'))).toBeUndefined();
   });
 });

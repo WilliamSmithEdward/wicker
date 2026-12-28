@@ -9,11 +9,16 @@ import { LineIndex, rangeOf } from './ranges.js';
 import type { ProjectSession, SessionManager } from './session.js';
 import { fetchValuesOf, frontendIndex, generatedAliasPath, readDocumentText, readSourceText, resolveSpecifier, routeAction, routeConsumers, scanOf, stimulusMemberName } from './frontendProject.js';
 import { OutletQueries } from './outletQueries.js';
-import type { FrontendTarget as Target, FrontendCandidate as Candidate, FrontendQuery as Query } from './frontendQueries.js';
+import { StimulusControllerQueries } from './stimulusControllerQueries.js';
+import type { FrontendTarget as Target, FrontendCandidate as Candidate, FrontendQuery as Query, StimulusDocSection } from './frontendQueries.js';
 
 export class FrontendProvider implements vscode.CompletionItemProvider, vscode.DefinitionProvider, vscode.HoverProvider, vscode.ReferenceProvider {
   private readonly outlets: OutletQueries;
-  constructor(private readonly sessions: SessionManager) { this.outlets = new OutletQueries(sessions); }
+  private readonly stimulusControllers: StimulusControllerQueries;
+  constructor(private readonly sessions: SessionManager) {
+    this.outlets = new OutletQueries(sessions);
+    this.stimulusControllers = new StimulusControllerQueries(sessions);
+  }
 
   async provideCompletionItems(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<vscode.CompletionItem[] | undefined> {
     if (token?.isCancellationRequested) { return undefined; }
@@ -23,7 +28,8 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
       const item = new vscode.CompletionItem(candidate.name, candidate.kind);
       item.range = rangeOf(document, query.range);
       item.detail = candidate.label;
-      if (candidate.documentation) { item.documentation = outletDocumentation(candidate.documentation); }
+      if (candidate.insertText !== undefined) { item.insertText = candidate.insertText; }
+      if (candidate.documentation) { item.documentation = stimulusDocumentation(candidate.documentation, candidate.docSection ?? query.docSection); }
       return item;
     });
   }
@@ -76,7 +82,8 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     content.appendText(query.routes?.map((route) => `${route.methods} ${route.path}\n${route.name}\n${route.controller}`).join('\n\n') ??
       candidates.map((candidate) => `${candidate.label}\n${candidate.projectPath}`).join('\n\n'));
     const explanation = query.documentation ?? candidates.find((candidate) => candidate.documentation)?.documentation;
-    if (explanation) { content.appendMarkdown(`${content.value ? '\n\n' : ''}${outletDocumentation(explanation).value}`); }
+    const docSection = query.docSection ?? candidates.find((candidate) => candidate.docSection)?.docSection;
+    if (explanation) { content.appendMarkdown(`${content.value ? '\n\n' : ''}${stimulusDocumentation(explanation, docSection).value}`); }
     if (query.routes?.length) {
       const session = this.sessions.sessionFor(document);
       if (session === undefined) { return undefined; }
@@ -97,9 +104,10 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
   }
   provideReferences(document: vscode.TextDocument, position: vscode.Position, context: vscode.ReferenceContext, token?: vscode.CancellationToken): Promise<vscode.Location[] | undefined> {
     return this.answer(document, position, token, async (session, query) => {
-      if (!query.routes?.length && !query.outlet) { return undefined; }
-      const targets: Target[] = query.outlet ? this.outlets.references(session, query.outlet)
-        : query.routes!.flatMap((route) => routeConsumers(this.sessions, session, route).map((use) => ({ ...use, label: '' })));
+      if (!query.routes?.length && !query.outlet && !query.references?.length) { return undefined; }
+      const targets: Target[] = query.references ? [...query.references]
+        : query.outlet ? this.outlets.references(session, query.outlet)
+          : query.routes!.flatMap((route) => routeConsumers(this.sessions, session, route).map((use) => ({ ...use, label: '' })));
       if (context.includeDeclaration) { targets.push(...query.declarations ?? query.candidates.filter((candidate) => candidate.name === query.name)); }
       const locations = new Map<string, vscode.Location>();
       const lineCache = new Map<string, LineIndex | undefined>();
@@ -217,7 +225,8 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
       if (!query && /\.[jt]s$/.test(path)) { query = this.importQuery(session, path, source, offset); }
       if (!query && /\.[jt]s$/.test(path)) { query = await this.outlets.javascript(session, path, source, offset); }
       if (!query && path.endsWith('.css')) { query = this.stylesheetQuery(session, path, source, offset); }
-      if (!query && /\.[jt]s$/.test(path) && stimulusIdentifier(path) !== undefined) { query = this.callbackQuery(path, source, offset); }
+      if (!query && /\.[jt]s$/.test(path) && stimulusIdentifier(path) !== undefined) { query = this.callbackQuery(session, path, source, offset); }
+      if (!query && /\.[jt]s$/.test(path)) { query = this.stimulusControllers.query(session, path, source, offset); }
       if (/\.[jt]s$/.test(path)) { query = this.withGeneratedMembers(session, path, source, offset, query); }
     }
     return this.sessions.sessionFor(document) === session && document.version === version ? query : undefined;
@@ -240,7 +249,7 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
 
     const parameter = ref.name.slice(controller.name.length + 1)
       .replace(/-(\w)/g, (_, letter: string) => letter.toUpperCase());
-    return { name: ref.name, range: ref.range, candidates: [],
+    return { name: ref.name, range: ref.range, candidates: [], docSection: 'actions',
       documentation: `A handler in ${controller.name} reads this as event.params.${parameter}. `
         + 'Action parameters are declared nowhere, so the name here and the name in the handler must simply agree.' };
   }
@@ -274,18 +283,22 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
    * spelling convention and by nothing else. Rename the declaration without
    * the callback and the method is simply never called again, silently.
    */
-  private callbackQuery(path: string, source: string, offset: number): Query | undefined {
+  private callbackQuery(session: ProjectSession, path: string, source: string, offset: number): Query | undefined {
     const owner = stimulusCallbackOwners(stimulusSource(source)).find((entry) =>
       offset >= entry.callback.range.start && offset <= entry.callback.range.end);
     if (!owner) { return undefined; }
 
     const article = owner.reason === 'changed' ? 'changes' : owner.reason;
+    const docSection: StimulusDocSection = owner.kind === 'value' ? 'values' : 'targets';
     return {
-      name: owner.callback.name, range: owner.callback.range,
+      name: owner.callback.name, range: owner.callback.range, docSection,
+      references: this.stimulusControllers.memberReferences(session, path, source, owner.kind, owner.declaration.name),
+      declarations: [{ projectPath: path, range: owner.declaration.range, label: `Stimulus ${owner.kind} · ${owner.declaration.name}` }],
       candidates: [{
         name: owner.callback.name, projectPath: path, range: owner.declaration.range,
         label: `Stimulus ${owner.kind} callback · ${owner.declaration.name}`,
         kind: vscode.CompletionItemKind.Method,
+        docSection,
         documentation: `Stimulus calls this when the ${owner.kind} "${owner.declaration.name}" ${article}. `
           + 'It is connected by name only: renaming the declaration without renaming this method stops it running.',
       }],
@@ -316,10 +329,12 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
       offset >= entry.range.start && offset <= entry.range.end);
     if (!access) { return query; }
 
-    const candidates: Candidate[] = stimulusGeneratedMembers(info).map((member) => ({
+    const generated = stimulusGeneratedMembers(info);
+    const candidates: Candidate[] = generated.map((member) => ({
       name: member.name, projectPath: path, range: member.declaration.range,
       label: `Stimulus ${member.kind} · ${member.declaration.name}`,
       kind: vscode.CompletionItemKind.Property,
+      docSection: memberDocSection(member.kind),
       // The declaration is in this same file, so the useful sentence is what
       // the property is rather than where it lives.
       documentation: [`Generated by Stimulus from the ${member.kind} "${member.declaration.name}".`,
@@ -327,11 +342,23 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     }));
     if (!candidates.length) { return query; }
 
+    const matched = generated.find((member) => member.name === access.name);
+    const memberRefs = matched && matched.kind !== 'outlet'
+      ? {
+          references: this.stimulusControllers.memberReferences(session, path, source, matched.kind, matched.declaration.name),
+          declarations: [{ projectPath: path, range: matched.declaration.range, label: `Stimulus ${matched.kind} · ${matched.declaration.name}` }],
+        }
+      : {};
+
     if (query === undefined) {
-      return { name: access.name, range: access.range, candidates };
+      return { name: access.name, range: access.range, candidates, ...memberRefs };
     }
     query.candidates.push(...candidates.filter((candidate) =>
       !query.candidates.some((existing) => existing.name === candidate.name)));
+    if (query.references === undefined && memberRefs.references !== undefined) {
+      query.references = memberRefs.references;
+      query.declarations = memberRefs.declarations;
+    }
     return query;
   }
 
@@ -518,7 +545,7 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
   private async stimulusQuery(session: ProjectSession, ref: FrontendReference, offset: number): Promise<Query> {
     const controllers = session.frontend.controllers.filter((controller) => this.sessions.owns(session, controller.projectPath));
     if (ref.kind === 'controller') {
-      const query: Query = { name: ref.name, range: ref.range, candidates: controllers.map((controller) => ({ ...controller,
+      const query: Query = { name: ref.name, range: ref.range, docSection: 'controllers', candidates: controllers.map((controller) => ({ ...controller,
         range: { start: 0, end: 0 }, label: `Stimulus controller · ${controller.projectPath}`, kind: vscode.CompletionItemKind.Class })) };
       // An unregistered name looks exactly like a registered one in the markup,
       // and Stimulus says nothing either way.
@@ -563,15 +590,35 @@ export class FrontendProvider implements vscode.CompletionItemProvider, vscode.D
     const unresolved = name.length > 0 && matched === undefined
       ? unresolvedReason(ref.kind, controllerName, controller?.projectPath, name)
       : undefined;
-    return { name: queryName, range, candidates, ...(unresolved ? { documentation: unresolved } : {}) };
+    const docSection = ref.kind === 'action' ? 'actions'
+      : ref.kind === 'target' ? 'targets'
+        : ref.kind === 'class' ? 'css-classes'
+          : ref.kind === 'value' ? 'values' : undefined;
+    return { name: queryName, range, candidates, ...(docSection ? { docSection } : {}), ...(unresolved ? { documentation: unresolved } : {}) };
   }
 }
-function outletDocumentation(text: string): vscode.MarkdownString {
+
+const STIMULUS_DOC_LINKS: Readonly<Record<StimulusDocSection, readonly [string, string]>> = {
+  controllers: ['Stimulus controllers reference', 'https://stimulus.hotwired.dev/reference/controllers'],
+  actions: ['Stimulus actions reference', 'https://stimulus.hotwired.dev/reference/actions'],
+  targets: ['Stimulus targets reference', 'https://stimulus.hotwired.dev/reference/targets'],
+  values: ['Stimulus values reference', 'https://stimulus.hotwired.dev/reference/values'],
+  'css-classes': ['Stimulus CSS classes reference', 'https://stimulus.hotwired.dev/reference/css-classes'],
+  outlets: ['Stimulus outlet reference', 'https://stimulus.hotwired.dev/reference/outlets'],
+  'lifecycle-callbacks': ['Stimulus lifecycle reference', 'https://stimulus.hotwired.dev/reference/lifecycle-callbacks'],
+};
+
+function memberDocSection(kind: 'target' | 'value' | 'class' | 'outlet'): StimulusDocSection {
+  return kind === 'target' ? 'targets' : kind === 'value' ? 'values' : kind === 'class' ? 'css-classes' : 'outlets';
+}
+
+function stimulusDocumentation(text: string, section?: StimulusDocSection): vscode.MarkdownString {
   const content = new vscode.MarkdownString(); content.appendText(text);
   // appendText escapes source names safely, but turns spaces into nonbreaking
   // spaces. Let explanatory paragraphs wrap in a narrow hover or suggest panel.
   content.value = content.value.replaceAll('&nbsp;', ' ');
-  content.appendMarkdown('\n\n[Stimulus outlet reference](https://stimulus.hotwired.dev/reference/outlets)');
+  const link = section ? STIMULUS_DOC_LINKS[section] : undefined;
+  if (link) { content.appendMarkdown(`\n\n[${link[0]}](${link[1]})`); }
   return content;
 }
 

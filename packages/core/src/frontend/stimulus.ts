@@ -3,6 +3,11 @@ import { closingToken, javascriptTokens, stringRange, type JsToken } from './jav
 
 export interface StimulusMember { readonly name: string; readonly range: OffsetRange }
 export interface StimulusAccess extends StimulusMember { readonly receiver?: string }
+export type StimulusStaticKind = 'targets' | 'values' | 'classes' | 'outlets' | 'shouldLoad' | 'afterLoad';
+export interface StimulusStaticDeclaration {
+  readonly kind: StimulusStaticKind;
+  readonly range: OffsetRange;
+}
 export interface StimulusValue extends StimulusMember {
   /**
    * `String`, `Number`, `Boolean`, `Array` or `Object` as written.
@@ -27,6 +32,8 @@ export interface StimulusDispatch extends StimulusMember {
 }
 export interface StimulusSource {
   readonly range: OffsetRange;
+  /** The controller class identifier when named, falling back to `range` (`class`). */
+  readonly classNameRange?: OffsetRange;
   /**
    * The class body's braces, so an edit can add a member.
    *
@@ -50,6 +57,14 @@ export interface StimulusSource {
   readonly classes: readonly StimulusMember[];
   /** Events the controller emits through `this.dispatch(...)`. */
   readonly dispatches: readonly StimulusDispatch[];
+  /** Stimulus `static` declaration names (`targets`, `values`, `classes`, `outlets`, `shouldLoad`, `afterLoad`). */
+  readonly staticDeclarations: readonly StimulusStaticDeclaration[];
+  /** Lifecycle hooks (`initialize`, `connect`, `disconnect`). */
+  readonly lifecycleCallbacks: readonly StimulusMember[];
+  /** Action parameter reads (`event.params.<name>` or `params.<name>`). */
+  readonly paramAccesses: readonly StimulusMember[];
+  readonly targetsRange?: OffsetRange;
+  readonly classesRange?: OffsetRange;
   readonly valuesRange?: OffsetRange;
   readonly outletsRange?: OffsetRange;
   readonly outletCallbacks: readonly StimulusMember[];
@@ -60,7 +75,7 @@ export interface StimulusSource {
 export interface StimulusController { readonly name: string; readonly projectPath: string }
 
 /** The only types Stimulus converts a value attribute to. */
-const VALUE_TYPES: readonly string[] = ['String', 'Number', 'Boolean', 'Array', 'Object'];
+export const STIMULUS_VALUE_TYPES: readonly string[] = ['String', 'Number', 'Boolean', 'Array', 'Object'];
 
 export function stimulusIdentifier(relativePath: string): string | undefined {
   if (!/[-_]controller\.[jt]s$/.test(relativePath)) { return undefined; }
@@ -129,15 +144,23 @@ function findNamedClass(tokens: readonly JsToken[], name: string): number {
  * declarations and runtime registrations deliberately remain unknown. */
 export function stimulusSource(source: string): StimulusSource {
   const tokens = javascriptTokens(source);
-  const empty = { range: { start: 0, end: 0 }, actions: [], targets: [], values: [], outlets: [], classes: [], dispatches: [], outletCallbacks: [], memberCallbacks: [], accesses: [] };
+  const empty: StimulusSource = {
+    range: { start: 0, end: 0 }, actions: [], targets: [], values: [], outlets: [], classes: [],
+    dispatches: [], staticDeclarations: [], lifecycleCallbacks: [], paramAccesses: [],
+    outletCallbacks: [], memberCallbacks: [], accesses: [],
+  };
   const klass = findDefaultExportClass(tokens);
   if (klass < 0 || tokens[klass]?.text !== 'class') { return empty; }
   // Walk the class header, skipping TS generics like `extends Controller<Element & { ... }>`
   // so an object type inside `<...>` is never mistaken for the class body.
   let cursor = klass + 1;
   let superClass: string | undefined;
+  let classNameRange: OffsetRange | undefined;
   let headerAngleUnclosed = false;
-  if (tokens[cursor]?.kind === 'name' && !['extends', 'implements'].includes(tokens[cursor]!.text)) { cursor++; }
+  if (tokens[cursor]?.kind === 'name' && !['extends', 'implements'].includes(tokens[cursor]!.text)) {
+    classNameRange = { start: tokens[cursor]!.start, end: tokens[cursor]!.end };
+    cursor++;
+  }
   if (tokens[cursor]?.text === '<') {
     const next = skipAngleBrackets(tokens, cursor, tokens.length);
     if (next > cursor) { cursor = next; } else { headerAngleUnclosed = true; }
@@ -170,13 +193,19 @@ export function stimulusSource(source: string): StimulusSource {
   const actions: StimulusMember[] = [], targets: StimulusMember[] = [], values: StimulusValue[] = [];
   const outlets: StimulusMember[] = [], classes: StimulusMember[] = [], outletCallbacks: StimulusMember[] = [];
   const memberCallbacks: StimulusMember[] = [];
+  const staticDeclarations: StimulusStaticDeclaration[] = [];
+  const lifecycleCallbacks: StimulusMember[] = [];
   const staticBodies: OffsetRange[] = [];
+  let targetsRange: OffsetRange | undefined;
+  let classesRange: OffsetRange | undefined;
   let valuesRange: OffsetRange | undefined;
   let outletsRange: OffsetRange | undefined;
   const lifecycle = new Set(['constructor', 'initialize', 'connect', 'disconnect']);
   for (let i = open + 1; i < close; i++) {
     const t = tokens[i]!;
-    if (t.text === 'static' && ['targets', 'values', 'outlets', 'classes'].includes(tokens[i + 1]?.text ?? '')) {
+    if (t.text === 'static' && ['targets', 'values', 'outlets', 'classes', 'shouldLoad'].includes(tokens[i + 1]?.text ?? '')) {
+      const staticName = tokens[i + 1]!;
+      const kind = staticName.text as StimulusStaticKind;
       let eq = i + 2;
       // Optional TS field type annotation before `=`, e.g. `static targets: string[] = [...]`.
       if (tokens[eq]?.text === ':') {
@@ -190,9 +219,12 @@ export function stimulusSource(source: string): StimulusSource {
         }
       }
       if (tokens[eq]?.text === '=') {
-        const kind = tokens[i + 1]!.text;
+        staticDeclarations.push({ kind, range: { start: staticName.start, end: staticName.end } });
+        if (kind === 'shouldLoad') { continue; }
         const from = eq + 1, end = closingToken(tokens, from);
         if (end < 0) { continue; }
+        if (kind === 'targets' && tokens[from]?.text === '[') { targetsRange = { start: tokens[from].end, end: tokens[end]!.start }; }
+        if (kind === 'classes' && tokens[from]?.text === '[') { classesRange = { start: tokens[from].end, end: tokens[end]!.start }; }
         if (kind === 'values' && tokens[from]?.text === '{') { valuesRange = { start: tokens[from].end, end: tokens[end]!.start }; }
         if (kind === 'outlets' && tokens[from]?.text === '[') { outletsRange = { start: tokens[from].end, end: tokens[end]!.start }; }
         for (let j = from + 1; j < end; j++) {
@@ -257,6 +289,12 @@ export function stimulusSource(source: string): StimulusSource {
         }
         const instance = !modifiers.some((m) => ['#', 'private', 'protected', 'static', '=', 'function'].includes(m));
         const tokenRange = { start: t.start, end: t.end };
+        if (modifiers.includes('static') && (t.text === 'shouldLoad' || t.text === 'afterLoad')) {
+          staticDeclarations.push({ kind: t.text, range: tokenRange });
+        }
+        if (instance && ['initialize', 'connect', 'disconnect'].includes(t.text) && !modifiers.some((m) => ['get', 'set'].includes(m))) {
+          lifecycleCallbacks.push({ name: t.text, range: tokenRange });
+        }
         if (instance && /(?:OutletConnected|OutletDisconnected)$/.test(t.text)) { outletCallbacks.push({ name: t.text, range: tokenRange }); }
         if (instance && /(?:TargetConnected|TargetDisconnected|ValueChanged)$/.test(t.text)) {
           memberCallbacks.push({ name: t.text, range: tokenRange });
@@ -275,6 +313,7 @@ export function stimulusSource(source: string): StimulusSource {
   }
   const accesses: StimulusAccess[] = [];
   const dispatches: StimulusDispatch[] = [];
+  const paramAccesses: StimulusMember[] = [];
   let staticCursor = 0;
   for (let i = open + 1; i < close; i++) {
     const token = tokens[i]!;
@@ -303,6 +342,15 @@ export function stimulusSource(source: string): StimulusSource {
         if (end >= 0) { i = end; continue; }
       }
     }
+    if (token.text === 'params' && ['.', '?.'].includes(tokens[i + 1]?.text ?? '') &&
+      !(prevText === '.' && tokens[i - 2]?.text === 'this') &&
+      !(prevText === '?.' && tokens[i - 2]?.text === 'this')) {
+      const param = tokens[i + 2];
+      paramAccesses.push(param?.kind === 'name'
+        ? { name: param.text, range: { start: param.start, end: param.end } }
+        : { name: '', range: { start: tokens[i + 1]!.end, end: tokens[i + 1]!.end } });
+      continue;
+    }
     if (token.text !== 'this' || !['.', '?.'].includes(tokens[i + 1]?.text ?? '')) { continue; }
     const property = tokens[i + 2];
     accesses.push(property?.kind === 'name'
@@ -327,9 +375,19 @@ export function stimulusSource(source: string): StimulusSource {
     }
   }
   const klassToken = tokens[klass];
-  return { range: { start: klassToken.start, end: klassToken.end }, bodyRange: { start: tokens[open]!.start, end: tokens[close]!.end },
-    ...(superClass === undefined ? {} : { superClass }), actions, targets, values,
-    outlets, classes, dispatches, ...(valuesRange ? { valuesRange } : {}), ...(outletsRange ? { outletsRange } : {}), outletCallbacks, memberCallbacks, accesses };
+  return {
+    range: { start: klassToken.start, end: klassToken.end },
+    ...(classNameRange === undefined ? {} : { classNameRange }),
+    bodyRange: { start: tokens[open]!.start, end: tokens[close]!.end },
+    ...(superClass === undefined ? {} : { superClass }),
+    actions, targets, values, outlets, classes, dispatches,
+    staticDeclarations, lifecycleCallbacks, paramAccesses,
+    ...(targetsRange ? { targetsRange } : {}),
+    ...(classesRange ? { classesRange } : {}),
+    ...(valuesRange ? { valuesRange } : {}),
+    ...(outletsRange ? { outletsRange } : {}),
+    outletCallbacks, memberCallbacks, accesses,
+  };
 }
 
 /** Stimulus removes namespace separators when generating outlet accessors. */
@@ -344,12 +402,12 @@ export function stimulusOutletProperties(identifier: string): readonly string[] 
 }
 
 /** `output` becomes `this.outputTarget`, and the plural and presence forms. */
-function stimulusTargetProperties(name: string): readonly string[] {
+export function stimulusTargetProperties(name: string): readonly string[] {
   return [`${name}Target`, `${name}Targets`, `has${capitalize(name)}Target`];
 }
 
 /** `statusUrl` becomes `this.statusUrlValue` and `this.hasStatusUrlValue`. */
-function stimulusValueProperties(name: string): readonly string[] {
+export function stimulusValueProperties(name: string): readonly string[] {
   return [`${name}Value`, `has${capitalize(name)}Value`];
 }
 
@@ -429,7 +487,7 @@ function valueShape(source: string, tokens: readonly JsToken[], at: number,
   if (first.text !== '{') {
     // A name that is not one of the five constructors is a variable holding
     // one. Which it holds cannot be read here, so no type is claimed.
-    return VALUE_TYPES.includes(first.text) ? { type: first.text } : {};
+    return STIMULUS_VALUE_TYPES.includes(first.text) ? { type: first.text } : {};
   }
 
   const close = closingToken(tokens, at);
@@ -440,7 +498,7 @@ function valueShape(source: string, tokens: readonly JsToken[], at: number,
     if (key.kind !== 'name' || tokens[i + 1]?.text !== ':') { continue; }
     const value = tokens[i + 2];
     if (value === undefined) { break; }
-    if (key.text === 'type' && VALUE_TYPES.includes(value.text)) { shape.type = value.text; }
+    if (key.text === 'type' && STIMULUS_VALUE_TYPES.includes(value.text)) { shape.type = value.text; }
     if (key.text === 'default') {
       // A default may be an array or object literal, so the whole expression
       // is taken verbatim rather than just its first token.
@@ -492,3 +550,22 @@ export function stimulusCallbackOwners(source: StimulusSource): readonly Callbac
     return [];
   });
 }
+
+/**
+ * Every in-controller reference to a declared target, value or class:
+ * generated `this.*` property accesses plus matching lifecycle callbacks
+ * (`xTargetConnected`, `xTargetDisconnected`, `xValueChanged`).
+ */
+export function stimulusMemberUseRanges(info: StimulusSource, kind: 'target' | 'value' | 'class',
+  name: string): readonly OffsetRange[] {
+  const properties = kind === 'target' ? stimulusTargetProperties(name)
+    : kind === 'value' ? stimulusValueProperties(name) : stimulusClassProperties(name);
+  const callbacks = kind === 'target' ? [`${name}TargetConnected`, `${name}TargetDisconnected`]
+    : kind === 'value' ? [`${name}ValueChanged`] : [];
+  return [
+    ...info.accesses.filter((member) => member.receiver === undefined && properties.includes(member.name)),
+    ...info.memberCallbacks.filter((member) => callbacks.includes(member.name)),
+  ].map((member) => member.range);
+}
+
+export { stimulusControllerContextAt, type StimulusControllerContext } from './stimulusContext.js';

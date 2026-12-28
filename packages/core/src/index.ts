@@ -16,7 +16,7 @@ export {
 } from './fs/fileSystem.js';
 export { InMemoryFileSystem } from './fs/inMemoryFileSystem.js';
 export { NodeFileSystem } from './fs/nodeFileSystem.js';
-export { stimulusCallbackOwners, stimulusClassProperties, stimulusDeclarationRanges, stimulusGeneratedMembers, stimulusIdentifier, stimulusSource, stimulusOutletProperties, stimulusOutletStem, type GeneratedMember, type StimulusController, type StimulusSource, type StimulusMember, type StimulusDispatch, type StimulusValue, type CallbackOwner } from './frontend/stimulus.js';
+export { STIMULUS_VALUE_TYPES, stimulusCallbackOwners, stimulusClassProperties, stimulusControllerContextAt, stimulusDeclarationRanges, stimulusGeneratedMembers, stimulusIdentifier, stimulusMemberUseRanges, stimulusSource, stimulusOutletProperties, stimulusOutletStem, stimulusTargetProperties, stimulusValueProperties, type GeneratedMember, type StimulusController, type StimulusControllerContext, type StimulusSource, type StimulusMember, type StimulusDispatch, type StimulusStaticDeclaration, type StimulusStaticKind, type StimulusValue, type CallbackOwner } from './frontend/stimulus.js';
 export { AssetMap, assetExcluded, assetMapperSettings, type AssetMapperSettings, type AssetRoot, type MappedAsset } from './frontend/assetMap.js';
 export { parseImportMap, type ImportMapEntry } from './frontend/importMap.js';
 export { cssImports, cssUrls, type CssImport } from './frontend/cssImports.js';

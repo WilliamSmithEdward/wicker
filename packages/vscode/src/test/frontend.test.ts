@@ -808,9 +808,11 @@ class WickerFrontendTestController {
 
   test('reports imports the browser could not resolve, and only those', async () => {
     const original = js.getText();
+    const importDiags = (): vscode.Diagnostic[] => vscode.languages.getDiagnostics(js.uri)
+      .filter((entry) => typeof entry.code === 'string' && entry.code.includes('import'));
     const messages = async (): Promise<string[]> => {
-      await eventually(() => vscode.languages.getDiagnostics(js.uri).length > 0);
-      return vscode.languages.getDiagnostics(js.uri).map((entry) => entry.message);
+      await eventually(() => importDiags().length > 0);
+      return importDiags().map((entry) => entry.message);
     };
     try {
       await replace(js, [
@@ -964,12 +966,12 @@ class WickerFrontendTestController {
     await eventually(() => problems(page).length === 0 && problems(js).length === 0);
 
     // A target no page fills throws when the controller reads it, so it is
-    // greyed where it is declared rather than squiggled where it is used.
+    // faded with a blue squiggle (Information + Unnecessary) where declared.
     await replace(js, jsSource.replace("['output']", "['output', 'orphan']"));
     await eventually(() => problems(js).length === 1);
     const unused = problems(js)[0]!;
     assert.match(unused.message, /No page binds the target "orphan"\. Reading it throws/);
-    assert.equal(unused.severity, vscode.DiagnosticSeverity.Hint);
+    assert.equal(unused.severity, vscode.DiagnosticSeverity.Information);
     assert.deepEqual(unused.tags, [vscode.DiagnosticTag.Unnecessary]);
     assert.equal(js.getText(unused.range), 'orphan');
 
@@ -1661,6 +1663,170 @@ export default class extends Controller {
       }
       await vscode.commands.executeCommand('wicker.reindex');
     }
+  });
+
+  test('Stimulus controller declarations and adjacencies provide IntelliSense, clickability, references, and hovers', async () => {
+    const richPage = `<div {{ stimulus_controller('wicker-test', {url: path('wicker_test_json'), itemCount: 2}, {loading: 'opacity-50'}) }}
+  data-wicker-test-extra-value="1"
+  data-wicker-test-active-class="is-active"
+  data-wicker-test-wicker-peer-outlet="#peer"
+  data-action="wicker-test:saved@window->wicker-peer#increment">
+  <button data-action="click->wicker-test#refresh" data-wicker-test-item-id-param="42">Refresh</button>
+  <button data-action="click->wicker-test#save">Save</button>
+  <output data-wicker-test-target="output"></output>
+  <span data-wicker-test-target="badge"></span>
+</div>
+<output id="peer" {{ stimulus_controller('wicker-peer') }}></output>`;
+    const richPeer = `export default class extends Controller {
+  static values = { total: Number };
+  increment(): void {}
+}`;
+    const richJs = `import { Controller } from '@hotwired/stimulus';
+export default class WickerTestController extends Controller {
+  static targets = ['output'];
+  static classes = ['loading'];
+  static values = { url: String, itemCount: { type: Number, default: 1 } };
+  static outlets = ['wicker-peer'];
+  connect() {}
+  async refresh(event) {
+    const id = event.params.itemId;
+    this.wickerPeerOutlet.totalValue;
+    this.outputTarget.textContent = String(id);
+    if (this.hasLoadingClass) { this.outputTarget.classList.add(this.loadingClass); }
+    this.dispatch('saved');
+  }
+}`;
+    await replace(page, richPage);
+    await replace(peer, richPeer);
+    await replace(js, richJs);
+
+    // 1. Target declaration: hover, click-to-binding definition, Find All References, and template-bound completion.
+    const targetHover = await hoverTextOf(js, richJs.replace("'output'", "'out§put'"));
+    assert.match(targetHover, /this\.outputTarget/);
+    assert.match(targetHover, /data-wicker-test-target="output"/);
+    assert.match(targetHover, /wicker_frontend_test\.html\.twig/);
+    assert.match(targetHover, /stimulus\.hotwired\.dev\/reference\/targets/);
+    const targetPos = await at(js, richJs.replace("'output'", "'out§put'"));
+    const targetDefs = await definitions(js, targetPos);
+    assert.ok(targetDefs.some((link) => link.targetUri.toString() === page.uri.toString()), 'Ctrl+Click on static target should jump to Twig binding');
+    const targetRefs = await vscode.commands.executeCommand<vscode.Location[]>('vscode.executeReferenceProvider', js.uri, targetPos);
+    assert.ok(targetRefs?.some((loc) => loc.uri.toString() === page.uri.toString()), 'References on static target should include Twig binding');
+    assert.ok(targetRefs?.some((loc) => loc.uri.toString() === js.uri.toString() && js.getText(loc.range) === 'outputTarget'), 'References on static target should include this.outputTarget');
+
+    const targetCompletionPos = await at(js, richJs.replace("'output'", "'output', '§'"));
+    const targetCompletions = await items(js, targetCompletionPos);
+    assert.ok(targetCompletions.some((item) => item.label === 'badge'), 'static targets should suggest undeclared template-bound target "badge"');
+
+    // 2. Value declaration: hover (with type, default, route), click-to-binding, type completion, and option completion.
+    await replace(js, richJs);
+    const valueHover = await hoverTextOf(js, richJs.replace('url: String', 'ur§l: String'));
+    assert.match(valueHover, /this\.urlValue/);
+    assert.match(valueHover, /wicker_test_json/);
+    assert.match(valueHover, /stimulus\.hotwired\.dev\/reference\/values/);
+    const valueDefs = await definitions(js, await at(js, richJs.replace('url: String', 'ur§l: String')));
+    assert.ok(valueDefs.some((link) => link.targetUri.toString() === page.uri.toString()), 'Ctrl+Click on static value should jump to Twig binding');
+
+    const valueTypeCompletions = await items(js, await at(js, richJs.replace('url: String', 'url: §')));
+    assert.ok(valueTypeCompletions.some((item) => item.label === 'Boolean' && item.detail?.startsWith('Stimulus value type')));
+    const valueOptCompletions = await items(js, await at(js, richJs.replace('{ type: Number, default: 1 }', '{ § }')));
+    assert.ok(valueOptCompletions.some((item) => item.label === 'type' && item.detail?.startsWith('Stimulus value option')));
+    assert.ok(valueOptCompletions.some((item) => item.label === 'default' && item.detail?.startsWith('Stimulus value option')));
+    const valueKeyCompletions = await items(js, await at(js, richJs.replace('default: 1 } }', 'default: 1 }, § }')));
+    assert.ok(valueKeyCompletions.some((item) => item.label === 'extra'), 'static values should suggest undeclared template-bound value "extra"');
+
+    // 3. CSS class declaration: hover distinguishing logical name, click-to-binding, and template-bound completion.
+    await replace(js, richJs);
+    const classHover = await hoverTextOf(js, richJs.replace("'loading'", "'load§ing'"));
+    assert.match(classHover, /logical class slot/i);
+    assert.match(classHover, /this\.loadingClass/);
+    assert.match(classHover, /stimulus\.hotwired\.dev\/reference\/css-classes/);
+    const classDefs = await definitions(js, await at(js, richJs.replace("'loading'", "'load§ing'")));
+    assert.ok(classDefs.some((link) => link.targetUri.toString() === page.uri.toString()), 'Ctrl+Click on static class should jump to Twig binding');
+    const classCompletions = await items(js, await at(js, richJs.replace("'loading'", "'loading', '§'")));
+    assert.ok(classCompletions.some((item) => item.label === 'active'), 'static classes should suggest undeclared template-bound class "active"');
+
+    // 4. Static keywords (`shouldLoad`, `afterLoad`), lifecycle callbacks, and class-body callback/action completions.
+    await replace(js, richJs);
+    const staticKwHover = await hoverTextOf(js, richJs.replace('static targets', 'static tar§gets'));
+    assert.match(staticKwHover, /Stimulus static targets/);
+    const staticKwCompletions = await items(js, await at(js, richJs.replace('connect() {}', 'static §\n  connect() {}')));
+    assert.ok(staticKwCompletions.some((item) => item.label === 'shouldLoad' && item.detail === 'Stimulus static shouldLoad'));
+    assert.ok(staticKwCompletions.some((item) => item.label === 'afterLoad' && item.detail === 'Stimulus static afterLoad'));
+    assert.ok(!staticKwCompletions.some((item) => item.label === 'targets' && item.detail?.startsWith('Stimulus static')),
+      'Already-declared static targets should be omitted from Wicker suggestions');
+
+    const lifecycleHover = await hoverTextOf(js, richJs.replace('connect() {}', 'con§nect() {}'));
+    assert.match(lifecycleHover, /Stimulus lifecycle callback/);
+    assert.match(lifecycleHover, /stimulus\.hotwired\.dev\/reference\/lifecycle-callbacks/);
+
+    const classBodyCompletions = await items(js, await at(js, richJs.replace('connect() {}', 'connect() {}\n  out§')));
+    assert.ok(classBodyCompletions.some((item) => item.label === 'outputTargetConnected'));
+    assert.ok(classBodyCompletions.some((item) => item.label === 'urlValueChanged'));
+    assert.ok(classBodyCompletions.some((item) => item.label === 'wickerPeerOutletConnected'));
+    assert.ok(classBodyCompletions.some((item) => item.label === 'save'), 'Unimplemented template-bound action "save" should be suggested');
+
+    // 5. Action method, this.dispatch(), event.params, controller class header, and outlet receiver generated members.
+    await replace(js, richJs);
+    const actionHover = await hoverTextOf(js, richJs.replace('async refresh(event)', 'async ref§resh(event)'));
+    assert.match(actionHover, /Stimulus action · wicker-test#refresh/);
+    assert.match(actionHover, /wicker_frontend_test\.html\.twig/);
+
+    const dispatchPos = await at(js, richJs.replace("'saved'", "'sa§ved'"));
+    const dispatchHover = await hoverTextOf(js, richJs.replace("'saved'", "'sa§ved'"));
+    assert.match(dispatchHover, /wicker-test:saved/);
+    assert.match(dispatchHover, /wicker_frontend_test\.html\.twig/);
+    const dispatchDefs = await definitions(js, dispatchPos);
+    assert.ok(dispatchDefs.some((link) => link.targetUri.toString() === page.uri.toString()), 'Ctrl+Click on this.dispatch() should jump to Twig listener');
+
+    const paramPos = await at(js, richJs.replace('event.params.itemId', 'event.params.item§Id'));
+    const paramHover = await hoverTextOf(js, richJs.replace('event.params.itemId', 'event.params.item§Id'));
+    assert.match(paramHover, /data-wicker-test-item-id-param/);
+    const paramDefs = await definitions(js, paramPos);
+    assert.ok(paramDefs.some((link) => link.targetUri.toString() === page.uri.toString()), 'Ctrl+Click on event.params.itemId should jump to Twig param binding');
+    const paramCompletions = await items(js, await at(js, richJs.replace('event.params.itemId', 'event.params.§')));
+    assert.ok(paramCompletions.some((item) => item.label === 'itemId'));
+
+    const classHeaderHover = await hoverTextOf(js, richJs.replace('WickerTestController', 'WickerTest§Controller'));
+    assert.match(classHeaderHover, /Stimulus controller · wicker-test/);
+    assert.match(classHeaderHover, /wicker_frontend_test\.html\.twig/);
+
+    const outletValuePos = await at(js, richJs.replace('this.wickerPeerOutlet.totalValue', 'this.wickerPeerOutlet.total§Value'));
+    const outletValueCompletions = await items(js, outletValuePos);
+    assert.ok(outletValueCompletions.some((item) => item.label === 'totalValue' && item.detail?.startsWith('Stimulus outlet value')));
+    const outletValueDefs = await definitions(js, outletValuePos);
+    assert.ok(outletValueDefs.some((link) => link.targetUri.toString() === peer.uri.toString() && peer.getText(link.targetSelectionRange) === 'total'));
+
+    // 6. Unused declarations in the controller (targets, values, classes, outlets) show faded blue squiggles.
+    const unusedCtrl = `import { Controller } from '@hotwired/stimulus';
+export default class extends Controller {
+  static targets = ['output', 'deadTarget'];
+  static values = { url: String, itemCount: Number };
+  static classes = ['loading'];
+  static outlets = ['wicker-peer'];
+  async refresh() {
+    this.outputTarget.textContent = this.urlValue;
+  }
+}`;
+    await replace(page, `<div {{ stimulus_controller('wicker-test', {url: path('wicker_test_json'), itemCount: 2}, {loading: 'opacity-50'}) }}
+  data-wicker-test-wicker-peer-outlet="#peer">
+  <output data-wicker-test-target="output"></output>
+  <span data-wicker-test-target="deadTarget"></span>
+</div>`);
+    await replace(js, unusedCtrl);
+    const unusedInCtrl = (): vscode.Diagnostic[] => vscode.languages.getDiagnostics(js.uri)
+      .filter((d) => d.code === 'unused-stimulus-member-in-controller');
+    await eventually(() => unusedInCtrl().length === 4);
+    for (const d of unusedInCtrl()) {
+      assert.equal(d.severity, vscode.DiagnosticSeverity.Information);
+      assert.deepEqual(d.tags, [vscode.DiagnosticTag.Unnecessary]);
+    }
+    assert.deepEqual(unusedInCtrl().map((d) => js.getText(d.range)).sort(), ['deadTarget', 'itemCount', 'loading', 'wicker-peer']);
+    // Reading them via generated properties or callbacks clears the unused diagnostics.
+    await replace(js, unusedCtrl.replace(
+      'this.outputTarget.textContent = this.urlValue;',
+      'this.outputTarget.textContent = `${this.urlValue}:${this.itemCountValue}:${this.deadTargetTarget.textContent}:${this.hasLoadingClass}:${this.hasWickerPeerOutlet}`;',
+    ));
+    await eventually(() => unusedInCtrl().length === 0);
   });
 });
 

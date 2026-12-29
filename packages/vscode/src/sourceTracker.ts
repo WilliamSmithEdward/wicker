@@ -4,7 +4,7 @@ import { joinProjectPath, toProjectPath } from '@wicker/core';
 
 import { Deferred } from './debounce.js';
 import { readInBatches, type KnownSources, type VsCodeFileSystem } from './fileSystem.js';
-import { enginePathOf } from './paths.js';
+import { enginePathOf, sameDocumentUri } from './paths.js';
 
 /** Hard per-file read ceiling for tracked sources, avoiding IPC/UTF-16 spikes on huge bundles. */
 export const MAX_TRACKED_BYTES = 1_000_000;
@@ -94,7 +94,12 @@ export abstract class SourceTracker implements vscode.Disposable {
         this.deferred.schedule(key, event.document, (document) => this.update(document));
       }),
       vscode.workspace.onDidSaveTextDocument((document) => {
-        this.dirty.delete(document.uri.toString());
+        const key = document.uri.toString();
+        this.dirty.delete(key);
+        if (this.pathOf(document.uri) !== undefined) {
+          this.deferred.cancel(key);
+          this.update(document);
+        }
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
         const key = document.uri.toString();
@@ -182,7 +187,7 @@ export abstract class SourceTracker implements vscode.Disposable {
     if (this.disposed || this.pending.get(path) !== request) { return; }
     this.pending.delete(path);
     const uri = this.fileSystem.toUri(absolute);
-    const open = vscode.workspace.textDocuments.find((document) => !document.isClosed && document.uri.toString() === uri.toString());
+    const open = vscode.workspace.textDocuments.find((document) => !document.isClosed && sameDocumentUri(document.uri, uri));
     // VS Code can retain an open document after its file is deleted. It must
     // not resurrect a removed source during a disk refresh.
     if (disk === undefined) {

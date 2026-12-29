@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { controllerForReference, fetchValueReferences, joinProjectPath, resolveRelativeImport, scanFrontend, stimulusSource, type FrontendIndex, type FrontendReference, type FrontendScan, type EndpointAction, type EndpointUse, type OffsetRange, type StimulusController, type StimulusSource, type SymfonyRoute, type PhpTypeDeclaration, type PhpDependency } from '@wicker/core';
 import { isEnabled, type ProjectSession, type SessionManager } from './session.js';
+import { sameDocumentUri } from './paths.js';
 
 /** Maximum file size parsed synchronously for active-editor providers and diagnostics. */
 export const MAX_ANALYZED_BYTES = 1_000_000;
@@ -36,8 +37,7 @@ export async function readSourceText(
   maxBytes = MAX_ANALYZED_BYTES,
 ): Promise<string | undefined> {
   const uri = session.uriOf(projectPath);
-  const key = uri.toString();
-  const open = vscode.workspace.textDocuments.find((doc) => !doc.isClosed && doc.uri.toString() === key);
+  const open = vscode.workspace.textDocuments.find((doc) => !doc.isClosed && sameDocumentUri(doc.uri, uri));
   if (open !== undefined) {
     return readDocumentText(open, maxBytes);
   }

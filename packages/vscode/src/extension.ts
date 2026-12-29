@@ -123,9 +123,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
 
   const refreshAllDiagnostics = (): void => {
     if (state.disposed) { return; }
+    const openKeys = new Set<string>();
     for (const document of vscode.workspace.textDocuments) {
+      if (document.isClosed) { continue; }
+      openKeys.add(document.uri.toString());
       refreshDiagnostics(document);
     }
+    // Prune stale diagnostic entries whose documents are no longer open (e.g.
+    // after external file deletes, renames, or closed diff/chat tabs).
+    const stale: vscode.Uri[] = [];
+    diagnostics.forEach((uri) => {
+      if (!openKeys.has(uri.toString())) { stale.push(uri); }
+    });
+    for (const uri of stale) { diagnostics.delete(uri); }
   };
 
   registerProviders(context, sessions, renderedBy, stimulusCodeLens, inlayHints, semanticTokens);
@@ -422,6 +432,29 @@ function registerEventListeners(
       });
     }),
     vscode.window.onDidChangeVisibleTextEditors((editors) => repaint(editors)),
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      afterTyping.cancel(document.uri.toString());
+      if (state.disposed || document.isClosed) { return; }
+      sessions.sessionFor(document);
+      refreshDiagnostics(document);
+      repaint(vscode.window.visibleTextEditors.filter((editor) => editor.document === document));
+    }),
+    vscode.workspace.onDidDeleteFiles((event) => {
+      for (const uri of event.files) {
+        afterTyping.cancel(uri.toString());
+        templateNames.forget(uri);
+        forgetDocument(uri);
+        diagnostics.delete(uri);
+      }
+    }),
+    vscode.workspace.onDidRenameFiles((event) => {
+      for (const { oldUri } of event.files) {
+        afterTyping.cancel(oldUri.toString());
+        templateNames.forget(oldUri);
+        forgetDocument(oldUri);
+        diagnostics.delete(oldUri);
+      }
+    }),
     vscode.workspace.onDidCloseTextDocument((document) => {
       afterTyping.cancel(document.uri.toString());
       templateNames.forget(document.uri);

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.3
+
+### Fixed
+
+- **Hardened open-buffer precedence and diagnostic pruning under programmatic/Copilot edits:**
+  Normalized Windows drive-letter and authority casing via `sameDocumentUri()` so background
+  disk reads never miss an open unsaved buffer; flushed pending debounced edits immediately
+  on `onDidSaveTextDocument`; pruned stale diagnostic entries for closed documents during
+  full refreshes; and cleared diagnostics immediately on file delete or rename.
+
 ## 1.1.2
 
 ### Fixed

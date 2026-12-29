@@ -19,6 +19,16 @@ export function enginePathOf(uri: vscode.Uri): string {
 }
 
 /**
+ * Whether two URIs refer to the same document, normalizing Windows drive-letter
+ * casing and authority case so open-buffer precedence never misses a match.
+ */
+export function sameDocumentUri(left: vscode.Uri, right: vscode.Uri): boolean {
+  return left.scheme === right.scheme
+    && left.authority.toLowerCase() === right.authority.toLowerCase()
+    && enginePathOf(left) === enginePathOf(right);
+}
+
+/**
  * Directories a scan of a project's own sources does not descend into.
  *
  * Named once, with the search filter and the path test both derived from it.

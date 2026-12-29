@@ -1914,6 +1914,24 @@ export default class extends Controller {
       await vscode.workspace.fs.delete(publicCompiled, { useTrash: false });
       await vscode.commands.executeCommand('wicker.reindex');
     }
+
+    // 7. Programmatic edits (e.g. Copilot Edits) evaluate the new state with no duplicates,
+    //    rolling back restores prior diagnostics, and virtual non-file documents stay clean.
+    const brokenTwig = '<div data-controller="wicker-test"><span data-wicker-test-target="ghostTarget"></span></div>';
+    const fixedTwig = '<div data-controller="wicker-test"><span data-wicker-test-target="output"></span></div>';
+    await replace(twig, brokenTwig);
+    const unknownMemberDiags = (): vscode.Diagnostic[] =>
+      vscode.languages.getDiagnostics(twig.uri).filter((d) => d.code === 'unknown-stimulus-member');
+    await eventually(() => unknownMemberDiags().length === 1);
+    // Edit fixes the issue -> stale diagnostic clears with zero duplicates.
+    await replace(twig, fixedTwig);
+    await eventually(() => unknownMemberDiags().length === 0);
+    // Rollback to broken state -> diagnostic returns once (no duplication).
+    await replace(twig, brokenTwig);
+    await eventually(() => unknownMemberDiags().length === 1);
+    // Virtual non-file document (like a Copilot diff snapshot) gets zero Wicker diagnostics.
+    const untitled = await vscode.workspace.openTextDocument({ language: 'twig', content: brokenTwig });
+    assert.equal(vscode.languages.getDiagnostics(untitled.uri).filter((d) => d.source === 'wicker').length, 0);
   });
 });
 

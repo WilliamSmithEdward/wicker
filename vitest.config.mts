@@ -2,7 +2,7 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
-    include: ['packages/*/src/**/*.test.ts'],
+    include: ['packages/*/src/**/*.test.{ts,mts}'],
     // The VS Code integration suite imports the `vscode` module, which only
     // exists inside a running editor. It is driven by `vscode-test` instead.
     exclude: ['packages/vscode/src/test/**'],

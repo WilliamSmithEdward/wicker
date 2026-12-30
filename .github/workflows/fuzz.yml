@@ -3,7 +3,7 @@ name: Fuzz
 # Property-based fuzzing, with fast-check, of the readers that take text Wicker
 # does not control: the PHP and Twig lexers, template references and names,
 # and the YAML, JSON and import-map readers
-# (packages/core/src/parsers.properties.test.ts). The unit tests run those
+# (packages/core/src/parsers.properties.test.mts). The unit tests run those
 # properties a hundred cases each on every change; this runs them at twenty
 # thousand when the readers change and two hundred thousand daily. A failure
 # prints the smallest input that breaks the property, which becomes an example
@@ -50,4 +50,4 @@ jobs:
       - name: Run the parser properties
         env:
           WICKER_PROPERTY_RUNS: ${{ github.event_name == 'schedule' && '200000' || '20000' }}
-        run: npx vitest run packages/core/src/parsers.properties.test.ts
+        run: npx vitest run packages/core/src/parsers.properties.test.mts

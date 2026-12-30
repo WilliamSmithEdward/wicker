@@ -6,7 +6,7 @@
  * which sets WICKER_PROPERTY_RUNS. A failure prints the smallest input that
  * breaks the property; it becomes an example in the reader's own tests.
  */
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 
 import { parseJsonLoosely } from './console/consoleRunner.js';
@@ -46,7 +46,7 @@ const source = fc.oneof(
 describe('PHP lexer', () => {
   // Whitespace inside PHP is not a token, so the stream may skip it, and only it.
   it('never throws, and its tokens run in order and skip nothing but whitespace', () => {
-    fc.assert(
+    return fc.assert(
       fc.property(source, (text) => {
         let cursor = 0;
         for (const token of tokenizePhp(text)) {
@@ -65,7 +65,7 @@ describe('PHP lexer', () => {
 
 describe('Twig lexer', () => {
   it('splits the source into regions that cover it exactly', () => {
-    fc.assert(
+    return fc.assert(
       fc.property(source, (text) => {
         let cursor = 0;
         for (const region of lexTwigRegions(text)) {
@@ -83,7 +83,7 @@ describe('Twig lexer', () => {
   });
 
   it('lexes an expression and reads string literals inside the range it is given', () => {
-    fc.assert(
+    return fc.assert(
       fc.property(source, fc.nat(), fc.nat(), (text, a, b) => {
         const from = text.length === 0 ? 0 : a % (text.length + 1);
         const to = from + (text.length === 0 ? 0 : b % (text.length - from + 1));
@@ -101,7 +101,7 @@ describe('Twig lexer', () => {
   });
 
   it('scans template references and names without throwing', () => {
-    fc.assert(
+    return fc.assert(
       fc.property(source, (text) => {
         for (const reference of scanTwigTemplateReferences(text)) {
           expect(reference.range.start).toBeGreaterThanOrEqual(0);
@@ -118,7 +118,7 @@ describe('Twig lexer', () => {
 
 describe('configuration and console output', () => {
   it('reads YAML, JSON, composer.json, twig.yaml and import maps without throwing', () => {
-    fc.assert(
+    return fc.assert(
       fc.property(fc.oneof(source, fc.json()), (text) => {
         parseYaml(text);
         parseJsonLoosely(text);
@@ -131,7 +131,7 @@ describe('configuration and console output', () => {
   });
 
   it('reads a Stimulus action descriptor at any offset without throwing', () => {
-    fc.assert(
+    return fc.assert(
       fc.property(source, fc.nat(), (text, offset) => {
         parseActionDescriptor(text, text.length === 0 ? 0 : offset % (text.length + 1));
       }),

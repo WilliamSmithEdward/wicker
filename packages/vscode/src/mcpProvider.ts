@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
 
+import { Deferred } from './debounce.js';
 import { McpHttpServer } from './mcpServer.js';
-import { createWickerMcpTools } from './mcpTools.js';
+import { createWickerMcpConfig } from './mcpTools.js';
 import { isEnabled, type SessionManager } from './session.js';
 
 /**
@@ -48,10 +49,12 @@ function mcpEnabled(): boolean {
 
 /**
  * Exposes Wicker's live Symfony/Twig/Stimulus intelligence to VS Code's native
- * MCP registry (`wicker.mcp`) over an authenticated loopback HTTP server.
+ * MCP registry (`wicker.mcp`) over an authenticated loopback Streamable HTTP
+ * server with SSE resource subscriptions, prompts, completions, and MCP Apps.
  */
 export class WickerMcpProvider implements vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<void>();
+  private readonly notifyDeferred = new Deferred<undefined>(400);
   private readonly server: McpHttpServer;
   private readonly disposables: vscode.Disposable[] = [];
   private disposed = false;
@@ -61,7 +64,13 @@ export class WickerMcpProvider implements vscode.Disposable {
     diagnostics: vscode.DiagnosticCollection,
     private readonly version: string,
   ) {
-    this.server = new McpHttpServer({ name: 'wicker', version }, createWickerMcpTools(sessions, diagnostics));
+    this.server = new McpHttpServer(
+      createWickerMcpConfig(sessions, diagnostics, {
+        name: 'wicker',
+        title: 'Wicker Symfony & Twig',
+        version,
+      }),
+    );
 
     const api = vscode as unknown as VsCodeWithMcp;
     const register = api.lm?.registerMcpServerDefinitionProvider;
@@ -99,8 +108,26 @@ export class WickerMcpProvider implements vscode.Disposable {
       this.disposables.push(registration);
     }
 
+    const pushUpdates = (): void => {
+      if (this.disposed || this.server.subscribedUris.size === 0) { return; }
+      this.notifyDeferred.schedule('resources', undefined, () => {
+        if (this.disposed) { return; }
+        for (const uri of this.server.subscribedUris) {
+          this.server.notifyResourceUpdated(uri);
+        }
+      });
+    };
+
     this.disposables.push(
       this.changed,
+      this.notifyDeferred,
+      sessions.onDidChange(() => {
+        if (!this.disposed) {
+          this.server.notifyResourcesListChanged();
+          pushUpdates();
+        }
+      }),
+      sessions.onDidChangeRenderSites(pushUpdates),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration('wicker.enable') || event.affectsConfiguration('wicker.mcp.enabled')) {
           if (!mcpEnabled()) { void this.server.stop(); }

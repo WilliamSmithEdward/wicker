@@ -160,6 +160,13 @@
           "group": "diagnostics"
         }
       ],
+      "editor/context": [
+        {
+          "command": "wicker.explainConnection",
+          "when": "config.wicker.enable && editorLangId =~ /^(twig|php|javascript|typescript|css)$/",
+          "group": "navigation@99"
+        }
+      ],
       "commandPalette": [
         {
           "command": "wicker.showBundleTemplates",
@@ -226,11 +233,46 @@
         ]
       }
     ],
+    "snippets": [
+      {
+        "language": "javascript",
+        "path": "./snippets/stimulus.json"
+      },
+      {
+        "language": "typescript",
+        "path": "./snippets/stimulus.json"
+      }
+    ],
     "semanticTokenTypes": [
       {
         "id": "wickerTemplate",
         "superType": "type",
         "description": "A Twig template name that Wicker resolved to a file."
+      },
+      {
+        "id": "wickerStimulusController",
+        "superType": "class",
+        "description": "A registered Stimulus controller identifier in a Twig template."
+      },
+      {
+        "id": "wickerStimulusMember",
+        "superType": "property",
+        "description": "A declared Stimulus target, value, logical CSS class, outlet, or action method in a Twig template."
+      },
+      {
+        "id": "wickerRoute",
+        "superType": "function",
+        "description": "A registered Symfony route name in a Twig template."
+      },
+      {
+        "id": "wickerComponent",
+        "superType": "class",
+        "description": "A registered Symfony UX Twig or Live Component name in a Twig template."
+      },
+      {
+        "id": "wickerAsset",
+        "superType": "enumMember",
+        "description": "A resolved Symfony AssetMapper logical asset path or importmap entrypoint in a Twig template."
       }
     ],
     "semanticTokenScopes": [
@@ -238,6 +280,21 @@
         "scopes": {
           "wickerTemplate": [
             "entity.name.type"
+          ],
+          "wickerStimulusController": [
+            "entity.name.class"
+          ],
+          "wickerStimulusMember": [
+            "variable.other.property"
+          ],
+          "wickerRoute": [
+            "entity.name.function"
+          ],
+          "wickerComponent": [
+            "entity.name.class"
+          ],
+          "wickerAsset": [
+            "variable.other.enummember"
           ]
         }
       }
@@ -437,6 +494,11 @@
         "command": "wicker.showProjectInfo",
         "title": "Wicker: Show diagnostics",
         "shortTitle": "Show diagnostics",
+        "enablement": "config.wicker.enable"
+      },
+      {
+        "command": "wicker.explainConnection",
+        "title": "Wicker: Explain this connection",
         "enablement": "config.wicker.enable"
       },
       {

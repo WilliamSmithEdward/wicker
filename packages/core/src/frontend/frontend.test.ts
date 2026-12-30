@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { FrontendIndex } from './index.js';
 import { javascriptTokens } from './javascript.js';
-import { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes } from './references.js';
+import { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes, stimulusControllerOutletEdit } from './references.js';
 import { responseAccessAt } from './responseAccess.js';
 import { endpointActions, routeForUrl, routesFromDebug, type SymfonyRoute } from './routes.js';
 import { typescriptSourceForJavascript } from './sourceMaps.js';
@@ -895,5 +895,40 @@ class RealController {
     expect(stimulusControllerContextAt(typing, typingInfo, typing.indexOf('  con') + '  con'.length))
       .toMatchObject({ kind: 'class-body-member', name: 'con' });
     expect(stimulusControllerContextAt(typing, typingInfo, typing.indexOf('const x'))).toBeUndefined();
+  });
+
+  it('rewrites stimulus_controller() calls to attach an outlet cleanly across argument forms', () => {
+    const apply = (src: string, outlet = 'counter', sel = "[data-controller~='counter']"): string | undefined => {
+      const ref = scanFrontend(src, true).references.find((r) => r.kind === 'controller');
+      if (!ref) { return undefined; }
+      const edit = stimulusControllerOutletEdit(src, ref.range, outlet, sel);
+      if (!edit) { return undefined; }
+      if (edit.alreadyBound) { return src; }
+      return `${src.slice(0, edit.offset)}${edit.text}${src.slice(edit.offset)}`;
+    };
+
+    expect(apply("{{ stimulus_controller('sender') }}")).toBe(
+      `{{ stimulus_controller('sender', {}, {}, { 'counter': "[data-controller~='counter']" }) }}`,
+    );
+    expect(apply("{{ stimulus_controller('sender', { count: 1 }) }}")).toBe(
+      `{{ stimulus_controller('sender', { count: 1 }, {}, { 'counter': "[data-controller~='counter']" }) }}`,
+    );
+    expect(apply("{{ stimulus_controller('sender', {}, { loading: 'spin' }) }}")).toBe(
+      `{{ stimulus_controller('sender', {}, { loading: 'spin' }, { 'counter': "[data-controller~='counter']" }) }}`,
+    );
+    expect(apply("{{ stimulus_controller('sender', {}, {}, { other: '.other' }) }}")).toBe(
+      `{{ stimulus_controller('sender', {}, {}, { other: '.other', 'counter': "[data-controller~='counter']" }) }}`,
+    );
+    expect(apply("{{ stimulus_controller('sender', {}, {}, {}) }}")).toBe(
+      `{{ stimulus_controller('sender', {}, {}, { 'counter': "[data-controller~='counter']" }) }}`,
+    );
+    expect(apply("{{ stimulus_controller('sender', controllerValues: { count: 1 }) }}")).toBe(
+      `{{ stimulus_controller('sender', controllerValues: { count: 1 }, controllerOutlets: { 'counter': "[data-controller~='counter']" }) }}`,
+    );
+    // Already bound outlet is detected as a no-op.
+    const existing = "{{ stimulus_controller('sender', {}, {}, { 'counter': '#c' }) }}";
+    expect(apply(existing)).toBe(existing);
+    // Non-literal outlets argument is declined rather than mangled.
+    expect(apply("{{ stimulus_controller('sender', {}, {}, dynamicOutlets) }}")).toBeUndefined();
   });
 });

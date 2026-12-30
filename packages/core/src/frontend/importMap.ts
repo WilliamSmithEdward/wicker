@@ -107,3 +107,59 @@ function matching(tokens: readonly PhpToken[], open: number): number {
   }
   return tokens.length;
 }
+
+/**
+ * Computes an insertion edit adding a local asset entry to `importmap.php`,
+ * or `undefined` when the specifier is already declared or the file does not
+ * have a recognizable top-level `return [ ... ];` array.
+ */
+export function importMapInsertEdit(
+  source: string,
+  specifier: string,
+  projectPath: string,
+): { readonly offset: number; readonly text: string } | undefined {
+  if (specifier.length === 0 || parseImportMap(source).some((entry) => entry.specifier === specifier)) {
+    return undefined;
+  }
+  const tokens = significantTokens(source);
+  const start = tokens.findIndex((token, index) =>
+    token.text === 'return' && tokens[index + 1]?.text === '[');
+  if (start < 0) { return undefined; }
+  const openIdx = start + 1;
+  const closeIdx = matching(tokens, openIdx);
+  if (closeIdx >= tokens.length || tokens[closeIdx]?.text !== ']') { return undefined; }
+
+  const openToken = tokens[openIdx]!;
+  const closeToken = tokens[closeIdx];
+  const prevToken = tokens[closeIdx - 1];
+  const inner = source.slice(openToken.end, closeToken.start);
+  const indentMatch = /\n([ \t]+)\S/.exec(inner);
+  const indent = indentMatch?.[1] ?? '    ';
+  const eol = source.includes('\r\n') ? '\r\n' : '\n';
+  const escapedSpec = specifier.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const normalized = normalizeProjectPath(projectPath);
+  if (normalized === undefined) { return undefined; }
+  const relPath = normalized.startsWith('./') ? normalized : `./${normalized}`;
+  const escapedPath = relPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const entry = `${indent}'${escapedSpec}' => [${eol}${indent}${indent}'path' => '${escapedPath}',${eol}${indent}],${eol}`;
+
+  if (prevToken === undefined || prevToken === openToken) {
+    return { offset: closeToken.start, text: `${eol}${entry}` };
+  }
+  const needsComma = prevToken.text !== ',';
+  const between = source.slice(prevToken.end, closeToken.start);
+  const hasNewlineBeforeClose = between.includes('\n');
+  if (needsComma) {
+    return {
+      offset: prevToken.end,
+      text: `,${hasNewlineBeforeClose ? '' : eol}${eol}${entry}`.replace(`${eol}${eol}`, eol),
+    };
+  }
+  // Insert right before the closing `]` line's leading whitespace so formatting stays aligned.
+  const lineStart = source.lastIndexOf('\n', closeToken.start - 1) + 1;
+  const prefix = source.slice(lineStart, closeToken.start);
+  if (/^[ \t]*$/.test(prefix) && hasNewlineBeforeClose) {
+    return { offset: lineStart, text: entry };
+  }
+  return { offset: closeToken.start, text: `${eol}${entry}` };
+}

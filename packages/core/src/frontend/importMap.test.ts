@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { parseImportMap } from './importMap.js';
+import { importMapInsertEdit, parseImportMap } from './importMap.js';
 
 /** The shape Symfony's own tooling writes, trimmed from the live application. */
 const SOURCE = `<?php
@@ -64,5 +64,42 @@ describe('parseImportMap', () => {
       'react' => ['version' => '19.3.0'],
     ];`;
     expect(parseImportMap(computed).map((entry) => entry.specifier)).toEqual(['app', 'react']);
+  });
+});
+
+describe('importMapInsertEdit', () => {
+  const apply = (source: string, specifier: string, projectPath: string): string | undefined => {
+    const edit = importMapInsertEdit(source, specifier, projectPath);
+    if (!edit) { return undefined; }
+    return `${source.slice(0, edit.offset)}${edit.text}${source.slice(edit.offset)}`;
+  };
+
+  it('inserts a new local entry before the closing bracket and stays parseable', () => {
+    const updated = apply(SOURCE, '#app/format', 'assets/utils/format.js');
+    expect(updated).toBeDefined();
+    const parsed = parseImportMap(updated!);
+    expect(parsed.find((e) => e.specifier === '#app/format')).toMatchObject({
+      specifier: '#app/format',
+      projectPath: 'assets/utils/format.js',
+    });
+  });
+
+  it('adds a missing comma when the previous entry lacks a trailing comma', () => {
+    const noTrailing = `<?php\nreturn [\n    'app' => ['path' => './assets/app.js']\n];\n`;
+    const updated = apply(noTrailing, 'utils/date', 'assets/utils/date.js');
+    expect(updated).toBeDefined();
+    expect(parseImportMap(updated!).map((e) => e.specifier)).toEqual(['app', 'utils/date']);
+  });
+
+  it('handles an empty return array', () => {
+    const empty = `<?php\nreturn [];\n`;
+    const updated = apply(empty, 'app', 'assets/app.js');
+    expect(updated).toBeDefined();
+    expect(parseImportMap(updated!).map((e) => e.specifier)).toEqual(['app']);
+  });
+
+  it('declines an already-declared specifier or a file with no return array', () => {
+    expect(importMapInsertEdit(SOURCE, '#app/dates', 'assets/utils/dates.js')).toBeUndefined();
+    expect(importMapInsertEdit('<?php // empty', 'app', 'assets/app.js')).toBeUndefined();
   });
 });

@@ -1,4 +1,4 @@
-import { resolveOutletReference, stimulusSource, type FrontendReference, type OffsetRange, type StimulusController, type StimulusSource } from '@wicker/core';
+import { resolveOutletReference, stimulusControllerOutletEdit, stimulusSource, type FrontendReference, type OffsetRange, type StimulusController, type StimulusSource } from '@wicker/core';
 import * as vscode from 'vscode';
 
 import { readDocumentText, readSourceText, scanOf, stimulusMemberName } from './frontendProject.js';
@@ -119,7 +119,7 @@ export async function connectOutlet(sessions: SessionManager, uri: vscode.Uri, o
   if (!controller || initialSource === undefined) { return false; }
   const initialFound = scanOf(session, path, initialSource, true).references.find((entry) =>
     entry.kind === 'controller' && entry.name === name && offset >= entry.range.start && offset <= entry.range.end);
-  if (initialFound === undefined || attributeEnd(initialSource, initialFound.range) === undefined) { return false; }
+  if (initialFound === undefined || !canConnectOutletAt(initialSource, initialFound.range)) { return false; }
 
   const chosen = peer ?? (await vscode.window.showQuickPick(
     controllers.filter((entry) => entry.name !== name).map((entry) => ({ label: entry.name, description: entry.projectPath })),
@@ -133,16 +133,25 @@ export async function connectOutlet(sessions: SessionManager, uri: vscode.Uri, o
   if (source === undefined) { return false; }
   const found = scanOf(session, path, source, true).references.find((entry) =>
     entry.kind === 'controller' && entry.name === name && offset >= entry.range.start && offset <= entry.range.end);
-  const end = found === undefined ? undefined : attributeEnd(source, found.range);
-  if (found === undefined || end === undefined) { return false; }
+  if (found === undefined) { return false; }
 
   const edit = new vscode.WorkspaceEdit();
-  const attribute = `data-${name}-${chosen}-outlet`;
-  // The tag this element opens with, so a binding already there is not written twice.
-  const tagEnd = source.indexOf('>', end);
-  const tag = source.slice(Math.max(0, source.lastIndexOf('<', found.range.start)), tagEnd === -1 ? undefined : tagEnd + 1);
-  if (!tag.includes(`${attribute}=`)) {
-    edit.insert(uri, document.positionAt(end), ` ${attribute}="[data-controller~='${chosen}']"`);
+  const selector = `[data-controller~='${chosen}']`;
+  const end = attributeEnd(source, found.range);
+  if (end !== undefined) {
+    const attribute = `data-${name}-${chosen}-outlet`;
+    // The tag this element opens with, so a binding already there is not written twice.
+    const tagEnd = source.indexOf('>', end);
+    const tag = source.slice(Math.max(0, source.lastIndexOf('<', found.range.start)), tagEnd === -1 ? undefined : tagEnd + 1);
+    if (!tag.includes(`${attribute}=`)) {
+      edit.insert(uri, document.positionAt(end), ` ${attribute}="${selector}"`);
+    }
+  } else {
+    const helperEdit = stimulusControllerOutletEdit(source, found.range, chosen, selector);
+    if (helperEdit === undefined) { return false; }
+    if (!helperEdit.alreadyBound) {
+      edit.insert(uri, document.positionAt(helperEdit.offset), helperEdit.text);
+    }
   }
 
   const controllerUri = session.uriOf(controller.projectPath);
@@ -194,19 +203,22 @@ function createController(session: ProjectSession, controllers: readonly Stimulu
 }
 
 /**
- * Offers to reach another controller from this element through an outlet.
- *
- * Only where the controller is written as an attribute: the edit adds a
- * sibling attribute, and a `stimulus_controller()` call takes its outlets as
- * an argument this does not rewrite.
+ * Offers to reach another controller from this element through an outlet,
+ * whether the controller is bound via `data-controller="..."` or
+ * `stimulus_controller('...')`.
  */
 function connectAction(document: vscode.TextDocument, source: string, found: FrontendReference): vscode.CodeAction[] {
-  if (attributeEnd(source, found.range) === undefined) { return []; }
+  if (!canConnectOutletAt(source, found.range)) { return []; }
   const action = new vscode.CodeAction(`Connect ${found.name} to another controller through an outlet...`,
     vscode.CodeActionKind.RefactorRewrite);
   action.command = { command: 'wicker.connectOutlet', title: 'Connect through an outlet',
     arguments: [document.uri, found.range.start, found.name] };
   return [action];
+}
+
+function canConnectOutletAt(source: string, range: OffsetRange): boolean {
+  return attributeEnd(source, range) !== undefined
+    || stimulusControllerOutletEdit(source, range, '__probe__', '') !== undefined;
 }
 
 /**

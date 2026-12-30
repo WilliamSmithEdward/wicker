@@ -8,26 +8,24 @@ import {
   clearCache,
   describeKind,
   forgetDocument,
-  isSupported,
   templateReferenceAt,
-  templateReferencesIn,
   type DocumentTemplateReference,
 } from './references.js';
 import { Deferred } from './debounce.js';
-import { severityFromSettings } from './severity.js';
+import { collectDiagnosticsForDocument, isCheckableDocument } from './diagnostics.js';
+import { TwigDocumentHighlightProvider } from './documentHighlights.js';
+import { explainConnection } from './explainConnection.js';
 import { counted } from './text.js';
-import { describeImportMap, missingImportDiagnostics } from './importDiagnostics.js';
-import { stimulusMemberDiagnostics, unusedStimulusMemberDiagnostics } from './stimulusDiagnostics.js';
+import { describeImportMap } from './importDiagnostics.js';
 import { ImportExtensionActionProvider } from './importActions.js';
 import { StimulusMemberActionProvider, connectOutlet } from './stimulusActions.js';
 import { StimulusCodeLensProvider } from './stimulusCodeLens.js';
 import { UnusedStimulusActionProvider } from './stimulusUnusedActions.js';
 import { WickerInlayHintsProvider } from './inlayHints.js';
-import { LiveComponentProvider, liveComponentDiagnostics } from './liveComponents.js';
+import { LiveComponentProvider } from './liveComponents.js';
 import { ConsoleMemory } from './consoleMemory.js';
 import { describeTimings } from './consoleTimings.js';
 import { RenderedByProvider } from './renderedBy.js';
-import { routeDiagnostics } from './routeDiagnostics.js';
 import {
   SEMANTIC_TOKENS_LEGEND,
   TemplateNameDecorator,
@@ -37,8 +35,8 @@ import { StimulusMemberDecorator } from './stimulusDecorations.js';
 import { SessionManager, type ProjectSession } from './session.js';
 import { WickerSidebar, type SidebarNode } from './sidebar.js';
 import { TwigVariableProvider } from './twigVariables.js';
-import { TwigCallableProvider, twigCallableDiagnostics } from './twigCallables.js';
-import { TwigBlockProvider, twigBlockDiagnostics } from './twigBlocks.js';
+import { TwigCallableProvider } from './twigCallables.js';
+import { TwigBlockProvider } from './twigBlocks.js';
 import { TwigComponentProvider } from './twigComponents.js';
 import { FrontendProvider } from './frontendProvider.js';
 import { fileLink, hoverMarkdown, inlineCode } from './hoverFormat.js';
@@ -105,10 +103,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
 
   const refreshDiagnostics = (document: vscode.TextDocument): void => {
     if (state.disposed) { return; }
-    // Scripts are not "supported" in the template sense, but their imports are
-    // checkable and nothing else in the editor checks them.
-    const script = /\.[jt]s$/.test(document.uri.path);
-    if (!isSupported(document) && !script) {
+    if (!isCheckableDocument(document)) {
       return;
     }
     const session = sessions.sessionFor(document);
@@ -116,13 +111,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
       diagnostics.delete(document.uri);
       return;
     }
-    diagnostics.set(document.uri, script
-      ? [...missingImportDiagnostics(sessions, session, document),
-        ...unusedStimulusMemberDiagnostics(sessions, session, document)]
-      : [...buildDiagnostics(session, document), ...twigCallableDiagnostics(session, document),
-        ...routeDiagnostics(sessions, session, document), ...twigBlockDiagnostics(sessions, session, document),
-        ...liveComponentDiagnostics(sessions, session, document),
-        ...stimulusMemberDiagnostics(sessions, session, document)]);
+    diagnostics.set(document.uri, collectDiagnosticsForDocument(sessions, session, document));
   };
 
   const refreshAllDiagnostics = (): void => {
@@ -268,6 +257,7 @@ function registerProviders(
     // Twig only: in PHP the names are decorated, so the PHP extension keeps
     // the one semantic tokens slot VS Code gives a document.
     vscode.languages.registerDocumentSemanticTokensProvider(TWIG_SELECTOR, semanticTokens, SEMANTIC_TOKENS_LEGEND),
+    vscode.languages.registerDocumentHighlightProvider(TWIG_SELECTOR, new TwigDocumentHighlightProvider(sessions)),
     vscode.languages.registerCodeActionsProvider(SELECTOR, new CreateTemplateActionProvider(sessions), CreateTemplateActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(TWIG_SELECTOR, new StimulusMemberActionProvider(sessions), StimulusMemberActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new ImportExtensionActionProvider(sessions), ImportExtensionActionProvider.metadata),
@@ -299,6 +289,7 @@ function registerCommands(
     vscode.commands.registerCommand('wicker.goToStimulusController', () => goToStimulusController(sessions)),
     vscode.commands.registerCommand('wicker.goToComponent', () => goToComponent(sessions)),
     vscode.commands.registerCommand('wicker.showProjectInfo', (node?: SidebarNode) => showProjectInfo(sessions, output, node)),
+    vscode.commands.registerCommand('wicker.explainConnection', () => explainConnection(sessions, output)),
     vscode.commands.registerCommand('wicker.connectOutlet', (uri: vscode.Uri, offset: number, name: string, peer?: string) =>
       connectOutlet(sessions, uri, offset, name, peer)),
   );
@@ -424,7 +415,7 @@ function registerEventListeners(
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (event.contentChanges.length === 0) { return; }
       const changed = event.document;
-      if (!isSupported(changed) && !/\.[jt]s$/.test(changed.uri.path)) {
+      if (!isCheckableDocument(changed)) {
         return;
       }
       afterTyping.schedule(changed.uri.toString(), changed, (document) => {
@@ -569,45 +560,4 @@ function hoverContent(
   }
 
   return markdown;
-}
-
-function buildDiagnostics(
-  session: ProjectSession,
-  document: vscode.TextDocument,
-): vscode.Diagnostic[] {
-  const severity = severityFromSettings('missingTemplate', 'error');
-  if (severity === undefined) {
-    return [];
-  }
-
-  const result: vscode.Diagnostic[] = [];
-  for (const reference of templateReferencesIn(document)) {
-    // One of several candidates Twig tries in turn; a missing file is normal.
-    if (reference.isCandidateList) {
-      continue;
-    }
-    if (session.lookup(reference.templateName) !== undefined) {
-      continue;
-    }
-
-    const parsed = parseTemplateName(reference.templateName);
-    const unregistered = parsed.ok && parsed.value.namespace !== null &&
-      !session.index.allNames().some((name) => name.startsWith(`@${parsed.value.namespace}/`));
-    // Bundle namespaces come from the console. One it has not yet answered
-    // for is not unregistered, so the report waits rather than flashing red.
-    if (unregistered && session.consolePending) {
-      continue;
-    }
-    const message = !parsed.ok
-      ? parsed.problem.message
-      : unregistered
-        ? `Twig namespace "@${parsed.value.namespace}" is not registered in this project.`
-        : `Template "${reference.templateName}" was not found.`;
-
-    const diagnostic = new vscode.Diagnostic(reference.nameRange, message, severity);
-    diagnostic.source = 'wicker';
-    diagnostic.code = parsed.ok ? 'template-not-found' : parsed.problem.kind;
-    result.push(diagnostic);
-  }
-  return result;
 }

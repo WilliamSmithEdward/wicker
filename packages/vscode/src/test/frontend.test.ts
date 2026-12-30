@@ -1296,9 +1296,16 @@ class WickerFrontendTestController {
       assert.match(js.getText(), /static outlets = \['wicker-peer'\];/);
       // The declaration opened beside the template; put the layout back.
       await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
-      // The helper form takes its outlets as an argument, which is not rewritten.
+      // The helper form also connects through an outlet, rewriting the
+      // stimulus_controller() call and declaring static outlets in the controller.
+      await replace(js, originals.js);
       const helper = await fixes(`<div {{ stimulus_controller('wicker-te§st') }}></div>`);
-      assert.ok(!helper.some((action) => action.title.startsWith('Connect')));
+      const helperConnect = helper.find((action) => action.title.startsWith('Connect wicker-test to another controller'));
+      assert.ok(helperConnect?.command, `expected helper connect action, got ${helper.map((a) => a.title).join(', ') || 'none'}`);
+      assert.equal(await vscode.commands.executeCommand(helperConnect.command.command, ...helperConnect.command.arguments!, 'wicker-peer'), true);
+      assert.ok(page.getText().includes("'wicker-peer': \"[data-controller~='wicker-peer']\""));
+      assert.match(js.getText(), /static outlets = \['wicker-peer'\];/);
+      await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
     } finally {
       await replace(js, originals.js);
       await replace(peer, originals.peer);
@@ -1320,6 +1327,72 @@ class WickerFrontendTestController {
       assert.match(js.getText(), /import '\.\/wicker_peer_controller\.ts';/);
     } finally {
       await replace(js, original);
+    }
+  });
+
+  test('registers a missing local bare specifier in importmap.php and highlights resolved Twig Stimulus links', async () => {
+    const originalJs = js.getText();
+    const originalPage = page.getText();
+    const importMapUri = uri('importmap.php');
+    const originalImportMap = await vscode.workspace.fs.readFile(importMapUri);
+    try {
+      // 1. Missing bare specifier matching a local mapped asset offers Quick Fix to edit importmap.php.
+      await replace(js, `${jsSource}\nimport '#app/controllers/wicker_test_controller';\n`);
+      const bareDiag = (): vscode.Diagnostic | undefined =>
+        vscode.languages.getDiagnostics(js.uri).find((entry) => entry.code === 'unknown-import-specifier');
+      await until(() => bareDiag() !== undefined, 'missing bare specifier should be reported');
+      const offered = (await vscode.commands.executeCommand<vscode.CodeAction[]>(
+        'vscode.executeCodeActionProvider', js.uri, bareDiag()!.range, vscode.CodeActionKind.QuickFix.value)) ?? [];
+      const register = offered.find((action) => action.title.includes('importmap.php') && action.title.includes('wicker_test_controller'));
+      assert.ok(register?.edit, `expected importmap.php quick fix, got ${offered.map((a) => a.title).join(', ') || 'none'}`);
+      assert.ok(await vscode.workspace.applyEdit(register.edit));
+      const importMapDoc = await vscode.workspace.openTextDocument(importMapUri);
+      assert.ok(importMapDoc.getText().includes("'#app/controllers/wicker_test_controller'"));
+      assert.ok(importMapDoc.getText().includes('./assets/controllers/wicker_test_controller.js'));
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+
+      // 2. Logical CSS class hover explains logical slot and optional presence check.
+      await replace(js, jsSource.replace("static targets = ['output'];", "static targets = ['output'];\n  static classes = ['loading'];"));
+      const markup = `<div {{ stimulus_controller('wicker-test', {}, { loading: 'opacity-50' }) }} data-action="click->wicker-test#refresh"><output data-wicker-test-target="output"></output><span data-wicker-test-target="missing"></span><a href="{{ path('wicker_test_json') }}">API</a></div>`;
+      await replace(page, markup);
+      const classHover = await hoverTextOf(page, markup.replace('loading', 'load§ing'));
+      assert.match(classHover, /logical Stimulus CSS class slot/);
+      assert.match(classHover, /hasLoadingClass/);
+
+      // 3. Semantic highlighting colours resolved Stimulus controller, declared members, and resolved route,
+      //    while leaving undeclared Stimulus members uncoloured.
+      await replace(page, markup);
+      const semTokens = await vscode.commands.executeCommand<vscode.SemanticTokens | undefined>(
+        'vscode.provideDocumentSemanticTokens', page.uri);
+      assert.ok(semTokens && semTokens.data.length >= 20, 'expected semantic tokens for Twig Stimulus & route links');
+      const tokenRanges: vscode.Range[] = [];
+      let line = 0;
+      let char = 0;
+      for (let i = 0; i + 4 < semTokens.data.length; i += 5) {
+        const dLine = semTokens.data[i]!;
+        const dStart = semTokens.data[i + 1]!;
+        const len = semTokens.data[i + 2]!;
+        line += dLine;
+        char = dLine === 0 ? char + dStart : dStart;
+        tokenRanges.push(new vscode.Range(line, char, line, char + len));
+      }
+      const posOf = (needle: string): vscode.Position => page.positionAt(page.getText().indexOf(needle) + 2);
+      assert.ok(tokenRanges.some((r) => r.contains(posOf('wicker-test'))), 'resolved Stimulus controller should be highlighted');
+      assert.ok(tokenRanges.some((r) => r.contains(posOf('loading'))), 'declared Stimulus class should be highlighted');
+      assert.ok(tokenRanges.some((r) => r.contains(posOf('refresh'))), 'declared Stimulus action should be highlighted');
+      assert.ok(tokenRanges.some((r) => r.contains(posOf('"output"'))), 'declared Stimulus target should be highlighted');
+      assert.ok(tokenRanges.some((r) => r.contains(posOf('wicker_test_json'))), 'resolved route should be highlighted');
+      assert.ok(!tokenRanges.some((r) => r.contains(posOf('missing'))), 'undeclared Stimulus target must stay unhighlighted');
+
+      // 4. DocumentHighlightProvider links all bindings belonging to a Stimulus controller in Twig.
+      const highlights = await vscode.commands.executeCommand<vscode.DocumentHighlight[]>(
+        'vscode.executeDocumentHighlights', page.uri, posOf('wicker-test'));
+      assert.ok((highlights?.length ?? 0) >= 4, `expected controller mount + linked bindings highlighted, got ${highlights?.length ?? 0}`);
+    } finally {
+      await vscode.workspace.fs.writeFile(importMapUri, originalImportMap);
+      await replace(js, originalJs);
+      await replace(page, originalPage);
+      await vscode.commands.executeCommand('wicker.reindex');
     }
   });
 

@@ -18,13 +18,13 @@ export { InMemoryFileSystem } from './fs/inMemoryFileSystem.js';
 export { NodeFileSystem } from './fs/nodeFileSystem.js';
 export { STIMULUS_VALUE_TYPES, stimulusCallbackOwners, stimulusClassProperties, stimulusControllerContextAt, stimulusDeclarationRanges, stimulusGeneratedMembers, stimulusIdentifier, stimulusMemberUseRanges, stimulusSource, stimulusOutletProperties, stimulusOutletStem, stimulusTargetProperties, stimulusValueProperties, type GeneratedMember, type StimulusController, type StimulusControllerContext, type StimulusSource, type StimulusMember, type StimulusDispatch, type StimulusStaticDeclaration, type StimulusStaticKind, type StimulusValue, type CallbackOwner } from './frontend/stimulus.js';
 export { AssetMap, assetExcluded, assetMapperSettings, type AssetMapperSettings, type AssetRoot, type MappedAsset } from './frontend/assetMap.js';
-export { parseImportMap, type ImportMapEntry } from './frontend/importMap.js';
+export { importMapInsertEdit, parseImportMap, type ImportMapEntry } from './frontend/importMap.js';
 export { cssImports, cssUrls, type CssImport } from './frontend/cssImports.js';
 export { importSpecifiers, resolveRelativeImport, type ImportSpecifier } from './frontend/imports.js';
 export { parseActionDescriptor, ACTION_OPTIONS, COMMON_EVENTS, DEFAULT_EVENTS, EVENT_TARGETS, KEY_FILTERS, type ActionDescriptor } from './frontend/actionDescriptor.js';
 export { resolveOutletReference, controllerForReference, outletAccessAt, outletUseRanges,
   type OutletAccess } from './frontend/outlets.js';
-export { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes, stimulusHtmlName, type FrontendReference, type FrontendScan } from './frontend/references.js';
+export { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes, stimulusControllerOutletEdit, stimulusHtmlName, type FrontendReference, type FrontendScan } from './frontend/references.js';
 export { routesFromDebug, routeForUrl, endpointActions, type SymfonyRoute, type EndpointAction, type ResponseField } from './frontend/routes.js';
 export { FrontendIndex, fetchValueReferences, type FrontendFile, type EndpointUse,
   type IncomingReference } from './frontend/index.js';
@@ -104,7 +104,7 @@ export { twigBlocks, twigEmbeds, twigBlockCalls, hasDynamicBlockCall, hasSelfFor
 export { liveComponentSource, liveReferences, type LiveComponentSource, type LiveMember, type LiveReference } from './twig/liveComponents.js';
 export { componentsFromDebug, componentClassSource, anonymousComponentProps,
   type TwigComponent, type ComponentProp } from './twig/components.js';
-export { componentReferenceAt, type ComponentReference } from './twig/componentReferences.js';
+export { componentReferenceAt, scanComponentReferences, type ComponentReference, type ComponentUsage } from './twig/componentReferences.js';
 export {
   twigCallablesFromDebug,
   callableGroup,

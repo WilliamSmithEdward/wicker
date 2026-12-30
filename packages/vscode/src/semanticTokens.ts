@@ -1,31 +1,57 @@
+import {
+  resolveOutletReference,
+  scanComponentReferences,
+  stimulusHtmlName,
+  type StimulusController,
+} from '@wicker/core';
 import * as vscode from 'vscode';
 
+import {
+  frontendIndex,
+  generatedAliasPath,
+  readDocumentText,
+  scanOf,
+  stimulusControllers,
+  stimulusMemberName,
+} from './frontendProject.js';
+import { enginePathOf } from './paths.js';
+import { rangeOf } from './ranges.js';
 import { templateReferencesIn } from './references.js';
-import type { SessionManager } from './session.js';
+import type { ProjectSession, SessionManager } from './session.js';
 
 /**
- * The token type given to a template name that resolves to a file.
+ * Custom semantic token types Wicker contributes for resolved Symfony, Twig,
+ * Stimulus, Component, Route, and AssetMapper links inside Twig templates.
  *
- * Contributed rather than reused from the standard set, so a theme or a user
- * can colour Wicker's conclusions without also recolouring every type name in
- * every language. `package.json` declares it with `type` as its super type, so
- * a theme that has never heard of Wicker still colours it sensibly.
+ * Each type declares a standard `superType` and fallback TextMate scope in
+ * `package.json`, so every theme colours them distinctly out of the box while
+ * remaining individually customizable via `editor.semanticTokenColorCustomizations`.
+ *
+ * Unresolved names are deliberately left in the plain string/attribute colour:
+ * colouring an unresolved name would claim an understanding Wicker does not have.
  */
-const TEMPLATE_TOKEN_TYPE = 'wickerTemplate';
+const TOKEN_TYPES = [
+  'wickerTemplate',
+  'wickerStimulusController',
+  'wickerStimulusMember',
+  'wickerRoute',
+  'wickerComponent',
+  'wickerAsset',
+] as const;
 
-export const SEMANTIC_TOKENS_LEGEND = new vscode.SemanticTokensLegend([TEMPLATE_TOKEN_TYPE]);
+type WickerTokenType = typeof TOKEN_TYPES[number];
+
+export const SEMANTIC_TOKENS_LEGEND = new vscode.SemanticTokensLegend([...TOKEN_TYPES]);
+
+interface TokenSpan {
+  readonly range: vscode.Range;
+  readonly type: WickerTokenType;
+}
 
 /**
- * Colours the template names in Twig the extension was able to resolve.
- *
- * A grammar paints every string alike, because at that point a template name
- * and a CSS class are both just quoted text. This runs after the index is
- * built and recolours only the names that actually reach a file, which makes
- * the bridge visible in the code rather than only on hover.
- *
- * Unresolved names are deliberately left in the plain string colour: they
- * already carry a diagnostic, and colouring them here would say Wicker
- * understood something it did not.
+ * Colours resolved Twig template names, Stimulus controllers & declared
+ * members, Symfony routes, Twig/Live Components, and mapped AssetMapper assets
+ * inside Twig templates.
  */
 export class TemplateSemanticTokensProvider implements vscode.DocumentSemanticTokensProvider {
   private readonly changed = new vscode.EventEmitter<void>();
@@ -53,11 +79,128 @@ export class TemplateSemanticTokensProvider implements vscode.DocumentSemanticTo
       return undefined;
     }
 
-    const builder = new vscode.SemanticTokensBuilder(SEMANTIC_TOKENS_LEGEND);
+    const spans: TokenSpan[] = [];
     for (const range of resolvedNameRanges(document, session)) {
-      builder.push(range, TEMPLATE_TOKEN_TYPE);
+      spans.push({ range, type: 'wickerTemplate' });
+    }
+    collectFrontendTokens(this.sessions, session, document, spans);
+
+    spans.sort((a, b) => a.range.start.compareTo(b.range.start) || a.range.end.compareTo(b.range.end));
+
+    const builder = new vscode.SemanticTokensBuilder(SEMANTIC_TOKENS_LEGEND);
+    let lastEnd: vscode.Position | undefined;
+    for (const span of spans) {
+      if (span.range.start.line !== span.range.end.line || span.range.isEmpty) { continue; }
+      if (lastEnd !== undefined && span.range.start.isBefore(lastEnd)) { continue; }
+      builder.push(span.range, span.type);
+      lastEnd = span.range.end;
     }
     return builder.build();
+  }
+}
+
+function collectFrontendTokens(
+  sessions: SessionManager,
+  session: ProjectSession,
+  document: vscode.TextDocument,
+  out: TokenSpan[],
+): void {
+  const projectPath = session.relativePathOf(enginePathOf(document.uri));
+  if (projectPath === undefined || !projectPath.endsWith('.twig')) { return; }
+  const source = readDocumentText(document);
+  if (source === undefined) { return; }
+
+  const scan = scanOf(session, projectPath, source, true);
+  const controllers = stimulusControllers(sessions, session);
+  const controllerMap = new Map<string, StimulusController>(controllers.map((c) => [c.name, c]));
+  const fIndex = frontendIndex(sessions, session);
+
+  const memberDeclared = (controllerName: string, kind: 'action' | 'target' | 'value' | 'class' | 'outlet', memberName: string): boolean => {
+    const ctrl = controllerMap.get(controllerName);
+    if (!ctrl) { return false; }
+    const info = fIndex.get(ctrl.projectPath)?.stimulus;
+    if (!info) { return false; }
+    const list = kind === 'action' ? info.actions
+      : kind === 'target' ? info.targets
+        : kind === 'value' ? info.values
+          : kind === 'class' ? info.classes : info.outlets;
+    if (list.some((m) => m.name === memberName)) { return true; }
+    if (kind === 'value' || kind === 'class') {
+      const target = stimulusHtmlName(memberName).replaceAll('_', '-');
+      return list.some((m) => stimulusHtmlName(m.name).replaceAll('_', '-') === target);
+    }
+    return false;
+  };
+
+  for (const ref of scan.references) {
+    if (ref.kind === 'controller') {
+      if (controllerMap.has(ref.name)) {
+        out.push({ range: rangeOf(document, ref.range), type: 'wickerStimulusController' });
+      }
+      continue;
+    }
+
+    if (ref.kind === 'outlet') {
+      const resolved = resolveOutletReference(ref, controllers);
+      if (!resolved?.controller) { continue; }
+      if (!ref.controller && controllerMap.has(resolved.controller)) {
+        out.push({
+          range: rangeOf(document, { start: ref.range.start, end: ref.range.start + resolved.controller.length }),
+          type: 'wickerStimulusController',
+        });
+      }
+      if (memberDeclared(resolved.controller, 'outlet', resolved.name)) {
+        out.push({ range: rangeOf(document, resolved.range), type: 'wickerStimulusMember' });
+      }
+      continue;
+    }
+
+    if (ref.kind === 'action' || ref.kind === 'target' || ref.kind === 'value' || ref.kind === 'class') {
+      const split = stimulusMemberName(ref, controllers);
+      if (split.controllerName === undefined) { continue; }
+      if (split.html && controllerMap.has(split.controllerName)) {
+        out.push({
+          range: rangeOf(document, { start: ref.range.start, end: ref.range.start + split.controllerName.length }),
+          type: 'wickerStimulusController',
+        });
+      }
+      if (split.name.length > 0 && memberDeclared(split.controllerName, ref.kind, split.name)) {
+        out.push({ range: rangeOf(document, split.range), type: 'wickerStimulusMember' });
+      }
+      continue;
+    }
+
+    if (ref.kind === 'route') {
+      if (session.frontend.routes.some((r) => r.name === ref.name || r.canonical === ref.name)) {
+        out.push({ range: rangeOf(document, ref.range), type: 'wickerRoute' });
+      }
+      continue;
+    }
+
+    if (ref.kind === 'asset') {
+      const clean = ref.name.replace(/[?#].*$/, '');
+      if (session.assets.map.lookup(clean) !== undefined) {
+        out.push({ range: rangeOf(document, ref.range), type: 'wickerAsset' });
+      }
+      continue;
+    }
+
+    if (ref.kind === 'entrypoint') {
+      const resolved = session.assets.importMap.some((e) => e.entrypoint && e.specifier === ref.name)
+        || generatedAliasPath(sessions, session, ref.name) !== undefined;
+      if (resolved) {
+        out.push({ range: rangeOf(document, ref.range), type: 'wickerAsset' });
+      }
+    }
+  }
+
+  if (session.components.components.length > 0) {
+    const knownComponents = new Set(session.components.components.map((c) => c.name));
+    for (const usage of scanComponentReferences(source)) {
+      if (knownComponents.has(usage.name)) {
+        out.push({ range: rangeOf(document, usage.range), type: 'wickerComponent' });
+      }
+    }
   }
 }
 

@@ -36,10 +36,13 @@ In the editor today:
   runtime
 - A quick fix that creates the missing file, which declines when the namespace
   is unregistered and there is nowhere correct to put it
-- Template names that resolve coloured, so the references the extension
-  actually understands are visible in the code: in Twig as their own semantic
-  token, `wickerTemplate`, and in PHP with the `wicker.templateName` colour,
-  which leaves PHP's semantic colouring to the PHP extension
+- Resolved links coloured distinctly in Twig templates via semantic tokens
+  (`wickerTemplate`, `wickerStimulusController`, `wickerStimulusMember`,
+  `wickerRoute`, `wickerComponent`, `wickerAsset`), while unresolved names keep
+  the plain string colour; placing the cursor on a Stimulus controller in Twig
+  highlights all of its linked targets, actions, values, classes and outlets in
+  the file, and resolved PHP template names use the `wicker.templateName`
+  colour without replacing PHP's own semantic colouring
 - Twig syntax highlighting, with HTML, JavaScript and CSS embedded
 - "Rendered by" links above a Twig template, opening each PHP render call or
   `#[Template]` attribute that resolves to it, including unsaved PHP edits, and
@@ -476,10 +479,17 @@ whose inherited members are not read.
 Quick fixes write what a binding is already asking for. A controller nothing
 registers is created in the configured directory, in TypeScript when the
 project's controllers are. A method, target, value, class or outlet the
-controller lacks is added to it. A relative import written without its
-extension gains the one that exists. On a `data-controller` attribute, a
-refactoring connects the controller to another through an outlet, declaring
-it in the controller and binding it on the element in one edit.
+controller lacks is added to it, and unused declarations can be removed with
+one quick fix. A relative import written without its extension gains the one
+that exists, and a missing bare specifier matching a local mapped asset offers
+to register itself in `importmap.php`. On a `data-controller` attribute or a
+`stimulus_controller()` call, a refactoring connects the controller to another
+through an outlet, declaring it in the controller and binding it in the
+template in one edit. Stimulus controllers also show mount-count CodeLens links
+above the class, offer JS/TS declaration snippets (`stimulus-*`), and support
+`Wicker: Go to Stimulus Controller...`, `Wicker: Go to Twig Component...`,
+inlay hints (`wicker.inlayHints.enabled`), and `Wicker: Explain this connection`
+from the Command Palette or editor context menu.
 
 JavaScript imports are checked the way the browser resolves them: a relative
 path has to be a mapped asset written with its extension, and a bare specifier
@@ -551,6 +561,39 @@ including unsaved changes, update consumer links and declarations; saved PHP
 and configuration changes refresh runtime registrations. Discovery requires a
 trusted workspace and enabled console execution. No new warnings are added.
 
+### Built-in MCP server for VS Code AI agents
+
+Wicker registers a built-in, zero-dependency Model Context Protocol (MCP)
+server (`Wicker Symfony & Twig`) directly with VS Code's
+`mcpServerDefinitionProviders` registry over an authenticated loopback
+Streamable HTTP endpoint (`127.0.0.1`). Set `wicker.mcp.enabled` to `false`
+(or turn off `wicker.enable`) to disable it.
+
+The server reads directly from Wicker's live `SessionManager` (including
+unsaved editor buffers and cached Symfony console discovery) and supports:
+
+- **Protocol coverage**: negotiates `2025-11-25`, `2025-06-18`, `2025-03-26`
+  and stateless `2026-07-28` (`server/discover`), returns typed `outputSchema`
+  and `structuredContent` alongside text responses, validates `Origin` headers
+  and per-session bearer tokens, and streams live `resources/subscribe` updates
+  over SSE.
+- **13 live tools**: `wicker_project_overview`, `wicker_list_routes`,
+  `wicker_search_templates`, `wicker_inspect_template`,
+  `wicker_inspect_stimulus`, `wicker_list_components`,
+  `wicker_page_dependencies`, `wicker_inspect_controller`,
+  `wicker_twig_callables`, `wicker_search_assets`, `wicker_find_references`,
+  `wicker_diagnostics` (checking open documents or arbitrary unopened files via
+  `files`), and `wicker_reindex`.
+- **Resources, dynamic templates, prompts and completions**: static resources
+  (`wicker://projects`, `wicker://routes`, `wicker://components`,
+  `wicker://stimulus`, `wicker://diagnostics`), parameterized templates
+  (`wicker://template/{name}`, `wicker://stimulus/{controller}`,
+  `wicker://route/{name}`, `wicker://controller/{name}`) with live
+  `completion/complete` suggestions, workflow prompts (`trace-page`,
+  `audit-stimulus-wiring`, `inspect-route`, `verify-changes`), and interactive
+  MCP App views (`ui://wicker/project-dashboard.html`,
+  `ui://wicker/page-graph.html`).
+
 ## Roadmap
 
 Built one capability at a time, each finished before the next starts.
@@ -582,9 +625,10 @@ Next, in order:
    generated members, value types, mapped assets, importmaps and import
    navigation, explanations and a first repair. Since then: action parameters,
    value change callbacks, the loading chain as a browsable tree, CSS `url()`
-   references, and the create and connect edits. Still open: a repair for a
-   missing importmap entry, and connecting controllers written with the
-   `stimulus_controller()` helper. The
+   references, `importmap([...])` arrays, logical CSS class hovers, JS/TS
+   declaration snippets, missing local `importmap.php` entry repairs, the
+   `Wicker: Explain this connection` command, and create/connect edits for both
+   `data-controller` attributes and `stimulus_controller()` helpers. The
    [sprint scope](docs/sprint-stimulus-assetmapper.md) records the status of
    every row.
 2. **Symfony UX and Live Components.** Deepen component workflows through real

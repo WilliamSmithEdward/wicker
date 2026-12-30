@@ -42,6 +42,7 @@ import { TwigBlockProvider, twigBlockDiagnostics } from './twigBlocks.js';
 import { TwigComponentProvider } from './twigComponents.js';
 import { FrontendProvider } from './frontendProvider.js';
 import { fileLink, hoverMarkdown, inlineCode } from './hoverFormat.js';
+import { WickerMcpProvider } from './mcpProvider.js';
 import { goToComponent, goToRoute, goToStimulusController, goToTemplate } from './pickers.js';
 
 const TWIG_SELECTOR: vscode.DocumentFilter[] = [
@@ -71,6 +72,7 @@ const FRONTEND_AND_PHP: vscode.DocumentFilter[] = [...FRONTEND_SELECTOR, { langu
 export interface WickerApi {
   readonly sidebar: { readonly selection: readonly SidebarNode[] };
   readonly templateNames: { paintedIn(uri: vscode.Uri): readonly vscode.Range[] };
+  readonly mcp: { ensureRunning(): Promise<{ readonly url: string; readonly token: string }> };
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<WickerApi> {
@@ -91,11 +93,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   const sidebar = new WickerSidebar(sessions, context.workspaceState);
   const output = vscode.window.createOutputChannel('Wicker');
   const diagnostics = vscode.languages.createDiagnosticCollection('wicker');
+  const version = (context.extension.packageJSON as { version?: string }).version ?? '0.0.0';
+  const mcp = new WickerMcpProvider(sessions, diagnostics, version);
   const state = { disposed: false };
 
   context.subscriptions.push(
     { dispose: () => { state.disposed = true; } },
-    sessions, output, diagnostics, renderedBy, stimulusCodeLens, inlayHints, sidebar,
+    sessions, output, diagnostics, renderedBy, stimulusCodeLens, inlayHints, sidebar, mcp,
     semanticTokens, stimulusMembers, templateNames,
   );
 
@@ -152,7 +156,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     () => sessions.publishAll(),
   );
   if (state.disposed) {
-    return { sidebar, templateNames };
+    return { sidebar, templateNames, mcp };
   }
   sidebar.finishLoading();
   refreshAllDiagnostics();
@@ -163,7 +167,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   // confirmation that follows; a status bar spinning through both, for a
   // minute on a machine where Symfony boots slowly, read as a hang.
   await sessions.askAll();
-  return { sidebar, templateNames };
+  return { sidebar, templateNames, mcp };
 }
 
 function registerProviders(
@@ -395,7 +399,7 @@ function registerEventListeners(
   const manifest = context.extension.packageJSON as { contributes: { configuration: { properties: Record<string, unknown> } } };
   const allSettings = Object.keys(manifest.contributes.configuration.properties);
   const isPresentationSetting = (key: string): boolean =>
-    key === 'wicker.enable' || key.startsWith('wicker.diagnostics.') || key.startsWith('wicker.codeLens.') || key.startsWith('wicker.inlayHints.');
+    key === 'wicker.enable' || key.startsWith('wicker.diagnostics.') || key.startsWith('wicker.codeLens.') || key.startsWith('wicker.inlayHints.') || key.startsWith('wicker.mcp.');
   const presentationSettings = allSettings.filter(isPresentationSetting);
   const indexingSettings = allSettings.filter((key) => !key.startsWith('wicker.sidebar.') && !isPresentationSetting(key));
 

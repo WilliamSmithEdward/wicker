@@ -53,6 +53,12 @@
         "editor.minimap.showRegionSectionHeaders": false
       }
     },
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "wicker.mcp",
+        "label": "Wicker Symfony & Twig"
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {
@@ -385,6 +391,11 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Show subtle inline hints for resolved Symfony route paths beside `path()`, `url()`, `redirectToRoute()`, and `generateUrl()`, and implied default DOM events (such as `click→` or `submit→`) on `data-action` attributes."
+        },
+        "wicker.mcp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Expose Wicker's built-in read-only MCP server (`Wicker Symfony & Twig`) to VS Code AI agents (GitHub Copilot and other MCP clients) over a local authenticated loopback endpoint, giving agents direct access to routes, templates, Twig variables/blocks/callables, Components, Stimulus controllers, page dependencies, and live diagnostics."
         },
         "wicker.console.enabled": {
           "type": "boolean",

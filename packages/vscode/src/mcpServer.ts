@@ -723,15 +723,18 @@ export class McpHttpServer {
         return reply({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown prompt: ${name}` } });
       }
       const rawArgs = isPlainObject(params['arguments']) ? params['arguments'] : {};
-      const stringArgs: Record<string, string> = {};
-      for (const [k, v] of Object.entries(rawArgs)) {
-        if (typeof v === 'string') { stringArgs[k] = v; }
-      }
+      const entries: [string, string][] = [];
       for (const arg of prompt.arguments ?? []) {
-        if (arg.required && (!stringArgs[arg.name] || stringArgs[arg.name]!.trim().length === 0)) {
+        const val = Object.hasOwn(rawArgs, arg.name) ? rawArgs[arg.name] : undefined;
+        const text = typeof val === 'string' ? val : undefined;
+        if (arg.required && (!text || text.trim().length === 0)) {
           return reply({ jsonrpc: '2.0', id, error: { code: -32602, message: `Missing required prompt argument: ${arg.name}` } });
         }
+        if (text !== undefined) {
+          entries.push([arg.name, text]);
+        }
       }
+      const stringArgs: Record<string, string> = Object.fromEntries(entries);
       try {
         const result = await prompt.handler(stringArgs);
         return reply({ jsonrpc: '2.0', id, result });

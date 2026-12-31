@@ -12,7 +12,7 @@ describe('McpHttpServer', () => {
 
   it('supports latest VS Code MCP protocol: auth, Origin guard, discover, tools+structuredContent, resources+templates, SSE subscriptions, prompts, and completions', async () => {
     server = new McpHttpServer({
-      serverInfo: { name: 'wicker', title: 'Wicker Symfony & Twig', version: '1.1.3' },
+      serverInfo: { name: 'wicker', title: 'Wicker Symfony & Twig', version: '1.2.0' },
       instructions: 'Use Wicker tools for Symfony projects.',
       tools: [
         {

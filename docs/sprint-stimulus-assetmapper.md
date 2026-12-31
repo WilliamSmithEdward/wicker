@@ -91,7 +91,7 @@ editor-driven test exercises it; anything else is named rather than implied.
 | --- | --- | --- |
 | Controllers and scope | Registration origin from `controllers.json` and configured paths, identifiers, navigation | Nested and multiple scopes, connection lifecycle, inheritance. Lifecycle names are recognised only to keep them out of the action list |
 | Actions | Events, shorthand, key filters, window/document targets, options, method resolution, action parameters explained | Listener ordering |
-| Targets | Declarations, bindings, singular, plural and presence through generated members, connected and disconnected callbacks navigating to their declaration | — |
+| Targets | Declarations, bindings, singular, plural and presence through generated members, connected and disconnected callbacks navigating to their declaration | |
 | Values | Names, types, defaults, generated members, presence checks, change callbacks navigating to their declaration | Serialization |
 | CSS classes | Declarations, template bindings, generated members, hover distinguishing a logical CSS class slot from an ordinary class attribute with optional presence-check guidance | |
 | Outlets | Declarations, generated properties, callbacks, receiver methods, Twig bindings (HTML attributes and `stimulus_controller()`), connect-outlet edit for both forms, references | Selector hints, callback insertion, inherited declarations, outlet callback parameter aliases |

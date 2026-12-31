@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.2.0
+
+### Added
+
+- **Built-in zero-dependency MCP server (`Wicker Symfony & Twig`):** Registers
+  directly with VS Code's `mcpServerDefinitionProviders` registry over an
+  authenticated loopback Streamable HTTP endpoint (`127.0.0.1`), controlled by
+  `wicker.mcp.enabled` (default `true`) and `wicker.enable`:
+  - **Latest MCP protocol support:** Negotiates `2025-11-25`, `2025-06-18`,
+    `2025-03-26`, and stateless `2026-07-28` (`server/discover`), validates
+    `Host` and `Origin` headers against DNS rebinding, enforces per-session
+    32-byte bearer tokens, and streams live `resources/subscribe` updates over
+    SSE.
+  - **13 live workspace tools with `outputSchema` and `structuredContent`:**
+    `wicker_project_overview`, `wicker_list_routes`, `wicker_search_templates`,
+    `wicker_inspect_template`, `wicker_inspect_stimulus`,
+    `wicker_list_components`, `wicker_page_dependencies`,
+    `wicker_inspect_controller`, `wicker_twig_callables`,
+    `wicker_search_assets`, `wicker_find_references`, `wicker_diagnostics`
+    (supporting both open tabs and zero-TextModel on-demand checks on closed
+    files via `files[]`), and `wicker_reindex`.
+  - **Resources, dynamic templates, prompts, completions, and MCP Apps:**
+    Exposes static resources (`wicker://projects`, `wicker://routes`,
+    `wicker://components`, `wicker://stimulus`, `wicker://diagnostics`),
+    parameterized templates (`wicker://template/{name}`,
+    `wicker://stimulus/{controller}`, `wicker://route/{name}`,
+    `wicker://controller/{name}`) with live `completion/complete` suggestions,
+    workflow prompts (`trace-page`, `audit-stimulus-wiring`, `inspect-route`,
+    `verify-changes`), and zero-dependency SEP-1865 MCP App views
+    (`ui://wicker/project-dashboard.html`, `ui://wicker/page-graph.html`).
+- **Twig semantic highlighting and linked-object highlights:** Expanded Twig
+  semantic tokens to colour resolved Stimulus controllers
+  (`wickerStimulusController`), declared Stimulus members
+  (`wickerStimulusMember`), Symfony routes (`wickerRoute`), Twig/Live Components
+  (`wickerComponent`), and mapped AssetMapper assets (`wickerAsset`) while
+  leaving unresolved names uncoloured. Added a Twig `DocumentHighlightProvider`
+  linking a Stimulus controller mount with every action, target, value, class,
+  outlet, and action parameter bound to it in the template (plus opening/closing
+  component tags, routes, and templates).
+- **Stimulus and AssetMapper sprint ergonomics:**
+  - Quick Fix on `unknown-import-specifier` to register a matching local mapped
+    asset directly into `importmap.php`, with immediate diagnostic refresh on
+    unsaved `importmap.php` buffers.
+  - Connect-outlet refactoring extended to `stimulus_controller()` Twig helper
+    calls alongside `data-controller` HTML attributes.
+  - `Wicker: Explain this connection` (`wicker.explainConnection`) command in
+    the Command Palette and editor context menu, scoped strictly to Wicker
+    providers.
+  - Logical Stimulus CSS class hover guidance (using `stimulusClassProperties()`
+    for valid camelCase JS names and optional `has<Name>Class` checks) and
+    `stimulus-*` JS/TS declaration snippets.
+
 ## 1.1.3
 
 ### Fixed

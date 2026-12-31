@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { anonymousComponentProps, componentClassSource, componentsFromDebug } from './components.js';
-import { componentReferenceAt } from './componentReferences.js';
+import { componentReferenceAt, scanComponentReferences } from './componentReferences.js';
 
 const table = `+----- Components -----+
 | Name | Class | Template | Type |
@@ -112,5 +112,26 @@ describe('component reference context', () => {
   });
   it('stops at > after an incomplete dynamic : prop prefix instead of reading body text as props', () => {
     expect(at('<twig:Alert :>he§llo world</div>')).toBeUndefined();
+  });
+});
+
+describe('scanComponentReferences', () => {
+  it('finds HTML-like tags, component() calls, and component tags while skipping comments and verbatim', () => {
+    const src = `
+      <twig:Alert message="hi" />
+      <twig:UI:Badge>New</twig:UI:Badge>
+      {{ component('Counter', { start: 1 }) }}
+      {% component 'Card' with { title: 'Hello' } %}{% endcomponent %}
+      {# <twig:Ignored /> #}
+      <!-- <twig:Commented /> -->
+      {% verbatim %}<twig:Verbatim />{% endverbatim %}
+      <script>const s = "<twig:InScript />";</script>
+      <twig:block name="body" />
+    `;
+    const found = scanComponentReferences(src);
+    expect(found.map((u) => `${u.closing ? '/' : ''}${u.name}`)).toEqual(['Alert', 'UI:Badge', '/UI:Badge', 'Counter', 'Card']);
+    for (const usage of found) {
+      expect(src.slice(usage.range.start, usage.range.end)).toBe(usage.name);
+    }
   });
 });

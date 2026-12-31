@@ -779,3 +779,95 @@ export function scanPhpStimulusAttributes(source: string): readonly FrontendRefe
   }
   return references;
 }
+
+/**
+ * Computes an edit inserting an outlet mapping into a Twig
+ * `stimulus_controller(...)` call holding `controllerRange`, or `undefined`
+ * if `controllerRange` is not inside a rewritable `stimulus_controller()` call.
+ */
+export function stimulusControllerOutletEdit(
+  source: string,
+  controllerRange: OffsetRange,
+  outletName: string,
+  selector: string,
+): { readonly offset: number; readonly text: string; readonly alreadyBound?: boolean } | undefined {
+  const escapedOutlet = outletName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const escapedSelector = selector.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/#\{/g, '\\#{');
+  const pair = `'${escapedOutlet}': "${escapedSelector}"`;
+
+  for (const region of lexTwigRegions(source)) {
+    if (region.kind !== 'expression' && region.kind !== 'statement') { continue; }
+    if (controllerRange.start < region.innerStart || controllerRange.end > region.innerEnd) { continue; }
+    const tokens = tokenizeTwigExpression(source, region.innerStart, region.innerEnd);
+    const parens = twigParenMatches(tokens);
+
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i]!.value !== 'stimulus_controller' || tokens[i + 1]?.value !== '('
+        || ['.', '?.'].includes(tokens[i - 1]?.value ?? '')) { continue; }
+      const closeIdx = parens[i + 1] ?? -1;
+      if (closeIdx === -1) { continue; }
+      const openTok = tokens[i + 1]!;
+      const closeTok = tokens[closeIdx]!;
+      if (controllerRange.start < openTok.end || controllerRange.end > closeTok.start) { continue; }
+
+      const rawArgs = splitTwigTokens(tokens.slice(i + 2, closeIdx), ',');
+      const nonEmptyArgs = rawArgs.filter((arg) => arg.length > 0);
+      const mapped = helperArguments(rawArgs, 'stimulus_controller');
+      const first = mapped[0]?.[0];
+      if (!first || first.kind !== 'string' || mapped[0]?.length !== 1) { continue; }
+      const firstStart = first.start + 1;
+      const firstEnd = first.end - (source[first.end - 1] === source[first.start] ? 1 : 0);
+      if (controllerRange.start < firstStart || controllerRange.end > firstEnd) { continue; }
+
+      const outletsArg = mapped[3];
+      if (outletsArg !== undefined && outletsArg.length > 0) {
+        if (!isSingleHashLiteral(outletsArg)) { return undefined; }
+        const innerEntries = splitTwigTokens(outletsArg.slice(1, -1), ',');
+        const normalizedTarget = normalizeStimulusControllerName(outletName);
+        for (const entry of innerEntries) {
+          const key = entry[0];
+          const keyName = key?.kind === 'name' ? key.value : literalTwigString(key);
+          if (keyName !== undefined && normalizeStimulusControllerName(keyName) === normalizedTarget) {
+            return { offset: closeTok.start, text: '', alreadyBound: true };
+          }
+        }
+        const openBrace = outletsArg[0]!;
+        const closeBrace = outletsArg.at(-1)!;
+        let insertAt = closeBrace.start;
+        while (insertAt > openBrace.end && /\s/.test(source[insertAt - 1]!)) { insertAt--; }
+        const empty = insertAt === openBrace.end;
+        const hasTrailingComma = !empty && source[insertAt - 1] === ',';
+        const text = empty ? ` ${pair} ` : hasTrailingComma ? ` ${pair}` : `, ${pair}`;
+        return { offset: insertAt, text };
+      }
+
+      const namedSep = nonEmptyArgs.find((arg) => arg[0]?.kind === 'name' && [':', '='].includes(arg[1]?.value ?? ''))?.[1]?.value;
+      let insertAt = closeTok.start;
+      while (insertAt > openTok.end && /\s/.test(source[insertAt - 1]!)) { insertAt--; }
+      const hasTrailingComma = insertAt > openTok.end && source[insertAt - 1] === ',';
+      const sep = hasTrailingComma ? ' ' : ', ';
+      if (namedSep !== undefined) {
+        const assign = namedSep === '=' ? ' = ' : ': ';
+        return { offset: insertAt, text: `${sep}controllerOutlets${assign}{ ${pair} }` };
+      }
+      const missingBefore = Math.max(0, 3 - nonEmptyArgs.length);
+      const padding = missingBefore > 0 ? `${Array(missingBefore).fill('{}').join(', ')}, ` : '';
+      return { offset: insertAt, text: `${sep}${padding}{ ${pair} }` };
+    }
+  }
+  return undefined;
+}
+
+function isSingleHashLiteral(tokens: readonly TwigExpressionToken[]): boolean {
+  if (tokens.length < 2 || tokens[0]?.value !== '{' || tokens.at(-1)?.value !== '}') { return false; }
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const val = tokens[i]!.value;
+    if (val === '{' || val === '[' || val === '(') { depth++; }
+    else if (val === '}' || val === ']' || val === ')') {
+      depth--;
+      if (depth === 0) { return i === tokens.length - 1; }
+    }
+  }
+  return false;
+}

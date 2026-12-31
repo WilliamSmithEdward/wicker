@@ -1,0 +1,54 @@
+{
+  "Stimulus Controller": {
+    "prefix": "stimulus-controller",
+    "body": [
+      "import { Controller } from '@hotwired/stimulus';",
+      "",
+      "export default class extends Controller {",
+      "\tstatic targets = ['${1:output}'];",
+      "",
+      "\tconnect() {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "Scaffold a Stimulus controller class extending @hotwired/stimulus Controller."
+  },
+  "Stimulus Static Targets": {
+    "prefix": "stimulus-targets",
+    "body": [
+      "static targets = ['${1:name}'];"
+    ],
+    "description": "Declare Stimulus static targets."
+  },
+  "Stimulus Static Values": {
+    "prefix": "stimulus-values",
+    "body": [
+      "static values = {",
+      "\t${1:name}: { type: ${2|String,Number,Boolean,Array,Object|}, default: ${3:''} },",
+      "};"
+    ],
+    "description": "Declare Stimulus static values with type and default."
+  },
+  "Stimulus Static Classes": {
+    "prefix": "stimulus-classes",
+    "body": [
+      "static classes = ['${1:loading}'];"
+    ],
+    "description": "Declare Stimulus logical static CSS classes."
+  },
+  "Stimulus Static Outlets": {
+    "prefix": "stimulus-outlets",
+    "body": [
+      "static outlets = ['${1:controller}'];"
+    ],
+    "description": "Declare Stimulus static outlets to connect to another controller."
+  },
+  "Stimulus Dispatch Event": {
+    "prefix": "stimulus-dispatch",
+    "body": [
+      "this.dispatch('${1:changed}', { detail: { ${2:value} } });"
+    ],
+    "description": "Dispatch a custom Stimulus event scoped with this controller's identifier."
+  }
+}

@@ -8,26 +8,24 @@ import {
   clearCache,
   describeKind,
   forgetDocument,
-  isSupported,
   templateReferenceAt,
-  templateReferencesIn,
   type DocumentTemplateReference,
 } from './references.js';
 import { Deferred } from './debounce.js';
-import { severityFromSettings } from './severity.js';
+import { collectDiagnosticsForDocument, isCheckableDocument } from './diagnostics.js';
+import { TwigDocumentHighlightProvider } from './documentHighlights.js';
+import { explainConnection, type WickerExplainProviders } from './explainConnection.js';
 import { counted } from './text.js';
-import { describeImportMap, missingImportDiagnostics } from './importDiagnostics.js';
-import { stimulusMemberDiagnostics, unusedStimulusMemberDiagnostics } from './stimulusDiagnostics.js';
+import { describeImportMap } from './importDiagnostics.js';
 import { ImportExtensionActionProvider } from './importActions.js';
 import { StimulusMemberActionProvider, connectOutlet } from './stimulusActions.js';
 import { StimulusCodeLensProvider } from './stimulusCodeLens.js';
 import { UnusedStimulusActionProvider } from './stimulusUnusedActions.js';
 import { WickerInlayHintsProvider } from './inlayHints.js';
-import { LiveComponentProvider, liveComponentDiagnostics } from './liveComponents.js';
+import { LiveComponentProvider } from './liveComponents.js';
 import { ConsoleMemory } from './consoleMemory.js';
 import { describeTimings } from './consoleTimings.js';
 import { RenderedByProvider } from './renderedBy.js';
-import { routeDiagnostics } from './routeDiagnostics.js';
 import {
   SEMANTIC_TOKENS_LEGEND,
   TemplateNameDecorator,
@@ -37,11 +35,12 @@ import { StimulusMemberDecorator } from './stimulusDecorations.js';
 import { SessionManager, type ProjectSession } from './session.js';
 import { WickerSidebar, type SidebarNode } from './sidebar.js';
 import { TwigVariableProvider } from './twigVariables.js';
-import { TwigCallableProvider, twigCallableDiagnostics } from './twigCallables.js';
-import { TwigBlockProvider, twigBlockDiagnostics } from './twigBlocks.js';
+import { TwigCallableProvider } from './twigCallables.js';
+import { TwigBlockProvider } from './twigBlocks.js';
 import { TwigComponentProvider } from './twigComponents.js';
 import { FrontendProvider } from './frontendProvider.js';
 import { fileLink, hoverMarkdown, inlineCode } from './hoverFormat.js';
+import { WickerMcpProvider } from './mcpProvider.js';
 import { goToComponent, goToRoute, goToStimulusController, goToTemplate } from './pickers.js';
 
 const TWIG_SELECTOR: vscode.DocumentFilter[] = [
@@ -71,6 +70,7 @@ const FRONTEND_AND_PHP: vscode.DocumentFilter[] = [...FRONTEND_SELECTOR, { langu
 export interface WickerApi {
   readonly sidebar: { readonly selection: readonly SidebarNode[] };
   readonly templateNames: { paintedIn(uri: vscode.Uri): readonly vscode.Range[] };
+  readonly mcp: { ensureRunning(): Promise<{ readonly url: string; readonly token: string }> };
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<WickerApi> {
@@ -91,20 +91,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   const sidebar = new WickerSidebar(sessions, context.workspaceState);
   const output = vscode.window.createOutputChannel('Wicker');
   const diagnostics = vscode.languages.createDiagnosticCollection('wicker');
+  const version = (context.extension.packageJSON as { version?: string }).version ?? '0.0.0';
+  const mcp = new WickerMcpProvider(sessions, diagnostics, version);
   const state = { disposed: false };
 
   context.subscriptions.push(
     { dispose: () => { state.disposed = true; } },
-    sessions, output, diagnostics, renderedBy, stimulusCodeLens, inlayHints, sidebar,
+    sessions, output, diagnostics, renderedBy, stimulusCodeLens, inlayHints, sidebar, mcp,
     semanticTokens, stimulusMembers, templateNames,
   );
 
   const refreshDiagnostics = (document: vscode.TextDocument): void => {
     if (state.disposed) { return; }
-    // Scripts are not "supported" in the template sense, but their imports are
-    // checkable and nothing else in the editor checks them.
-    const script = /\.[jt]s$/.test(document.uri.path);
-    if (!isSupported(document) && !script) {
+    if (!isCheckableDocument(document)) {
       return;
     }
     const session = sessions.sessionFor(document);
@@ -112,13 +111,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
       diagnostics.delete(document.uri);
       return;
     }
-    diagnostics.set(document.uri, script
-      ? [...missingImportDiagnostics(sessions, session, document),
-        ...unusedStimulusMemberDiagnostics(sessions, session, document)]
-      : [...buildDiagnostics(session, document), ...twigCallableDiagnostics(session, document),
-        ...routeDiagnostics(sessions, session, document), ...twigBlockDiagnostics(sessions, session, document),
-        ...liveComponentDiagnostics(sessions, session, document),
-        ...stimulusMemberDiagnostics(sessions, session, document)]);
+    diagnostics.set(document.uri, collectDiagnosticsForDocument(sessions, session, document));
   };
 
   const refreshAllDiagnostics = (): void => {
@@ -138,8 +131,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     for (const uri of stale) { diagnostics.delete(uri); }
   };
 
-  registerProviders(context, sessions, renderedBy, stimulusCodeLens, inlayHints, semanticTokens);
-  registerCommands(context, sessions, output, state, refreshAllDiagnostics);
+  const explainProviders = registerProviders(context, sessions, renderedBy, stimulusCodeLens, inlayHints, semanticTokens);
+  registerCommands(context, sessions, output, state, refreshAllDiagnostics, explainProviders);
   registerEventListeners(context, sessions, output, diagnostics, semanticTokens, templateNames, state, refreshDiagnostics, refreshAllDiagnostics, repaint);
 
   // The first index is built only now, with everything above registered:
@@ -152,7 +145,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     () => sessions.publishAll(),
   );
   if (state.disposed) {
-    return { sidebar, templateNames };
+    return { sidebar, templateNames, mcp };
   }
   sidebar.finishLoading();
   refreshAllDiagnostics();
@@ -163,7 +156,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   // confirmation that follows; a status bar spinning through both, for a
   // minute on a machine where Symfony boots slowly, read as a hang.
   await sessions.askAll();
-  return { sidebar, templateNames };
+  return { sidebar, templateNames, mcp };
 }
 
 function registerProviders(
@@ -173,7 +166,7 @@ function registerProviders(
   stimulusCodeLens: StimulusCodeLensProvider,
   inlayHints: WickerInlayHintsProvider,
   semanticTokens: TemplateSemanticTokensProvider,
-): void {
+): WickerExplainProviders {
   const twigVariables = new TwigVariableProvider(sessions);
   const twigCallables = new TwigCallableProvider(sessions);
   const twigComponents = new TwigComponentProvider(sessions);
@@ -188,6 +181,31 @@ function registerProviders(
     const reference = templateReferenceAt(document, position);
     const session = reference === undefined ? undefined : sessions.sessionFor(document);
     return reference === undefined || session === undefined ? undefined : { session, reference };
+  };
+
+  const templateDefinitionProvider: vscode.DefinitionProvider = {
+    provideDefinition(document, position) {
+      const found = locate(document, position);
+      const template = found?.session.lookup(found.reference.templateName);
+      if (found === undefined || template === undefined) {
+        return undefined;
+      }
+      return [
+        {
+          originSelectionRange: found.reference.nameRange,
+          targetUri: found.session.uriFor(template),
+          targetRange: new vscode.Range(0, 0, 0, 0),
+          targetSelectionRange: new vscode.Range(0, 0, 0, 0),
+        } satisfies vscode.LocationLink,
+      ];
+    },
+  };
+
+  const templateHoverProvider: vscode.HoverProvider = {
+    provideHover(document, position) {
+      const found = locate(document, position);
+      return found && new vscode.Hover(hoverContent(found.session, found.reference), found.reference.nameRange);
+    },
   };
 
   context.subscriptions.push(
@@ -213,29 +231,8 @@ function registerProviders(
     vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, liveComponents, '"', "'", '|'),
     vscode.languages.registerHoverProvider(TWIG_SELECTOR, liveComponents),
     vscode.languages.registerDefinitionProvider(TWIG_SELECTOR, liveComponents),
-    vscode.languages.registerDefinitionProvider(SELECTOR, {
-      provideDefinition(document, position) {
-        const found = locate(document, position);
-        const template = found?.session.lookup(found.reference.templateName);
-        if (found === undefined || template === undefined) {
-          return undefined;
-        }
-        return [
-          {
-            originSelectionRange: found.reference.nameRange,
-            targetUri: found.session.uriFor(template),
-            targetRange: new vscode.Range(0, 0, 0, 0),
-            targetSelectionRange: new vscode.Range(0, 0, 0, 0),
-          } satisfies vscode.LocationLink,
-        ];
-      },
-    }),
-    vscode.languages.registerHoverProvider(SELECTOR, {
-      provideHover(document, position) {
-        const found = locate(document, position);
-        return found && new vscode.Hover(hoverContent(found.session, found.reference), found.reference.nameRange);
-      },
-    }),
+    vscode.languages.registerDefinitionProvider(SELECTOR, templateDefinitionProvider),
+    vscode.languages.registerHoverProvider(SELECTOR, templateHoverProvider),
     vscode.languages.registerCompletionItemProvider(
       SELECTOR,
       {
@@ -264,11 +261,31 @@ function registerProviders(
     // Twig only: in PHP the names are decorated, so the PHP extension keeps
     // the one semantic tokens slot VS Code gives a document.
     vscode.languages.registerDocumentSemanticTokensProvider(TWIG_SELECTOR, semanticTokens, SEMANTIC_TOKENS_LEGEND),
+    vscode.languages.registerDocumentHighlightProvider(TWIG_SELECTOR, new TwigDocumentHighlightProvider(sessions)),
     vscode.languages.registerCodeActionsProvider(SELECTOR, new CreateTemplateActionProvider(sessions), CreateTemplateActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(TWIG_SELECTOR, new StimulusMemberActionProvider(sessions), StimulusMemberActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new ImportExtensionActionProvider(sessions), ImportExtensionActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new UnusedStimulusActionProvider(sessions), UnusedStimulusActionProvider.metadata),
   );
+
+  return {
+    hovers: [
+      { selector: SELECTOR, provider: templateHoverProvider },
+      { selector: FRONTEND_AND_PHP, provider: frontend },
+      { selector: TWIG_SELECTOR, provider: twigVariables },
+      { selector: TWIG_SELECTOR, provider: twigCallables },
+      { selector: TWIG_SELECTOR, provider: twigComponents },
+      { selector: TWIG_SELECTOR, provider: twigBlocks },
+      { selector: TWIG_SELECTOR, provider: liveComponents },
+    ],
+    definitions: [
+      { selector: SELECTOR, provider: templateDefinitionProvider },
+      { selector: FRONTEND_AND_PHP, provider: frontend },
+      { selector: TWIG_SELECTOR, provider: twigComponents },
+      { selector: TWIG_SELECTOR, provider: twigBlocks },
+      { selector: TWIG_SELECTOR, provider: liveComponents },
+    ],
+  };
 }
 
 function registerCommands(
@@ -277,6 +294,7 @@ function registerCommands(
   output: vscode.OutputChannel,
   state: { readonly disposed: boolean },
   refreshAllDiagnostics: () => void,
+  explainProviders: WickerExplainProviders,
 ): void {
   context.subscriptions.push(
     vscode.commands.registerCommand('wicker.reindex', async () => {
@@ -295,6 +313,7 @@ function registerCommands(
     vscode.commands.registerCommand('wicker.goToStimulusController', () => goToStimulusController(sessions)),
     vscode.commands.registerCommand('wicker.goToComponent', () => goToComponent(sessions)),
     vscode.commands.registerCommand('wicker.showProjectInfo', (node?: SidebarNode) => showProjectInfo(sessions, output, node)),
+    vscode.commands.registerCommand('wicker.explainConnection', () => explainConnection(sessions, output, explainProviders)),
     vscode.commands.registerCommand('wicker.connectOutlet', (uri: vscode.Uri, offset: number, name: string, peer?: string) =>
       connectOutlet(sessions, uri, offset, name, peer)),
   );
@@ -395,7 +414,7 @@ function registerEventListeners(
   const manifest = context.extension.packageJSON as { contributes: { configuration: { properties: Record<string, unknown> } } };
   const allSettings = Object.keys(manifest.contributes.configuration.properties);
   const isPresentationSetting = (key: string): boolean =>
-    key === 'wicker.enable' || key.startsWith('wicker.diagnostics.') || key.startsWith('wicker.codeLens.') || key.startsWith('wicker.inlayHints.');
+    key === 'wicker.enable' || key.startsWith('wicker.diagnostics.') || key.startsWith('wicker.codeLens.') || key.startsWith('wicker.inlayHints.') || key.startsWith('wicker.mcp.');
   const presentationSettings = allSettings.filter(isPresentationSetting);
   const indexingSettings = allSettings.filter((key) => !key.startsWith('wicker.sidebar.') && !isPresentationSetting(key));
 
@@ -420,14 +439,19 @@ function registerEventListeners(
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (event.contentChanges.length === 0) { return; }
       const changed = event.document;
-      if (!isSupported(changed) && !/\.[jt]s$/.test(changed.uri.path)) {
+      if (!isCheckableDocument(changed)) {
         return;
       }
       afterTyping.schedule(changed.uri.toString(), changed, (document) => {
         if (state.disposed || document.isClosed) { return; }
         sessions.sessionFor(document);
         if (changeScheduled) { return; }
-        refreshDiagnostics(document);
+        if (document.uri.path.endsWith('/importmap.php')) {
+          // Unsaved importmap.php edits immediately affect open JS/TS import diagnostics.
+          refreshAllDiagnostics();
+        } else {
+          refreshDiagnostics(document);
+        }
         repaint(vscode.window.visibleTextEditors.filter((editor) => editor.document === document));
       });
     }),
@@ -565,45 +589,4 @@ function hoverContent(
   }
 
   return markdown;
-}
-
-function buildDiagnostics(
-  session: ProjectSession,
-  document: vscode.TextDocument,
-): vscode.Diagnostic[] {
-  const severity = severityFromSettings('missingTemplate', 'error');
-  if (severity === undefined) {
-    return [];
-  }
-
-  const result: vscode.Diagnostic[] = [];
-  for (const reference of templateReferencesIn(document)) {
-    // One of several candidates Twig tries in turn; a missing file is normal.
-    if (reference.isCandidateList) {
-      continue;
-    }
-    if (session.lookup(reference.templateName) !== undefined) {
-      continue;
-    }
-
-    const parsed = parseTemplateName(reference.templateName);
-    const unregistered = parsed.ok && parsed.value.namespace !== null &&
-      !session.index.allNames().some((name) => name.startsWith(`@${parsed.value.namespace}/`));
-    // Bundle namespaces come from the console. One it has not yet answered
-    // for is not unregistered, so the report waits rather than flashing red.
-    if (unregistered && session.consolePending) {
-      continue;
-    }
-    const message = !parsed.ok
-      ? parsed.problem.message
-      : unregistered
-        ? `Twig namespace "@${parsed.value.namespace}" is not registered in this project.`
-        : `Template "${reference.templateName}" was not found.`;
-
-    const diagnostic = new vscode.Diagnostic(reference.nameRange, message, severity);
-    diagnostic.source = 'wicker';
-    diagnostic.code = parsed.ok ? 'template-not-found' : parsed.problem.kind;
-    result.push(diagnostic);
-  }
-  return result;
 }

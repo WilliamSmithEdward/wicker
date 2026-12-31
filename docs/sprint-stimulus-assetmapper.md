@@ -91,14 +91,14 @@ editor-driven test exercises it; anything else is named rather than implied.
 | --- | --- | --- |
 | Controllers and scope | Registration origin from `controllers.json` and configured paths, identifiers, navigation | Nested and multiple scopes, connection lifecycle, inheritance. Lifecycle names are recognised only to keep them out of the action list |
 | Actions | Events, shorthand, key filters, window/document targets, options, method resolution, action parameters explained | Listener ordering |
-| Targets | Declarations, bindings, singular, plural and presence through generated members, connected and disconnected callbacks navigating to their declaration | — |
+| Targets | Declarations, bindings, singular, plural and presence through generated members, connected and disconnected callbacks navigating to their declaration | |
 | Values | Names, types, defaults, generated members, presence checks, change callbacks navigating to their declaration | Serialization |
-| CSS classes | Declarations, template bindings, generated members | Hover distinguishing a logical name from an ordinary class attribute |
-| Outlets | Declarations, generated properties, callbacks, receiver methods, Twig bindings, references | The five items listed above |
+| CSS classes | Declarations, template bindings, generated members, hover distinguishing a logical CSS class slot from an ordinary class attribute with optional presence-check guidance | |
+| Outlets | Declarations, generated properties, callbacks, receiver methods, Twig bindings (HTML attributes and `stimulus_controller()`), connect-outlet edit for both forms, references | Selector hints, callback insertion, inherited declarations, outlet callback parameter aliases |
 | Events between controllers | Literal dispatch names, listener completion, navigation to the dispatch | Event detail, bubbling and global listeners, guidance on when an event fits |
-| JavaScript and TypeScript | Generated members alongside built-in completion, original-source navigation through source maps | Declaration snippets |
+| JavaScript and TypeScript | Generated members alongside built-in completion, original-source navigation through source maps, Stimulus declaration snippets (`stimulus-*`) | |
 | Symfony integration | Helper functions and filters, named and positional arguments, enabled UX controllers | Eager and lazy loading, fuller registration origins |
-| AssetMapper | Configured roots, the asset map, `importmap.php`, `asset()`, `importmap()`, import specifiers, unresolvable-import reporting, a page's stylesheets by every route, `@import` and `url()` navigation, fragments and queries, the loading chain as a browsable tree, the missing-extension repair | The logical-path explanation, a repair for a missing importmap entry, the array form of `importmap()` |
+| AssetMapper | Configured roots, the asset map, `importmap.php`, `asset()`, `importmap()` (single and array forms), import specifiers, unresolvable-import reporting, a page's stylesheets by every route, `@import` and `url()` navigation, fragments and queries, the loading chain as a browsable tree, missing-extension repair, missing local `importmap.php` entry repair | The logical-path explanation |
 
 Ergonomics, step 4, is under way. Hover explains a binding in the project's
 own names, saying which method an event calls and in which file, which
@@ -119,8 +119,10 @@ alias rather than a relative path. A repairs page carries two deliberate
 mistakes, a method and a target that are bound but never declared, both
 chosen because they fail silently and neither can throw.
 
-Not built: the "Explain this connection" action as a command, and the connect
-edit for a controller written with the `stimulus_controller()` helper.
+Built: the "Explain this connection" action (`wicker.explainConnection`), the
+connect-outlet edit for both `data-controller` attributes and
+`stimulus_controller()` helpers, the missing local `importmap.php` entry quick
+fix, logical CSS class hover explanations, and Stimulus JS/TS snippets.
 
 Outstanding against the completion criteria as a whole: no beginner
 walkthrough exists, light and dark themes and keyboard navigation have not

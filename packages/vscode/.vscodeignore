@@ -9,6 +9,7 @@
 
 !out/extension.js
 !syntaxes/**
+!snippets/**
 !language-configuration.json
 !icon.png
 !resources/wicker-leaf.svg

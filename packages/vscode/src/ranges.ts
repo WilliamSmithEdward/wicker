@@ -40,6 +40,14 @@ export class LineIndex {
     return new vscode.Position(lo, clamped - this.lineStarts[lo]!);
   }
 
+  offsetAt(position: vscode.Position): number {
+    if (position.line < 0) { return 0; }
+    if (position.line >= this.lineStarts.length) { return this.length; }
+    const start = this.lineStarts[position.line]!;
+    const nextStart = position.line + 1 < this.lineStarts.length ? this.lineStarts[position.line + 1]! : this.length;
+    return Math.max(0, Math.min(start + Math.max(0, position.character), nextStart));
+  }
+
   rangeOf(range: OffsetRange): vscode.Range {
     return new vscode.Range(this.positionAt(range.start), this.positionAt(range.end));
   }

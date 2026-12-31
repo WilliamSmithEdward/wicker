@@ -14,6 +14,105 @@ export interface ComponentReference {
   readonly hasValue?: boolean;
 }
 
+export interface ComponentUsage {
+  readonly name: string;
+  readonly range: OffsetRange;
+  readonly closing?: boolean;
+}
+
+/**
+ * Scans every literal Twig component reference in a template:
+ * `<twig:Name>`, `component('Name')`, and `{% component 'Name' %}`.
+ */
+export function scanComponentReferences(source: string): readonly ComponentUsage[] {
+  if (source.length > 512 * 1024) { return []; }
+  const usages: ComponentUsage[] = [];
+  const regions = lexTwigRegions(source);
+  const masked: string[] = [];
+  let verbatim = false;
+  let functionCallStarts: Set<number> | undefined;
+
+  for (const region of regions) {
+    const text = source.slice(region.start, region.end);
+    const tokens = region.kind === 'statement' || region.kind === 'expression'
+      ? tokenizeTwigExpression(source, region.innerStart, region.innerEnd) : [];
+    const tag = region.kind === 'statement' ? tokens[0]?.value : undefined;
+    if (tag === 'endverbatim') { verbatim = false; masked.push(' '.repeat(text.length)); continue; }
+    if (verbatim) { masked.push(' '.repeat(text.length)); continue; }
+    if (tag === 'verbatim') { verbatim = true; masked.push(' '.repeat(text.length)); continue; }
+
+    for (let at = 0; at < tokens.length; at++) {
+      if (tokens[at]?.value !== 'component') { continue; }
+      const functionCall = tokens[at + 1]?.value === '(' && !['.', '?.', '|'].includes(tokens[at - 1]?.value ?? '');
+      let nameAt = at + (functionCall ? 2 : 1);
+      if (!functionCall && !(at === 0 && tag === 'component')) { continue; }
+      if (functionCall && tokens[nameAt]?.value === 'name' && [':', '='].includes(tokens[nameAt + 1]?.value ?? '')) { nameAt += 2; }
+      const token = tokens[nameAt];
+      if (token?.kind !== 'string' || !['"', "'"].includes(token.value[0] ?? '')) { continue; }
+      const next = tokens[nameAt + 1]?.value;
+      if (next !== undefined && !(functionCall ? [',', ')'] : ['with']).includes(next)) { continue; }
+      const closed = token.value.length > 1 && token.value.endsWith(token.value[0]!);
+      if (!closed) { continue; }
+      if (functionCall) {
+        if (functionCallStarts === undefined) {
+          functionCallStarts = new Set(
+            scanTwigCallables(source)
+              .filter((call) => call.kind === 'function')
+              .map((call) => call.range.start),
+          );
+        }
+        if (!functionCallStarts.has(tokens[at]!.start)) { continue; }
+      }
+      const name = literalTwigString(token);
+      if (name !== undefined && name.length > 0 && !name.includes('#{')) {
+        usages.push({ name, range: { start: token.start + 1, end: token.end - 1 } });
+      }
+    }
+    masked.push(region.kind === 'text' ? text : ' '.repeat(text.length));
+  }
+
+  const html = masked.join('');
+  for (let at = 0; at < html.length; at++) {
+    if (html.startsWith('<!--', at)) {
+      const end = html.indexOf('-->', at + 4);
+      at = end < 0 ? html.length : end + 2;
+      continue;
+    }
+    if (html[at] !== '<') { continue; }
+    let cursor = at + 1;
+    const closing = html[cursor] === '/';
+    if (closing) { cursor++; }
+    const tagStart = cursor;
+    while (/[\w:.-]/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+    const tag = html.slice(tagStart, cursor);
+    if (tag.length === 0) { continue; }
+    if (tag.startsWith('twig:') && !['twig:block', 'twig:component'].includes(tag)) {
+      const name = tag.slice(5);
+      if (name.length > 0) {
+        usages.push({ name, range: { start: tagStart + 5, end: cursor }, ...(closing ? { closing: true } : {}) });
+      }
+    }
+    while (cursor < html.length && html[cursor] !== '>' && html[cursor] !== '<') {
+      const ch = html[cursor]!;
+      if (ch === '"' || ch === "'") {
+        cursor++;
+        while (cursor < html.length && html[cursor] !== ch) { cursor++; }
+      }
+      cursor++;
+    }
+    at = html[cursor] === '<' ? cursor - 1 : cursor;
+    const lowerTag = tag.toLowerCase();
+    if (!closing && (lowerTag === 'script' || lowerTag === 'style')) {
+      const pattern = lowerTag === 'script' ? /<\/script\b/gi : /<\/style\b/gi;
+      pattern.lastIndex = Math.max(0, at);
+      const endMatch = pattern.exec(html);
+      at = endMatch === null ? html.length : endMatch.index - 1;
+    }
+  }
+  usages.sort((a, b) => a.range.start - b.range.start);
+  return usages;
+}
+
 /** HTML-like component tags plus literal component() and component tag names. */
 export function componentReferenceAt(source: string, offset: number): ComponentReference | undefined {
   if (source.length > 512 * 1024) { return undefined; }

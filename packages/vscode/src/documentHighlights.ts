@@ -1,10 +1,14 @@
 import {
+  anonymousComponentProps,
   controllerForReference,
+  lexTwigRegions,
   normalizeStimulusControllerName,
   resolveOutletReference,
-  scanComponentReferences,
+  scanComponentDetails,
   stimulusHtmlName,
+  tokenizeTwigExpression,
   type FrontendReference,
+  type OffsetRange,
   type StimulusController,
 } from '@wicker/core';
 import * as vscode from 'vscode';
@@ -54,16 +58,27 @@ export class TwigDocumentHighlightProvider implements vscode.DocumentHighlightPr
       return matches.length > 0 ? matches : undefined;
     }
 
-    // 2. Twig component tags / calls (`<twig:Alert>`, `</twig:Alert>`, `component('Alert')`).
-    const compUsages = scanComponentReferences(source);
+    // 2. Twig component tags / calls (`<twig:Alert>`, `</twig:Alert>`, `component('Alert')`) + matching `<twig:block>` slots.
+    const { usages: compUsages, slots: compSlots } = scanComponentDetails(source);
     const compAt = compUsages.find((u) => offset >= u.range.start && offset <= u.range.end);
     if (compAt !== undefined) {
-      return compUsages
-        .filter((u) => u.name === compAt.name)
-        .map((u) => new vscode.DocumentHighlight(rangeOf(document, u.range), vscode.DocumentHighlightKind.Read));
+      return [
+        ...compUsages
+          .filter((u) => u.name === compAt.name)
+          .map((u) => new vscode.DocumentHighlight(rangeOf(document, u.range), vscode.DocumentHighlightKind.Read)),
+        ...compSlots
+          .filter((s) => s.component === compAt.name)
+          .map((s) => new vscode.DocumentHighlight(rangeOf(document, s.range), vscode.DocumentHighlightKind.Read)),
+      ];
     }
 
-    // 3. Stimulus controllers, Stimulus members, routes, and assets.
+    // 3. Declared `{% props %}` and their Twig expression/statement reads inside the same component template.
+    const propHighlights = highlightDeclaredProps(document, source, offset);
+    if (propHighlights !== undefined) {
+      return propHighlights;
+    }
+
+    // 4. Stimulus controllers, Stimulus members, routes, and assets.
     const scan = scanOf(session, projectPath, source, true);
     const controllers = stimulusControllers(this.sessions, session);
     const ref = scan.references.filter((r) => offset >= r.range.start && offset <= r.range.end).at(-1);
@@ -214,4 +229,62 @@ function longestPrefixController(controllers: readonly StimulusController[], nam
 
 function canonicalKey(name: string): string {
   return stimulusHtmlName(name).replaceAll('_', '-').toLowerCase();
+}
+
+/**
+ * Highlights a `{% props %}` declaration together with every read of that prop
+ * inside Twig expressions and statements of the same component template.
+ */
+function highlightDeclaredProps(
+  document: vscode.TextDocument,
+  source: string,
+  offset: number,
+): vscode.DocumentHighlight[] | undefined {
+  const props = anonymousComponentProps(source);
+  if (props.length === 0) { return undefined; }
+  const propNames = new Set(props.map((p) => p.name));
+
+  let targetName = props.find((p) => offset >= p.range.start && offset <= p.range.end)?.name;
+  const occurrences = new Map<string, OffsetRange[]>();
+  for (const name of propNames) { occurrences.set(name, []); }
+
+  let verbatim = false;
+  for (const region of lexTwigRegions(source)) {
+    if (region.kind !== 'expression' && region.kind !== 'statement') { continue; }
+    const tokens = tokenizeTwigExpression(source, region.innerStart, region.innerEnd);
+    const tag = region.kind === 'statement' ? tokens[0]?.value : undefined;
+    if (tag === 'endverbatim') { verbatim = false; continue; }
+    if (verbatim) { continue; }
+    if (tag === 'verbatim') { verbatim = true; continue; }
+    if (tag === 'props') { continue; }
+
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.kind !== 'name' || !propNames.has(tok.value)) { continue; }
+      if (region.kind === 'statement' && i === 0) { continue; }
+      if (region.kind === 'statement' && i === 1 && (tag === 'block' || tag === 'endblock' || tag === 'macro')) { continue; }
+      const prev = tokens[i - 1]?.value;
+      const next = tokens[i + 1]?.value;
+      if (prev === '.' || prev === '?.' || prev === '|') { continue; }
+      if (next === '(') { continue; }
+      if (next === ':' && (prev === '{' || prev === ',')) { continue; }
+      const range: OffsetRange = { start: tok.start, end: tok.end };
+      occurrences.get(tok.value)!.push(range);
+      if (targetName === undefined && offset >= range.start && offset <= range.end) {
+        targetName = tok.value;
+      }
+    }
+  }
+
+  if (targetName === undefined) { return undefined; }
+  const highlights: vscode.DocumentHighlight[] = [];
+  for (const prop of props) {
+    if (prop.name === targetName) {
+      highlights.push(new vscode.DocumentHighlight(rangeOf(document, prop.range), vscode.DocumentHighlightKind.Write));
+    }
+  }
+  for (const range of occurrences.get(targetName) ?? []) {
+    highlights.push(new vscode.DocumentHighlight(rangeOf(document, range), vscode.DocumentHighlightKind.Read));
+  }
+  return highlights.length > 0 ? highlights : undefined;
 }

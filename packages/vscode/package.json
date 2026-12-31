@@ -174,7 +174,7 @@
       "editor/context": [
         {
           "command": "wicker.findUsages",
-          "when": "config.wicker.enable && editorLangId =~ /^(twig|php)$/",
+          "when": "config.wicker.enable && editorLangId =~ /^(twig|php|javascript|typescript)$/",
           "group": "navigation@98"
         },
         {
@@ -514,7 +514,7 @@
       },
       {
         "command": "wicker.findUsages",
-        "title": "Wicker: Find usages of this template or component",
+        "title": "Wicker: Find usages of this template, component, or controller",
         "shortTitle": "Find Usages",
         "icon": "$(references)",
         "enablement": "config.wicker.enable"

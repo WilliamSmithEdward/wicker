@@ -184,4 +184,46 @@ describe('scanComponentReferences', () => {
     expect(namedSlot).toMatchObject({ component: 'Card', name: 'header' });
     expect(named.replace('§', '').slice(namedSlot!.range.start, namedSlot!.range.end)).toBe('header');
   });
+
+  it('marks required vs defaulted {% props %} and locates props in component() / {% component %} maps', () => {
+    const props = anonymousComponentProps("{% props title, variant = 'info', count = 0 %}");
+    expect(props.map((p) => ({ name: p.name, required: p.required, defaultValue: p.defaultValue }))).toEqual([
+      { name: 'title', required: true, defaultValue: undefined },
+      { name: 'variant', required: false, defaultValue: "'info'" },
+      { name: 'count', required: false, defaultValue: '0' },
+    ]);
+
+    const callKey = "{{ component('Alert', { message: 'hi', to§ne: 'info' }) }}";
+    expect(componentReferenceAt(callKey.replace('§', ''), callKey.indexOf('§'))).toMatchObject({
+      name: 'Alert',
+      kind: 'prop',
+      prop: 'tone',
+      hasValue: true,
+      usedProps: ['message'],
+      syntax: 'twig',
+    });
+
+    const callEmpty = "{{ component('Alert', { message: 'hi', § }) }}";
+    expect(componentReferenceAt(callEmpty.replace('§', ''), callEmpty.indexOf('§'))).toMatchObject({
+      name: 'Alert',
+      kind: 'prop',
+      prop: '',
+      hasValue: false,
+      usedProps: ['message'],
+      syntax: 'twig',
+    });
+
+    const tagKey = "{% component 'Alert' with { to§ne: 'info' } %}{% endcomponent %}";
+    expect(componentReferenceAt(tagKey.replace('§', ''), tagKey.indexOf('§'))).toMatchObject({
+      name: 'Alert',
+      kind: 'prop',
+      prop: 'tone',
+      hasValue: true,
+      syntax: 'twig',
+    });
+
+    // Value position after `:` is not a prop name cursor.
+    const valPos = "{{ component('Alert', { tone: 'in§fo' }) }}";
+    expect(componentReferenceAt(valPos.replace('§', ''), valPos.indexOf('§'))).toBeUndefined();
+  });
 });

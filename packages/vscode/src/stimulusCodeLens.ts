@@ -4,13 +4,14 @@ import { readDocumentText, stimulusSourceOf, templatesBinding } from './frontend
 import { enginePathOf } from './paths.js';
 import { rangeOf } from './ranges.js';
 import type { SessionManager } from './session.js';
+import { showPeekReferences, stimulusMountLocations } from './templateUsages.js';
 import { counted } from './text.js';
 
 const OPEN_STIMULUS_MOUNTS = 'wicker.openStimulusMounts';
 
 /**
- * Shows `Mounted in N templates` above a Stimulus controller class, mirroring
- * the `Rendered by` CodeLens on Twig templates.
+ * Shows `Mounted in N templates` above a Stimulus controller class and opens
+ * native Peek References on click, matching Twig component and partial anchors.
  */
 export class StimulusCodeLensProvider implements vscode.CodeLensProvider, vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<void>();
@@ -29,7 +30,7 @@ export class StimulusCodeLensProvider implements vscode.CodeLensProvider, vscode
         }
       }),
       vscode.commands.registerCommand(OPEN_STIMULUS_MOUNTS,
-        (controllerUri: vscode.Uri, controllerName: string) => this.openMounts(controllerUri, controllerName)),
+        (controllerUri: vscode.Uri, controllerName: string, line?: number) => this.openMounts(controllerUri, controllerName, line)),
     ];
   }
 
@@ -65,33 +66,21 @@ export class StimulusCodeLensProvider implements vscode.CodeLensProvider, vscode
 
     return [new vscode.CodeLens(lineRange, {
       title: `Mounted in ${counted(templates.length, 'template')}`,
-      tooltip: `Templates binding data-controller="${controller.name}". Click to open.`,
+      tooltip: `Templates binding data-controller="${controller.name}". Click to peek all mounts.`,
       command: OPEN_STIMULUS_MOUNTS,
-      arguments: [document.uri, controller.name],
+      arguments: [document.uri, controller.name, anchor.start.line],
     })];
   }
 
-  private async openMounts(controllerUri: vscode.Uri, controllerName: string): Promise<void> {
+  private async openMounts(controllerUri: vscode.Uri, controllerName: string, line = 0): Promise<void> {
     const session = this.sessions.sessionFor({ uri: controllerUri });
     if (session === undefined) { return; }
-    const templates = templatesBinding(this.sessions, session, controllerName);
-    if (templates.length === 0) {
+    const locations = stimulusMountLocations(this.sessions, session, controllerName);
+    if (locations.length === 0) {
       this.refresh();
       return;
     }
-    let chosen: string | undefined = templates[0];
-    if (templates.length > 1) {
-      chosen = await vscode.window.showQuickPick(templates, {
-        placeHolder: `Templates mounting "${controllerName}"`,
-      });
-    }
-    if (chosen === undefined) { return; }
-    try {
-      const doc = await vscode.workspace.openTextDocument(session.uriOf(chosen));
-      await vscode.window.showTextDocument(doc, { preview: true });
-    } catch {
-      this.refresh();
-    }
+    await showPeekReferences(controllerUri, new vscode.Position(line, 0), locations);
   }
 
   dispose(): void {
@@ -104,3 +93,4 @@ export class StimulusCodeLensProvider implements vscode.CodeLensProvider, vscode
     this.changed.dispose();
   }
 }
+

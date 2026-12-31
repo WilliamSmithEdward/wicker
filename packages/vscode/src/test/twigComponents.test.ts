@@ -24,7 +24,8 @@ const uri = fixture;
 const eventually = (check: () => Promise<boolean>): Promise<void> =>
   until(check, 'Component surfaces should update');
 const items = async (document: vscode.TextDocument, position: vscode.Position): Promise<vscode.CompletionItem[]> =>
-  (await completionItems(document, position)).filter((item) => ['Wicker · Twig component', 'Wicker · Component prop'].includes(item.detail ?? ''));
+  (await completionItems(document, position)).filter((item) =>
+    item.detail === 'Wicker · Twig component' || (item.detail?.startsWith('Wicker · Component prop') ?? false));
 
 suite('Twig Components', () => {
   let page: vscode.TextDocument;
@@ -308,6 +309,57 @@ suite('Twig Components', () => {
         blockRefs?.some((loc) => loc.uri.fsPath.endsWith('index.html.twig') && page.getText(loc.range) === 'content'),
         'Find References on {% block content %} in Alert.html.twig should include <twig:block name="content">',
       );
+
+      // 5b. DocumentHighlight links {% props %} declaration to {{ label }} reads and <twig:Alert> to <twig:block>
+      const labelDeclPos = badge.positionAt(badge.getText().indexOf('label') + 1);
+      const propHighlights = await vscode.commands.executeCommand<vscode.DocumentHighlight[]>(
+        'vscode.executeDocumentHighlights', badge.uri, labelDeclPos,
+      );
+      assert.equal(propHighlights?.length, 2, 'should highlight both {% props label %} and {{ label }}');
+
+      const alertTagPos = page.positionAt(page.getText().indexOf('twig:Alert') + 6);
+      const compHighlights = await vscode.commands.executeCommand<vscode.DocumentHighlight[]>(
+        'vscode.executeDocumentHighlights', page.uri, alertTagPos,
+      );
+      assert.ok((compHighlights?.length ?? 0) >= 3, 'should highlight <twig:Alert>, </twig:Alert>, and <twig:block name="content">');
+
+      // 5c. Required vs default metadata on {% props %} completion and Twig component() prop IntelliSense
+      const badgeCompItems = await items(page, await at('<twig:Badge §/>'));
+      const labelItem = badgeCompItems.find((i) => i.label === 'label');
+      const sizeItem = badgeCompItems.find((i) => i.label === 'size');
+      assert.equal(labelItem?.detail, 'Wicker · Component prop (required)');
+      assert.equal(sizeItem?.detail, 'Wicker · Component prop');
+      assert.ok((labelItem?.sortText ?? '') < (sizeItem?.sortText ?? ''), 'required props should sort ahead of defaulted ones');
+
+      const callPropPos = await at("{{ component('Alert', { message: 'hi', to§ne: 'info' }) }}");
+      const callPropDefs = await definitions(callPropPos);
+      assert.equal(callPropDefs.length, 1);
+      assert.equal(php.getText(callPropDefs[0]!.targetSelectionRange), 'tone');
+
+      // 5d. {% component 'Alert' %}{% block content %} resolves against Alert.html.twig with zero unknown-block diagnostics
+      await replace(page, [
+        "{% extends 'base.html.twig' %}",
+        "{% block body %}",
+        "  {% component 'Alert' with { tone: 'info' } %}",
+        "    {% block content %}Hello{% endblock %}",
+        "  {% endcomponent %}",
+        "{% endblock %}",
+      ].join('\n'));
+      const tagBlockOffset = page.getText().indexOf('block content') + 'block '.length + 2;
+      const tagBlockDefs = await definitions(page.positionAt(tagBlockOffset));
+      assert.ok(tagBlockDefs.some((d) => d.targetUri.fsPath.endsWith('Alert.html.twig') && alertTpl.getText(d.targetSelectionRange) === 'content'));
+      assert.equal(
+        vscode.languages.getDiagnostics(page.uri).filter((d) => d.code === 'unknown-block').length,
+        0,
+        '{% block content %} inside {% component %} must not trigger unknown-block against base.html.twig',
+      );
+
+      // Restore component usage page before checking sidebar Used by
+      await replace(page, [
+        "{% extends 'base.html.twig' %}",
+        "{% include 'task/_row.html.twig' with { title: 'Demo', compact: true } %}",
+        '<twig:Alert tone="warning" message="Watch out"><twig:block name="content">Custom</twig:block></twig:Alert>',
+      ].join('\n'));
 
       // 6. Sidebar Components -> <twig:Alert> -> Used by and Templates -> Alert.html.twig -> Used as <twig:Alert>
       const sessions = memorySessions();

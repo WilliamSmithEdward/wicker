@@ -100,7 +100,8 @@ export {
   type TwigTemplateName,
 } from './twig/templateName.js';
 export { lexTwigRegions, readStringLiterals, type TwigRegion } from './twig/twigLexer.js';
-export { twigBlocks, twigEmbeds, twigBlockCalls, hasDynamicBlockCall, hasSelfFormTheme, twigUseClauses, type TwigBlock, type TwigEmbed, type TwigUseClause } from './twig/blocks.js';
+export { tokenizeTwigExpression, type TwigExpressionToken } from './twig/expressionLexer.js';
+export { twigBlocks, twigEmbeds, twigComponentTags, twigBlockCalls, hasDynamicBlockCall, hasSelfFormTheme, twigUseClauses, type TwigBlock, type TwigEmbed, type TwigComponentTag, type TwigUseClause } from './twig/blocks.js';
 export { liveComponentSource, liveReferences, type LiveComponentSource, type LiveMember, type LiveReference } from './twig/liveComponents.js';
 export { componentsFromDebug, componentClassSource, anonymousComponentProps,
   type TwigComponent, type ComponentProp } from './twig/components.js';

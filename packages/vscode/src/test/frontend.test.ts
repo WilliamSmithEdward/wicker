@@ -1944,9 +1944,12 @@ export default class extends Controller {
     assert.match(hoverMd, /```html/);
     assert.match(hoverMd, /file:\/\//);
 
-    // 2. Stimulus Controller CodeLens shows mount count
+    // 2. Stimulus Controller CodeLens shows mount count and wicker.findUsages peeks mounts from JS
     const lenses = await vscode.commands.executeCommand<vscode.CodeLens[]>('vscode.executeCodeLensProvider', js.uri);
     assert.ok(lenses.some((lens) => lens.command?.title === 'Mounted in 1 template'));
+    await vscode.window.showTextDocument(js);
+    const mountLocations = await vscode.commands.executeCommand<vscode.Location[]>('wicker.findUsages');
+    assert.ok(mountLocations && mountLocations.some((loc) => loc.uri.toString() === twig.uri.toString()));
 
     // 3. Unused Stimulus declaration Quick Fix removes the unused entry cleanly
     const unusedDiag = (): vscode.Diagnostic | undefined =>

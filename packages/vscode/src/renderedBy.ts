@@ -18,6 +18,7 @@ import {
   openComponentClassFile,
   partialLensTitle,
   showPeekReferences,
+  stimulusMountLocations,
   templateIncomingUses,
 } from './templateUsages.js';
 import { counted } from './text.js';
@@ -136,7 +137,7 @@ export class RenderedByProvider implements vscode.CodeLensProvider, vscode.Dispo
     return lenses;
   }
 
-  /** Opens native Peek References for ALL incoming usages of the active Twig or component PHP file. */
+  /** Opens native Peek References for ALL incoming usages of the active Twig, component PHP, or Stimulus controller file. */
   async findUsagesOfActiveEditor(): Promise<vscode.Location[] | undefined> {
     const editor = vscode.window.activeTextEditor;
     if (editor === undefined) { return undefined; }
@@ -158,6 +159,11 @@ export class RenderedByProvider implements vscode.CodeLensProvider, vscode.Dispo
         locations.push(...locationsForIndexedRanges(session, index, componentUsagesOf(this.sessions, session, component.name)));
       }
       locations.push(...locationsForIndexedRanges(session, index, templateIncomingUses(this.sessions, session, path)));
+    } else if (/\.[jt]s$/i.test(path)) {
+      const controller = session.frontend.controllers.find((entry) =>
+        entry.projectPath === path && this.sessions.owns(session, entry.projectPath));
+      if (controller === undefined) { return undefined; }
+      locations.push(...stimulusMountLocations(this.sessions, session, controller.name));
     } else {
       return undefined;
     }

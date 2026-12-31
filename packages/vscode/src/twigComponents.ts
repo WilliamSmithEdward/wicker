@@ -57,10 +57,17 @@ implements vscode.CompletionItemProvider, vscode.DefinitionProvider, vscode.Hove
     if (!source || token?.isCancellationRequested || !this.current(document, version, session, component)) { return undefined; }
     return source.props.filter((prop) => !reference.usedProps?.includes(prop.name)).map((prop) => {
       const item = new vscode.CompletionItem(prop.name, vscode.CompletionItemKind.Property);
-      item.detail = 'Wicker · Component prop';
+      item.detail = prop.required ? 'Wicker · Component prop (required)' : 'Wicker · Component prop';
       item.documentation = propDocumentation(prop, source.path);
       item.range = range;
-      item.insertText = reference.hasValue ? prop.name : new vscode.SnippetString().appendText(prop.name).appendText('="').appendTabstop().appendText('"');
+      item.sortText = `${prop.required ? '0' : '1'}${prop.name}`;
+      if (reference.hasValue) {
+        item.insertText = prop.name;
+      } else if (reference.syntax === 'twig') {
+        item.insertText = new vscode.SnippetString().appendText(prop.name).appendText(': ').appendTabstop();
+      } else {
+        item.insertText = new vscode.SnippetString().appendText(prop.name).appendText('="').appendTabstop().appendText('"');
+      }
       return item;
     });
   }
@@ -176,8 +183,12 @@ implements vscode.CompletionItemProvider, vscode.DefinitionProvider, vscode.Hove
     const kind = declared.prop.kind === 'props' ? 'Twig props declaration' : declared.prop.kind;
 
     const content = hoverMarkdown();
-    content.appendMarkdown(`$(symbol-property) **Component prop** · ${inlineCode(declared.prop.name)} *(${kind})*\n\n---\n\n`);
+    const requirement = declared.prop.required ? ' · **required**' : '';
+    content.appendMarkdown(`$(symbol-property) **Component prop** · ${inlineCode(declared.prop.name)} *(${kind})*${requirement}\n\n---\n\n`);
     content.appendMarkdown(`**Component:** ${names}\n\n`);
+    if (declared.prop.defaultValue !== undefined) {
+      content.appendMarkdown(`**Default:** ${inlineCode(declared.prop.defaultValue)}\n\n`);
+    }
     if (uses.length > 0) {
       content.appendMarkdown(`Passed in ${counted(uses.length, 'usage')} across ${counted(uniqueFiles, 'template')}.`);
       if (sampleValues.length > 0) {
@@ -312,7 +323,11 @@ function documentation(component: TwigComponent, session?: ProjectSession): vsco
 function propDocumentation(prop: ComponentProp, path: string, session?: ProjectSession): vscode.MarkdownString {
   const content = hoverMarkdown();
   const kind = prop.kind === 'props' ? 'Twig props declaration' : prop.kind;
-  content.appendMarkdown(`$(symbol-property) **Component prop** · ${inlineCode(prop.name)} *(${kind})*\n\n---\n\n`);
+  const requirement = prop.required ? ' · **required**' : '';
+  content.appendMarkdown(`$(symbol-property) **Component prop** · ${inlineCode(prop.name)} *(${kind})*${requirement}\n\n---\n\n`);
+  if (prop.defaultValue !== undefined) {
+    content.appendMarkdown(`**Default:** ${inlineCode(prop.defaultValue)}\n\n`);
+  }
   content.appendMarkdown(session ? fileLink(session, path) : inlineCode(path));
   return content;
 }

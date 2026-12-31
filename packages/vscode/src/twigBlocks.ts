@@ -8,6 +8,7 @@ import {
   scanTwigTemplateReferences,
   twigBlockCalls,
   twigBlocks,
+  twigComponentTags,
   twigEmbeds,
   twigUseClauses,
   type ComponentSlotUse,
@@ -197,7 +198,13 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
       return index.rangeOf(entry.block.nameRange);
     };
     const index = frontendIndex(this.sessions, at.session);
-    const slotLocations = locationsForIndexedRanges(at.session, index, this.componentSlotsBelow(at));
+    const slotLocations = at.block.component !== undefined
+      ? locationsForIndexedRanges(
+        at.session,
+        index,
+        index.componentSlotsFor(at.block.component, at.block.name).filter((s) => this.sessions.owns(at.session, s.projectPath)),
+      )
+      : locationsForIndexedRanges(at.session, index, this.componentSlotsBelow(at));
     return deduplicateLocations([
       new vscode.Location(document.uri, rangeOf(document, at.block.nameRange)),
       ...[...this.above(at), ...this.below(at)].map((entry) =>
@@ -233,9 +240,17 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     if (!region || !typed) { return undefined; }
 
     const embed = twigEmbeds(source).find((entry) => offset >= entry.range.start && offset <= entry.range.end);
-    const root = embed === undefined ? parentOf(source) : embedParent(embed.template);
+    const compTag = embed === undefined
+      ? twigComponentTags(source).find((entry) => offset >= entry.range.start && offset <= entry.range.end)
+      : undefined;
+    const root = embed !== undefined
+      ? embedParent(embed.template)
+      : compTag !== undefined
+        ? componentTagParent(session, compTag.component)
+        : parentOf(source);
     const defined = new Set(twigBlocks(source)
-      .filter((block) => block.embed === embed?.template && !(offset >= block.nameRange.start && offset <= block.nameRange.end))
+      .filter((block) => block.embed === embed?.template && block.component === compTag?.component
+        && !(offset >= block.nameRange.start && offset <= block.nameRange.end))
       .map((block) => block.name));
     const offered = new Map<string, Definition>();
     for (const entry of ancestorsOf(this.sessions, session, root).definitions) {
@@ -280,7 +295,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
 
   /** Slot overrides (`<twig:block name="...">` / `{% component %} {% block %}`) targeting components backed by this template or its descendants. */
   private componentSlotsBelow(at: Located): readonly ComponentSlotUse[] {
-    if (at.template === undefined || at.block.embed !== undefined) { return []; }
+    if (at.template === undefined || at.block.embed !== undefined || at.block.component !== undefined) { return []; }
     const session = at.session;
     const index = frontendIndex(this.sessions, session);
     const candidateTemplates = new Set<string>([at.template.projectPath]);
@@ -333,7 +348,12 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     if (block === undefined || origin === undefined) { return undefined; }
     const template = session.index.namesForProjectPath(path).map((name) => session.lookup(name))
       .find((entry) => entry?.projectPath === path);
-    return { session, source, template, block, origin, root: block.embed === undefined ? parentOf(source) : embedParent(block.embed) };
+    const root = block.embed !== undefined
+      ? embedParent(block.embed)
+      : block.component !== undefined
+        ? componentTagParent(session, block.component)
+        : parentOf(source);
+    return { session, source, template, block, origin, root };
   }
 
   /** Definitions of the block above this one, nearest first. */
@@ -343,7 +363,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
 
   /** Definitions of the block in the templates extending this one, however deep. */
   private below(at: Located): Definition[] {
-    if (at.template === undefined || at.block.embed !== undefined) { return []; }
+    if (at.template === undefined || at.block.embed !== undefined || at.block.component !== undefined) { return []; }
     const session = at.session;
     const index = frontendIndex(this.sessions, session);
     const found: Definition[] = [];
@@ -423,7 +443,7 @@ export function twigBlockDiagnostics(sessions: SessionManager, session: ProjectS
       known.add(site.blockName);
     }
   }
-  return twigBlocks(source).filter((block) => block.depth === 0 && block.embed === undefined && !known.has(block.name)).map((block) => {
+  return twigBlocks(source).filter((block) => block.depth === 0 && block.embed === undefined && block.component === undefined && !known.has(block.name)).map((block) => {
     const diagnostic = new vscode.Diagnostic(rangeOf(document, block.nameRange),
       `Block "${block.name}" is defined by no ancestor of this template, so Twig never renders it.`, severity);
     diagnostic.source = 'wicker';
@@ -502,6 +522,13 @@ function parentOf(source: string): Parent {
 /** An embed's blocks are read against the template it names, as a child's are against its layout. */
 function embedParent(template: string): Parent {
   return template === '' ? { dynamic: true } : { name: template, dynamic: false };
+}
+
+/** A `{% component 'Name' %}` tag's blocks are read against that component's template chain. */
+function componentTagParent(session: ProjectSession, componentName: string): Parent {
+  if (componentName === '') { return { dynamic: true }; }
+  const component = session.components.components.find((entry) => entry.name === componentName);
+  return component === undefined ? { dynamic: true } : { name: component.template, dynamic: false };
 }
 
 /** An `{% extends %}` whose argument is not a literal, which the reference scan leaves out. */

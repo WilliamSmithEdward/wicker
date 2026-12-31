@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import {
   classToProjectPaths,
   componentClassSource,
+  controllerForReference,
   type ComponentUse,
   type FrontendIndex,
   type IncomingUse,
@@ -142,6 +143,33 @@ export async function locationsForRenderSites(
     locations.push(new vscode.Location(session.uriOf(site.projectPath), range));
   }
   return locations;
+}
+
+/** Every exact `data-controller` / `stimulus_controller()` mount (or fallback binding) location for `controllerName` in `session`. */
+export function stimulusMountLocations(
+  sessions: SessionManager,
+  session: ProjectSession,
+  controllerName: string,
+): vscode.Location[] {
+  const index = frontendIndex(sessions, session);
+  const controllers = session.frontend.controllers;
+  const entries: { readonly projectPath: string; readonly range: OffsetRange }[] = [];
+  for (const file of index.all()) {
+    if (!sessions.owns(session, file.projectPath)) { continue; }
+    const mounts: OffsetRange[] = [];
+    const bindings: OffsetRange[] = [];
+    for (const ref of file.scan.references) {
+      if (controllerForReference(ref, controllers)?.name !== controllerName) { continue; }
+      if (ref.kind === 'controller') { mounts.push(ref.range); }
+      else { bindings.push(ref.range); }
+    }
+    const chosen = mounts.length > 0 ? mounts : bindings.slice(0, 1);
+    for (const range of chosen) {
+      entries.push({ projectPath: file.projectPath, range });
+    }
+  }
+  entries.sort((a, b) => a.projectPath.localeCompare(b.projectPath) || a.range.start - b.range.start);
+  return deduplicateLocations(locationsForIndexedRanges(session, index, entries));
 }
 
 /** Deduplicates VS Code locations by URI + start/end position while preserving order. */

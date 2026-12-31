@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { hasDynamicBlockCall, hasSelfFormTheme, twigBlockCalls, twigBlocks, twigEmbeds, twigUseClauses } from './blocks.js';
+import { hasDynamicBlockCall, hasSelfFormTheme, twigBlockCalls, twigBlocks, twigComponentTags, twigEmbeds, twigUseClauses } from './blocks.js';
 
 describe('twigBlocks', () => {
   const source = `{% extends 'base.html.twig' %}
@@ -64,5 +64,19 @@ describe('twigBlocks', () => {
       ['header', 'base_header'],
     ]);
     expect(twigUseClauses(`{% use dynamic_template %}`).dynamic).toBe(true);
+  });
+
+  it('tracks blocks inside {% component %} tags separately from layout blocks', () => {
+    const tpl = `{% extends 'base.html.twig' %}
+{% block body %}
+  {% component 'Card' with { title: 'Hi' } %}
+    {% block header %}Custom{% endblock %}
+  {% endcomponent %}
+{% endblock %}`;
+    expect(twigBlocks(tpl).map((b) => [b.name, b.depth, b.component ?? null])).toEqual([
+      ['body', 0, null],
+      ['header', 1, 'Card'],
+    ]);
+    expect(twigComponentTags(tpl).map((c) => c.component)).toEqual(['Card']);
   });
 });

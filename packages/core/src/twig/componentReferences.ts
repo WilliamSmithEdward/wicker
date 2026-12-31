@@ -12,6 +12,8 @@ export interface ComponentReference {
   readonly prop?: string;
   readonly usedProps?: readonly string[];
   readonly hasValue?: boolean;
+  /** Whether the prop sits in HTML `<twig:Name prop="...">` or Twig `{ prop: ... }` syntax. */
+  readonly syntax?: 'html' | 'twig';
 }
 
 export interface ComponentPropUsage {
@@ -65,12 +67,11 @@ function propsFromTwigMap(source: string, mapTokens: readonly TwigExpressionToke
   return result;
 }
 
-/** Extracts props passed to `component('Name', { ... })` (positional 2nd arg or `props:` named arg). */
-function propsFromComponentCall(
-  source: string,
+/** Locates the token slice for the props mapping argument of `component('Name', { ... })` (positional 2nd arg or `props:` named arg). */
+function componentCallPropsSlice(
   tokens: readonly TwigExpressionToken[],
   openParenIndex: number,
-): readonly ComponentPropUsage[] {
+): readonly TwigExpressionToken[] | undefined {
   let depth = 0;
   let close = -1;
   for (let i = openParenIndex; i < tokens.length; i++) {
@@ -81,19 +82,127 @@ function propsFromComponentCall(
       if (depth === 0 && val === ')') { close = i; break; }
     }
   }
-  if (close === -1) { return []; }
-  const args = splitTwigTokens(tokens.slice(openParenIndex + 1, close), ',');
+  const inner = tokens.slice(openParenIndex + 1, close === -1 ? tokens.length : close);
+  const args = splitTwigTokens(inner, ',');
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg[0]?.kind === 'name' && [':', '='].includes(arg[1]?.value ?? '')) {
-      if (arg[0].value === 'props') {
-        return propsFromTwigMap(source, arg.slice(2));
-      }
+      if (arg[0].value === 'props') { return arg.slice(2); }
     } else if (i === 1) {
-      return propsFromTwigMap(source, arg);
+      return arg;
     }
   }
-  return [];
+  return undefined;
+}
+
+function stripTrailingOnly(tokens: readonly TwigExpressionToken[]): readonly TwigExpressionToken[] {
+  return tokens.at(-1)?.value === 'only' ? tokens.slice(0, -1) : tokens;
+}
+
+/** Extracts props passed to `component('Name', { ... })` (positional 2nd arg or `props:` named arg). */
+function propsFromComponentCall(
+  source: string,
+  tokens: readonly TwigExpressionToken[],
+  openParenIndex: number,
+): readonly ComponentPropUsage[] {
+  const slice = componentCallPropsSlice(tokens, openParenIndex);
+  return slice === undefined ? [] : propsFromTwigMap(source, slice);
+}
+
+/**
+ * Resolves a prop cursor inside `{ tone: 'warning', ... }` for
+ * `component('Name', { ... })` and `{% component 'Name' with { ... } %}`.
+ */
+function propReferenceInTwigMap(
+  componentName: string,
+  mapTokens: readonly TwigExpressionToken[],
+  offset: number,
+): ComponentReference | undefined {
+  const open = mapTokens[0];
+  if (open?.value !== '{') { return undefined; }
+  let depth = 0;
+  let closeIndex = -1;
+  for (let i = 0; i < mapTokens.length; i++) {
+    const val = mapTokens[i]!.value;
+    if (val === '{' || val === '[' || val === '(') { depth++; }
+    else if (val === '}' || val === ']' || val === ')') {
+      depth--;
+      if (depth === 0 && val === '}') { closeIndex = i; break; }
+    }
+  }
+  const close = closeIndex >= 0 ? mapTokens[closeIndex] : undefined;
+  if (offset <= open.start || (close !== undefined && offset > close.start)) {
+    return undefined;
+  }
+
+  const inner = mapTokens.slice(1, closeIndex >= 0 ? closeIndex : mapTokens.length);
+  // Split top-level entries on `,`, remembering comma token offsets for empty slots.
+  const entries: { tokens: TwigExpressionToken[]; start: number; end: number }[] = [];
+  let entryStart = open.end;
+  let current: TwigExpressionToken[] = [];
+  let innerDepth = 0;
+  for (const tok of inner) {
+    if (tok.value === ',' && innerDepth === 0) {
+      entries.push({ tokens: current, start: entryStart, end: tok.start });
+      current = [];
+      entryStart = tok.end;
+      continue;
+    }
+    current.push(tok);
+    if (tok.value === '{' || tok.value === '[' || tok.value === '(') { innerDepth++; }
+    else if (tok.value === '}' || tok.value === ']' || tok.value === ')') { innerDepth = Math.max(0, innerDepth - 1); }
+  }
+  entries.push({ tokens: current, start: entryStart, end: close?.start ?? Number.MAX_SAFE_INTEGER });
+
+  const keyInfo = (entry: readonly TwigExpressionToken[]): { name: string; range: OffsetRange; hasValue: boolean } | undefined => {
+    const first = entry[0];
+    if (first === undefined) { return undefined; }
+    const hasValue = entry[1]?.value === ':';
+    if (first.kind === 'name') {
+      return { name: first.value, range: { start: first.start, end: first.end }, hasValue };
+    }
+    const lit = literalTwigString(first);
+    if (lit !== undefined && /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(lit)) {
+      return { name: lit, range: { start: first.start + 1, end: first.end - 1 }, hasValue };
+    }
+    return undefined;
+  };
+
+  const allKeys: { name: string; start: number }[] = [];
+  for (const entry of entries) {
+    const info = keyInfo(entry.tokens);
+    if (info !== undefined) { allKeys.push({ name: info.name, start: info.range.start }); }
+  }
+
+  for (const entry of entries) {
+    if (offset < entry.start || offset > entry.end) { continue; }
+    if (entry.tokens.length === 0) {
+      return {
+        name: componentName,
+        kind: 'prop',
+        prop: '',
+        range: { start: offset, end: offset },
+        hasValue: false,
+        usedProps: allKeys.map((k) => k.name),
+        syntax: 'twig',
+      };
+    }
+    const info = keyInfo(entry.tokens);
+    if (info === undefined) { return undefined; }
+    if (offset >= info.range.start && offset <= info.range.end) {
+      return {
+        name: componentName,
+        kind: 'prop',
+        prop: info.name,
+        range: info.range,
+        hasValue: info.hasValue,
+        usedProps: allKeys.filter((k) => k.start !== info.range.start).map((k) => k.name),
+        syntax: 'twig',
+      };
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 /**
@@ -442,7 +551,6 @@ export function componentReferenceAt(source: string, offset: number): ComponentR
         if (next !== undefined && !(functionCall ? [',', ')'] : ['with']).includes(next)) { continue; }
         const closed = token.value.length > 1 && token.value.endsWith(token.value[0]!);
         const range = { start: token.start + 1, end: token.end - (closed ? 1 : 0) };
-        if (offset < range.start || offset > range.end) { continue; }
         if (functionCall) {
           if (functionCallStarts === undefined) {
             functionCallStarts = new Set(
@@ -454,8 +562,17 @@ export function componentReferenceAt(source: string, offset: number): ComponentR
           if (!functionCallStarts.has(tokens[at]!.start)) { continue; }
         }
         const name = closed ? literalTwigString(token) : token.value.slice(1);
-        if (name !== undefined && !name.includes('#{')) {
+        if (name === undefined || name.includes('#{')) { continue; }
+        if (offset >= range.start && offset <= range.end) {
           return { name, range, kind: 'name' };
+        }
+        if (!closed || name.length === 0) { continue; }
+        const mapSlice = functionCall
+          ? componentCallPropsSlice(tokens, at + 1)
+          : tokens[nameAt + 1]?.value === 'with' ? stripTrailingOnly(tokens.slice(nameAt + 2)) : undefined;
+        if (mapSlice !== undefined) {
+          const propRef = propReferenceInTwigMap(name, mapSlice, offset);
+          if (propRef !== undefined) { return propRef; }
         }
       }
     }

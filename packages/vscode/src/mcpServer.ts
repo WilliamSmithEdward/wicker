@@ -60,7 +60,7 @@ export interface McpResourceTemplateDefinition {
   readonly title?: string;
   readonly description: string;
   readonly mimeType?: string;
-  readonly match: (uri: string) => Readonly<Record<string, string>> | undefined;
+  readonly parseUri: (uri: string) => Readonly<Record<string, string>> | undefined;
   readonly handler: (params: Readonly<Record<string, string>>, uri: string) => unknown;
 }
 
@@ -661,7 +661,7 @@ export class McpHttpServer {
           });
         }
         for (const tpl of this.resourceTemplates) {
-          const matched = tpl.match(uri);
+          const matched = tpl.parseUri(uri);
           if (matched !== undefined) {
             const value = await tpl.handler(matched, uri);
             return reply({

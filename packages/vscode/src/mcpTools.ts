@@ -1355,7 +1355,7 @@ export function createWickerMcpConfig(
       title: 'Inspect Twig Template',
       description: 'Live inspection of a Twig template by logical name (e.g. wicker://template/task/index.html.twig).',
       mimeType: 'application/json',
-      match: (uri) => matchPrefix(uri, 'wicker://template/', 'name'),
+      parseUri: (uri) => matchPrefix(uri, 'wicker://template/', 'name'),
       handler: (params) => inspectTemplateData(params['name'] ?? ''),
     },
     {
@@ -1364,7 +1364,7 @@ export function createWickerMcpConfig(
       title: 'Inspect Stimulus Controller',
       description: 'Live inspection of a Stimulus controller by identifier (e.g. wicker://stimulus/search).',
       mimeType: 'application/json',
-      match: (uri) => matchPrefix(uri, 'wicker://stimulus/', 'controller'),
+      parseUri: (uri) => matchPrefix(uri, 'wicker://stimulus/', 'controller'),
       handler: (params) => inspectStimulusData(params['controller']),
     },
     {
@@ -1373,7 +1373,7 @@ export function createWickerMcpConfig(
       title: 'Inspect Symfony Route',
       description: 'Live inspection of a Symfony route by route name.',
       mimeType: 'application/json',
-      match: (uri) => matchPrefix(uri, 'wicker://route/', 'name'),
+      parseUri: (uri) => matchPrefix(uri, 'wicker://route/', 'name'),
       handler: (params) => listRoutesData({ query: params['name'] ?? '', limit: 10 }),
     },
     {
@@ -1382,7 +1382,7 @@ export function createWickerMcpConfig(
       title: 'Inspect PHP Controller',
       description: 'Live inspection of a Symfony PHP controller class by short name or FQCN.',
       mimeType: 'application/json',
-      match: (uri) => matchPrefix(uri, 'wicker://controller/', 'name'),
+      parseUri: (uri) => matchPrefix(uri, 'wicker://controller/', 'name'),
       handler: (params) => inspectControllerData(params['name']),
     },
   ];

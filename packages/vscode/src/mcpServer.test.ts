@@ -61,7 +61,7 @@ describe('McpHttpServer', () => {
           name: 'item',
           description: 'Dynamic item resource.',
           mimeType: 'application/json',
-          match: (uri) => uri.startsWith('wicker://item/') ? { id: uri.slice('wicker://item/'.length) } : undefined,
+          parseUri: (uri) => uri.startsWith('wicker://item/') ? { id: uri.slice('wicker://item/'.length) } : undefined,
           handler: (params) => ({ id: params['id'] }),
         },
       ],

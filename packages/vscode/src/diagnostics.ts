@@ -70,7 +70,11 @@ export async function collectDiagnosticsForProjectFile(
     return isCheckableDocument(open) ? collectDiagnosticsForDocument(sessions, session, open) : undefined;
   }
 
-  const stat = await session.fileSystem.stat(joinProjectPath(session.project.root, projectPath));
+  const absolutePath = joinProjectPath(session.project.root, projectPath);
+  if (!await session.fileSystem.isContainedRealPath(absolutePath)) {
+    return undefined;
+  }
+  const stat = await session.fileSystem.stat(absolutePath);
   if (stat?.type !== 'file') {
     return undefined;
   }

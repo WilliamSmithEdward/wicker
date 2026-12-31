@@ -1,12 +1,15 @@
 import * as vscode from 'vscode';
 
 import {
+  discoverSymfonyProject,
   joinProjectPath,
   type RenderSite,
+  type SymfonyProject,
   type TwigContextVariable,
 } from '@wicker/core';
 
 import type { ConsoleMemory } from './consoleMemory.js';
+import { VsCodeFileSystem } from './fileSystem.js';
 import { enginePathOf } from './paths.js';
 import { isEnabled, ProjectSession } from './session.js';
 
@@ -51,10 +54,35 @@ export class SessionManager implements vscode.Disposable {
     await this.askAll();
   }
 
-  /** Puts every workspace folder's project in the tree, from its files and what the console said last time. */
-  async publishAll(): Promise<void> {
-    for (const folder of vscode.workspace.workspaceFolders ?? []) {
-      await this.publish(folder);
+  /**
+   * Puts every workspace folder's project in the tree, from its files and what
+   * the console said last time.
+   *
+   * Folders are probed for Symfony evidence first so non-Symfony workspaces
+   * stay silent on `onStartupFinished` without flashing progress UI.
+   */
+  async publishAll(withProgress?: (work: () => Promise<void>) => Promise<void>): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    if (folders.length === 0) { return; }
+    const detected: { folder: vscode.WorkspaceFolder; fileSystem: VsCodeFileSystem; project: SymfonyProject }[] = [];
+    for (const folder of folders) {
+      if (this.disposed) { return; }
+      const fileSystem = new VsCodeFileSystem(folder.uri);
+      const project = await discoverSymfonyProject(fileSystem, enginePathOf(folder.uri));
+      if (project !== undefined) {
+        detected.push({ folder, fileSystem, project });
+      }
+    }
+    if (detected.length === 0 || this.disposed) { return; }
+    const indexDetected = async (): Promise<void> => {
+      for (const item of detected) {
+        await this.publish(item.folder, { fileSystem: item.fileSystem, project: item.project });
+      }
+    };
+    if (withProgress !== undefined) {
+      await withProgress(indexDetected);
+    } else {
+      await indexDetected();
     }
   }
 
@@ -71,7 +99,10 @@ export class SessionManager implements vscode.Disposable {
   }
 
   /** Detects a folder's project, indexes its files and puts it in the tree. */
-  private async publish(folder: vscode.WorkspaceFolder): Promise<ProjectSession | undefined> {
+  private async publish(
+    folder: vscode.WorkspaceFolder,
+    detected?: { readonly fileSystem: VsCodeFileSystem; readonly project: SymfonyProject },
+  ): Promise<ProjectSession | undefined> {
     if (this.disposed) { return undefined; }
     const key = folder.uri.toString();
     if (this.sessions.has(key)) {
@@ -84,7 +115,7 @@ export class SessionManager implements vscode.Disposable {
     const generation = (this.generations.get(key) ?? 0) + 1;
     this.generations.set(key, generation);
     const creation = (async (): Promise<ProjectSession | undefined> => {
-      const session = await ProjectSession.create(folder, this.memory);
+      const session = await ProjectSession.create(folder, this.memory, detected);
       if (session === undefined) {
         return undefined;
       }

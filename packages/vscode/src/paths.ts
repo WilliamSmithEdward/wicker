@@ -1,6 +1,6 @@
 import type * as vscode from 'vscode';
 
-import { normalizeRootPath } from '@wicker/core';
+import { normalizeRootPath, toProjectPath } from '@wicker/core';
 
 /**
  * The engine's path form for a URI.
@@ -62,18 +62,28 @@ const IGNORED = new Set<string>(IGNORED_DIRECTORIES);
 
 /** Whether a project-relative path passes through an ignored directory or compiled tree. */
 export function inIgnoredDirectory(projectPath: string): boolean {
-  if (projectPath.split('/').some((segment) => IGNORED.has(segment))) { return true; }
+  const lower = projectPath.toLowerCase();
+  if (lower.split('/').some((segment) => IGNORED.has(segment))) { return true; }
   for (const rootTree of IGNORED_ROOT_TREES) {
-    if (projectPath === rootTree || projectPath.startsWith(`${rootTree}/`)) {
+    if (lower === rootTree || lower.startsWith(`${rootTree}/`)) {
       return true;
     }
   }
   for (const tree of IGNORED_TREES) {
-    if (projectPath === tree || projectPath.startsWith(`${tree}/`) || projectPath.includes(`/${tree}/`)) {
+    if (lower === tree || lower.startsWith(`${tree}/`) || lower.includes(`/${tree}/`)) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Verifies that a resolved real path stays strictly inside the resolved project
+ * root and outside any ignored/compiled directory (case-insensitively).
+ */
+export function isRealPathContained(realRoot: string, realTarget: string): boolean {
+  const relative = toProjectPath(normalizeRootPath(realRoot), normalizeRootPath(realTarget));
+  return relative !== undefined && !inIgnoredDirectory(relative);
 }
 
 /** The last segment of a posix path: the file or folder it names. */

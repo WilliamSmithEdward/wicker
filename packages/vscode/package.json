@@ -2,7 +2,7 @@
   "name": "wicker",
   "displayName": "Wicker: Symfony & Twig Tooling",
   "description": "Symfony, Twig, Stimulus, AssetMapper and UX Components tooling, plus a built-in MCP server for VS Code AI agents.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -26,16 +26,19 @@
   ],
   "main": "./out/extension.js",
   "activationEvents": [
+    "onStartupFinished",
     "workspaceContains:composer.json",
     "workspaceContains:config/bundles.php",
-    "workspaceContains:src/Kernel.php"
+    "workspaceContains:src/Kernel.php",
+    "workspaceContains:**/*.twig"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "The Symfony console is not run in an untrusted workspace, so bundle namespaces, routes, Stimulus controllers and components come from configuration files only.",
+      "description": "The Symfony console is not run in an untrusted workspace, so bundle namespaces, routes, Stimulus controllers and components come from configuration files only. Workspace overrides of wicker.console.command and wicker.mcp.enabled are ignored.",
       "restrictedConfigurations": [
-        "wicker.console.command"
+        "wicker.console.command",
+        "wicker.mcp.enabled"
       ]
     },
     "virtualWorkspaces": {
@@ -587,7 +590,7 @@
     "vsix": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {
-    "@wicker/core": "1.2.0"
+    "@wicker/core": "1.2.1"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

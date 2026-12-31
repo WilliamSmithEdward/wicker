@@ -14,7 +14,7 @@ import {
 } from './references.js';
 import { Deferred } from './debounce.js';
 import { collectDiagnosticsForDocument, isCheckableDocument } from './diagnostics.js';
-import { TwigDocumentHighlightProvider } from './documentHighlights.js';
+import { StimulusDocumentHighlightProvider, TwigDocumentHighlightProvider } from './documentHighlights.js';
 import { explainConnection, type WickerExplainProviders } from './explainConnection.js';
 import { counted } from './text.js';
 import { describeImportMap } from './importDiagnostics.js';
@@ -285,6 +285,7 @@ function registerProviders(
     // the one semantic tokens slot VS Code gives a document.
     vscode.languages.registerDocumentSemanticTokensProvider(TWIG_SELECTOR, semanticTokens, SEMANTIC_TOKENS_LEGEND),
     vscode.languages.registerDocumentHighlightProvider(TWIG_SELECTOR, new TwigDocumentHighlightProvider(sessions)),
+    vscode.languages.registerDocumentHighlightProvider(SCRIPT_SELECTOR, new StimulusDocumentHighlightProvider(sessions)),
     vscode.languages.registerCodeActionsProvider(SELECTOR, new CreateTemplateActionProvider(sessions), CreateTemplateActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(SELECTOR, new RouteParameterActionProvider(sessions), RouteParameterActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(TWIG_SELECTOR, new ComponentActionProvider(sessions), ComponentActionProvider.metadata),

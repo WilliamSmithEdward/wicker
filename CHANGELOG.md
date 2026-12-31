@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.4.0
+
+### Added
+
+- **Colorized Stimulus targets, values, classes, and outlets inside JS/TS controllers:**
+  - Upgraded Stimulus controller member decorations to paint both `static` declarations and every in-controller invocation and lifecycle callback (`this.*Target`, `this.*Targets`, `this.has*Target`, `*TargetConnected`, `*TargetDisconnected`, `this.*Value`, `this.has*Value`, `*ValueChanged`, `this.*Class`, `this.*Classes`, `this.has*Class`, `this.*Outlet`, `this.*Outlets`, `this.*OutletElement`, `this.has*Outlet`, `*OutletConnected`, `*OutletDisconnected`) using four distinct, theme-customizable colors (`wicker.stimulusTarget`, `wicker.stimulusValue`, `wicker.stimulusClass`, `wicker.stimulusOutlet`) layered via decorations so built-in JS/TS semantic tokens stay intact.
+  - Added `StimulusDocumentHighlightProvider` so placing the cursor on a Stimulus `static` declaration, generated `this.*` property, or lifecycle callback highlights every co-linked form of that member in the controller file.
+- **Twig Component diagnostics and Quick Fixes (`wicker.diagnostics.componentProblems`):**
+  - Reports missing required `{% props %}` (no default value) on static anonymous component invocations (`<twig:Name>`, `component('Name')`, `{% component 'Name' %}`), skipping calls with dynamic spreads (`{{ attributes }}`) or non-literal prop maps, with a Quick Fix inserting the missing prop(s).
+  - Reports unknown component names when fresh `debug:twig-component` discovery is available, with a Quick Fix scaffolding `templates/components/<Name>.html.twig` pre-populated with any props already passed at the call site.
+  - Reports unknown `<twig:block name="...">` and `{% component %} {% block %}` slots when the component's template chain is complete and defines no matching block, with a Quick Fix appending `{% block <name> %}{% endblock %}` to the owned component template.
+- **Twig Outline and Breadcrumbs (`Ctrl+Shift+O`):**
+  - Added a `DocumentSymbolProvider` for Twig templates producing a nested hierarchy across `{% props %}` (with prop children), `{% types %}` (with typed variable children), `{% block %}`, `{% macro %}`, `{% set %}`, `{% embed %}`, `{% component %}`, and `<twig:...>` / `<twig:block>` elements.
+- **Twig Macros IntelliSense (`{% macro %}`, `{% import ... as %}`, `{% from ... import %}`, `_self`):**
+  - Added completion on `alias.` and `{% from '...' import %}`, Go to Definition, parameter-signature Hover, `Shift+F12` Find All References across owned templates, in-file document highlights, and resolved `wickerMacro` semantic token coloring.
+- **Missing route parameter Quick Fixes:**
+  - Added Quick Fixes on `missing-route-parameter` diagnostics in both Twig (`path()`, `url()`) and PHP (`redirectToRoute()`, `generateUrl()`) to insert missing required route parameters into a new or existing literal hash/array (handling named parameters and trailing commas cleanly).
+- **Cross-file safe Rename (`F2`) and symmetric block navigation:**
+  - Added `WickerRenameProvider` (`prepareRename` + `provideRenameEdits`) to safely rename Twig blocks across parent layouts, child overrides, `{% endblock name %}`, literal `block('name')` calls, `{% embed %}` overrides, and `<twig:block name="...">` / `{% component %}` slots (declining on dynamic `extends`, vendor/unowned templates, `{% use %}` aliases, or PHP `renderBlock()` targets), and to rename Stimulus `target`, `value`, and `class` members across JS/TS `static` declarations, generated `this.*` accesses, lifecycle callbacks, and Twig/JS/PHP FormType bindings (declining on custom base classes and falling through cleanly to TypeScript for ordinary JS symbols).
+  - Extended Twig block Go to Definition, Hover, and in-file document highlights to cover `{% endblock name %}` and literal `block('name')` calls symmetrically.
+
 ## 1.3.0
 
 ### Added

@@ -521,4 +521,74 @@ suite('DX features: Stimulus colors, component diagnostics, outline, macros, rou
       /dynamic or incomplete/i,
     );
   });
+
+  test('provides Stimulus/Twig document highlights, endblock/block() navigation, and resolved macro semantic tokens', async () => {
+    // 1. Stimulus JS document highlights link static declaration, this.* accesses, and callbacks.
+    const jsHighlights = await vscode.commands.executeCommand<vscode.DocumentHighlight[]>(
+      'vscode.executeDocumentHighlights', js.uri, posOf(js, 'outputTarget', 'this.outputTarget.'),
+    );
+    const jsHighlightTexts = (jsHighlights ?? []).map((h) => js.getText(h.range)).sort();
+    assert.deepEqual(jsHighlightTexts, ['hasOutputTarget', 'output', 'outputTarget', 'outputTargetConnected', 'outputTargets']);
+
+    // 2. Twig block document highlights and symmetric navigation/hover on {% endblock name %} and block('name').
+    const blockHighlights = await vscode.commands.executeCommand<vscode.DocumentHighlight[]>(
+      'vscode.executeDocumentHighlights', layout.uri, posOf(layout, 'hero', 'endblock hero'),
+    );
+    assert.equal(blockHighlights?.length, 4, 'expected {% block hero %}, {% endblock hero %}, and both block(\'hero\') calls highlighted');
+
+    const endblockDefs = (await definitionsAt(child, posOf(child, 'hero', 'endblock hero')))
+      .filter((d): d is vscode.LocationLink => 'targetUri' in d);
+    assert.equal(endblockDefs.length, 1);
+    assert.ok(endblockDefs[0]!.targetUri.fsPath.endsWith('dx_test_layout.html.twig'));
+
+    const callDefs = (await definitionsAt(layout, posOf(layout, 'hero', "block('hero')")))
+      .filter((d): d is vscode.LocationLink => 'targetUri' in d);
+    assert.equal(callDefs.length, 1);
+    assert.equal(layout.getText(callDefs[0]!.targetSelectionRange), 'hero');
+
+    const callHovers = await vscode.commands.executeCommand<vscode.Hover[]>(
+      'vscode.executeHoverProvider', layout.uri, posOf(layout, 'hero', "block('hero')"),
+    );
+    const callHoverText = callHovers.flatMap((h) => h.contents.map((c) => typeof c === 'string' ? c : c.value)).join('\n');
+    assert.ok(callHoverText.includes('Twig block call'), `expected Twig block call hover, got:\n${callHoverText}`);
+
+    // 3. Twig macro document highlights link {% from %} import, alias, and calls.
+    const macroHighlights = await vscode.commands.executeCommand<vscode.DocumentHighlight[]>(
+      'vscode.executeDocumentHighlights', macroConsumer.uri, posOf(macroConsumer, 'pill', "pill('New')"),
+    );
+    const macroTexts = (macroHighlights ?? []).map((h) => macroConsumer.getText(h.range)).sort();
+    assert.deepEqual(macroTexts, ['badge', 'pill', 'pill']);
+
+    // 4. Semantic tokens color resolved Twig macro calls/imports and leave unresolved ones plain.
+    await replace(macroConsumer, `${INITIAL_MACRO_CONSUMER}{{ forms.missingMacro('x') }}\n`);
+    const legend = await vscode.commands.executeCommand<vscode.SemanticTokensLegend>(
+      'vscode.provideDocumentSemanticTokensLegend', macroConsumer.uri,
+    );
+    const tokens = await vscode.commands.executeCommand<vscode.SemanticTokens>(
+      'vscode.provideDocumentSemanticTokens', macroConsumer.uri,
+    );
+    assert.ok(legend && tokens, 'expected semantic tokens for macro consumer template');
+    const macroTypeIndex = legend.tokenTypes.indexOf('wickerMacro');
+    assert.ok(macroTypeIndex >= 0, 'wickerMacro should be in semantic token legend');
+
+    const coloredMacros: string[] = [];
+    let line = 0;
+    let char = 0;
+    for (let i = 0; i + 4 < tokens.data.length; i += 5) {
+      const dLine = tokens.data[i]!;
+      const dChar = tokens.data[i + 1]!;
+      const length = tokens.data[i + 2]!;
+      const type = tokens.data[i + 3]!;
+      line += dLine;
+      char = dLine === 0 ? char + dChar : dChar;
+      if (type === macroTypeIndex) {
+        coloredMacros.push(macroConsumer.getText(new vscode.Range(line, char, line, char + length)));
+      }
+    }
+    assert.ok(coloredMacros.includes('field'), `expected resolved forms.field colored, got ${JSON.stringify(coloredMacros)}`);
+    assert.ok(coloredMacros.includes('badge'), `expected resolved badge import colored, got ${JSON.stringify(coloredMacros)}`);
+    assert.ok(coloredMacros.includes('pill'), `expected resolved pill call colored, got ${JSON.stringify(coloredMacros)}`);
+    assert.ok(coloredMacros.includes('localTag'), `expected resolved _self localTag colored, got ${JSON.stringify(coloredMacros)}`);
+    assert.ok(!coloredMacros.includes('missingMacro'), 'unresolved macro call must stay plain');
+  });
 });

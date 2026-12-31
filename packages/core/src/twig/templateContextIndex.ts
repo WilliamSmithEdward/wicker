@@ -11,7 +11,7 @@ import { lexTwigRegions } from './twigLexer.js';
 export interface TwigContextStep {
   readonly projectPath: string;
   readonly range: OffsetRange;
-  readonly kind: 'include' | 'include-function' | 'extends';
+  readonly kind: 'include' | 'include-function' | 'embed' | 'extends';
 }
 
 export interface TwigVariableOrigin {
@@ -98,6 +98,39 @@ export class TemplateContextIndex {
     if (path === undefined) { return []; }
     return [...this.visible(path, offset, { templates, renders, owns, remaining: 256 }, new Set()).values()]
       .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * Explicit context keys passed directly into this template by `{% include ... with { ... } %}`,
+   * `include('...', { ... })`, and `{% embed ... with { ... } %}` callers, ordered by frequency.
+   *
+   * Turns undocumented Twig partials into a self-documenting contract without guessing types.
+   */
+  directIncomingContextKeys(
+    projectPath: string,
+    templates: TwigTemplateIndex,
+    owns: (path: string) => boolean = () => true,
+  ): readonly { readonly name: string; readonly count: number }[] {
+    const path = normalizeProjectPath(projectPath);
+    if (path === undefined) { return []; }
+    const callersByKey = new Map<string, Set<string>>();
+    for (const name of templates.namesForProjectPath(path)) {
+      if (templates.lookup(name)?.projectPath !== path) { continue; }
+      for (const edge of this.byTargetName.get(name) ?? []) {
+        if (edge.kind === 'extends' || !owns(edge.projectPath)) { continue; }
+        for (const key of edge.keys) {
+          let callers = callersByKey.get(key.name);
+          if (callers === undefined) {
+            callers = new Set<string>();
+            callersByKey.set(key.name, callers);
+          }
+          callers.add(`${edge.projectPath}:${edge.offset}`);
+        }
+      }
+    }
+    return [...callersByKey.entries()]
+      .map(([name, callers]) => ({ name, count: callers.size }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   }
 
   private visible(path: string, offset: number, query: Query, visited: ReadonlySet<string>): Variables {
@@ -229,7 +262,7 @@ function parseTemplate(projectPath: string, source: string): TemplateRecord {
     if (verbatim) { if (tag === 'endverbatim') { verbatim = false; } continue; }
     if (tag === 'verbatim') { verbatim = true; continue; }
     if (tag === 'block' && tokens[1]?.kind === 'name') { blocks.set(tokens[1].value, region.start); }
-    if (tag === 'include' || tag === 'extends') {
+    if (tag === 'include' || tag === 'embed' || tag === 'extends') {
       const templateName = literalTwigString(tokens[1]);
       if (templateName !== undefined) {
         let tail = tokens.slice(2);
@@ -238,7 +271,7 @@ function parseTemplate(projectPath: string, source: string): TemplateRecord {
         if (only) { tail = tail.slice(0, -1); }
         const context = tail[0]?.value === 'with' ? twigContextMap(tail.slice(1)) : undefined;
         if ((tag === 'extends' && tokens.length === 2) ||
-            (tag === 'include' && (tail.length === 0 || context !== undefined))) {
+            ((tag === 'include' || tag === 'embed') && (tail.length === 0 || context !== undefined))) {
           edges.push({ kind: tag, projectPath, templateName, offset: region.start,
             range: { start: tokens[1]!.start, end: tokens[1]!.end },
             inherit: !only && (context?.complete ?? true), keys: context?.keys ?? [] });

@@ -2,7 +2,7 @@
   "name": "wicker",
   "displayName": "Wicker: Symfony & Twig Tooling",
   "description": "Symfony, Twig, Stimulus, AssetMapper and UX Components tooling, plus a built-in MCP server for VS Code AI agents.",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -164,7 +164,19 @@
           "group": "diagnostics"
         }
       ],
+      "editor/title": [
+        {
+          "command": "wicker.findUsages",
+          "when": "editorLangId == twig && config.wicker.enable",
+          "group": "navigation@1"
+        }
+      ],
       "editor/context": [
+        {
+          "command": "wicker.findUsages",
+          "when": "config.wicker.enable && editorLangId =~ /^(twig|php|javascript|typescript)$/",
+          "group": "navigation@98"
+        },
         {
           "command": "wicker.explainConnection",
           "when": "config.wicker.enable && editorLangId =~ /^(twig|php|javascript|typescript|css)$/",
@@ -446,7 +458,7 @@
         "wicker.codeLens.enabled": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Show what points at a Twig template or Stimulus controller above its first line: the controller actions that render a template, how many templates extend it, and how many templates mount a Stimulus controller."
+          "markdownDescription": "Show what points at a Twig template, Twig/Live component (template or PHP class), or Stimulus controller above its first line: PHP render sites, component usage counts and companion file links, extending layouts, incoming includes/embeds/macros, and Stimulus mounts."
         },
         "wicker.inlayHints.enabled": {
           "type": "boolean",
@@ -498,6 +510,13 @@
         "command": "wicker.showProjectInfo",
         "title": "Wicker: Show diagnostics",
         "shortTitle": "Show diagnostics",
+        "enablement": "config.wicker.enable"
+      },
+      {
+        "command": "wicker.findUsages",
+        "title": "Wicker: Find usages of this template, component, or controller",
+        "shortTitle": "Find Usages",
+        "icon": "$(references)",
         "enablement": "config.wicker.enable"
       },
       {
@@ -590,7 +609,7 @@
     "vsix": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {
-    "@wicker/core": "1.2.1"
+    "@wicker/core": "1.3.0"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

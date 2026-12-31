@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { anonymousComponentProps, componentClassSource, componentsFromDebug } from './components.js';
-import { componentReferenceAt, scanComponentReferences } from './componentReferences.js';
+import { componentReferenceAt, componentSlotReferenceAt, scanComponentDetails, scanComponentReferences } from './componentReferences.js';
+import { FrontendIndex } from '../frontend/index.js';
 
 const table = `+----- Components -----+
 | Name | Class | Template | Type |
@@ -133,5 +134,117 @@ describe('scanComponentReferences', () => {
     for (const usage of found) {
       expect(src.slice(usage.range.start, usage.range.end)).toBe(usage.name);
     }
+  });
+
+  it('captures passed props and <twig:block> / {% component %} slot overrides', () => {
+    const src = `
+      <twig:Card tone="warning" :count="items|length" dismissible>
+        <twig:block name="header">Title</twig:block>
+        <twig:Alert message="nested" />
+        <twig:block name="footer">End</twig:block>
+      </twig:Card>
+      {{ component('Counter', { start: 5, label: 'Clicks' }) }}
+      {% component 'Panel' with { expanded: true } %}
+        {% block body %}Inside{% endblock %}
+      {% endcomponent %}
+    `;
+    const { usages, slots } = scanComponentDetails(src);
+    const card = usages.find((u) => u.name === 'Card' && !u.closing)!;
+    expect(card.props?.map((p) => [p.name, p.valuePreview])).toEqual([
+      ['tone', 'warning'],
+      ['count', ':items|length'],
+      ['dismissible', undefined],
+    ]);
+    const counter = usages.find((u) => u.name === 'Counter')!;
+    expect(counter.props?.map((p) => [p.name, p.valuePreview])).toEqual([
+      ['start', '5'],
+      ['label', "'Clicks'"],
+    ]);
+    const panel = usages.find((u) => u.name === 'Panel')!;
+    expect(panel.props?.map((p) => [p.name, p.valuePreview])).toEqual([['expanded', 'true']]);
+    expect(slots.map((s) => `${s.component}:${s.name}`)).toEqual(['Card:header', 'Card:footer', 'Panel:body']);
+    for (const slot of slots) {
+      expect(src.slice(slot.range.start, slot.range.end)).toBe(slot.name);
+    }
+
+    const index = new FrontendIndex();
+    index.update('templates/page.html.twig', src);
+    expect(index.componentUsedBy('Card')).toHaveLength(1);
+    expect(index.componentSlotsFor('Card', 'header')).toHaveLength(1);
+    expect(index.componentSlotsFor('Panel', 'body')).toHaveLength(1);
+  });
+
+  it('locates <twig:block name="..."> under the cursor including empty quotes for completion', () => {
+    const empty = '<twig:Card><twig:block name="§"></twig:block></twig:Card>';
+    const emptySlot = componentSlotReferenceAt(empty.replace('§', ''), empty.indexOf('§'));
+    expect(emptySlot).toMatchObject({ component: 'Card', name: '' });
+
+    const named = '<twig:Card><twig:block name="hea§der">Hi</twig:block></twig:Card>';
+    const namedSlot = componentSlotReferenceAt(named.replace('§', ''), named.indexOf('§'));
+    expect(namedSlot).toMatchObject({ component: 'Card', name: 'header' });
+    expect(named.replace('§', '').slice(namedSlot!.range.start, namedSlot!.range.end)).toBe('header');
+  });
+
+  it('marks required vs defaulted {% props %} and locates props in component() / {% component %} maps', () => {
+    const props = anonymousComponentProps("{% props title, variant = 'info', count = 0 %}");
+    expect(props.map((p) => ({ name: p.name, required: p.required, defaultValue: p.defaultValue }))).toEqual([
+      { name: 'title', required: true, defaultValue: undefined },
+      { name: 'variant', required: false, defaultValue: "'info'" },
+      { name: 'count', required: false, defaultValue: '0' },
+    ]);
+
+    const callKey = "{{ component('Alert', { message: 'hi', to§ne: 'info' }) }}";
+    expect(componentReferenceAt(callKey.replace('§', ''), callKey.indexOf('§'))).toMatchObject({
+      name: 'Alert',
+      kind: 'prop',
+      prop: 'tone',
+      hasValue: true,
+      usedProps: ['message'],
+      syntax: 'twig',
+    });
+
+    const callEmpty = "{{ component('Alert', { message: 'hi', § }) }}";
+    expect(componentReferenceAt(callEmpty.replace('§', ''), callEmpty.indexOf('§'))).toMatchObject({
+      name: 'Alert',
+      kind: 'prop',
+      prop: '',
+      hasValue: false,
+      usedProps: ['message'],
+      syntax: 'twig',
+    });
+
+    const tagKey = "{% component 'Alert' with { to§ne: 'info' } %}{% endcomponent %}";
+    expect(componentReferenceAt(tagKey.replace('§', ''), tagKey.indexOf('§'))).toMatchObject({
+      name: 'Alert',
+      kind: 'prop',
+      prop: 'tone',
+      hasValue: true,
+      syntax: 'twig',
+    });
+
+    // Value position after `:` is not a prop name cursor.
+    const valPos = "{{ component('Alert', { tone: 'in§fo' }) }}";
+    expect(componentReferenceAt(valPos.replace('§', ''), valPos.indexOf('§'))).toBeUndefined();
+  });
+
+  it('keeps component slot stacks aligned across dynamic {% component %}, nested {% embed %}, and {% component ... only %}', () => {
+    const src = `
+      {% component 'Card' only %}
+        {% component dynamicName %}
+          {% block inner_dynamic %}skip{% endblock %}
+        {% endcomponent %}
+        {% block footer %}keep{% endblock %}
+      {% endcomponent %}
+      {% embed 'layout.twig' %}
+        {% component 'Alert' %}
+          {% block content %}nested inside embed{% endblock %}
+        {% endcomponent %}
+      {% endembed %}
+    `;
+    const { usages, slots } = scanComponentDetails(src);
+    expect(usages.map((u) => u.name)).toEqual(['Card', 'Alert']);
+    expect(slots.map((s) => `${s.component}:${s.name}`)).toEqual(['Card:footer', 'Alert:content']);
+    const onlyAt = "{% component 'Ca§rd' only %}{% endcomponent %}";
+    expect(componentReferenceAt(onlyAt.replace('§', ''), onlyAt.indexOf('§'))).toMatchObject({ kind: 'name', name: 'Card' });
   });
 });

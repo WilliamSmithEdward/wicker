@@ -13,6 +13,8 @@ export interface TwigBlock {
   readonly depth: number;
   /** The template an enclosing `{% embed %}` names, when the block sits inside one; empty when that name is not literal. */
   readonly embed?: string;
+  /** The component an enclosing `{% component %}` names, when the block overrides a component slot; empty when dynamic. */
+  readonly component?: string;
 }
 
 /** An `{% embed %}` and the template it takes its blocks from. */
@@ -20,6 +22,14 @@ export interface TwigEmbed {
   /** Empty when the template is named at runtime. */
   readonly template: string;
   /** From the opening tag to the end of `endembed`, or of the source when it is still open. */
+  readonly range: OffsetRange;
+}
+
+/** A `{% component 'Name' %} ... {% endcomponent %}` tag span. */
+export interface TwigComponentTag {
+  /** Empty when the component is named at runtime. */
+  readonly component: string;
+  /** From the opening tag to the end of `endcomponent`, or of the source when still open. */
   readonly range: OffsetRange;
 }
 
@@ -33,6 +43,7 @@ export interface TwigUseClause {
 interface Structure {
   readonly blocks: readonly TwigBlock[];
   readonly embeds: readonly TwigEmbed[];
+  readonly componentTags: readonly TwigComponentTag[];
   readonly blockCalls: readonly string[];
   readonly dynamicBlockCall: boolean;
   readonly selfFormTheme: boolean;
@@ -40,8 +51,9 @@ interface Structure {
   readonly hasDynamicUse: boolean;
 }
 type Frame =
-  | { readonly kind: 'block'; readonly name: string; readonly nameRange: OffsetRange; readonly start: number; readonly depth: number; readonly embed?: string }
-  | { readonly kind: 'embed'; readonly template: string; readonly start: number };
+  | { readonly kind: 'block'; readonly name: string; readonly nameRange: OffsetRange; readonly start: number; readonly depth: number; readonly embed?: string; readonly component?: string }
+  | { readonly kind: 'embed'; readonly template: string; readonly start: number }
+  | { readonly kind: 'component'; readonly component: string; readonly start: number };
 
 const structure = rememberLast(parse);
 
@@ -49,14 +61,14 @@ const structure = rememberLast(parse);
  * The blocks a template declares, in source order.
  *
  * Nesting is kept, because a child may override a nested block as well as
- * the one around it, and a block inside `{% embed %}` belongs to the embedded
- * template's chain rather than this one's. An unclosed block runs to the end
- * of the source, since a template is unclosed for most of the time it is
- * being typed. `{% verbatim %}` is skipped: what it holds is text.
+ * the one around it, and a block inside `{% embed %}` or `{% component %}`
+ * belongs to the target template/component chain rather than this one's.
  */
 export function twigBlocks(source: string): readonly TwigBlock[] { return structure(source).blocks; }
 
 export function twigEmbeds(source: string): readonly TwigEmbed[] { return structure(source).embeds; }
+
+export function twigComponentTags(source: string): readonly TwigComponentTag[] { return structure(source).componentTags; }
 
 /**
  * Block names queried or rendered via `block('name')` or `block('name', _self)`.
@@ -83,6 +95,7 @@ export function twigUseClauses(source: string): { readonly uses: readonly TwigUs
 function parse(source: string): Structure {
   const blocks: TwigBlock[] = [];
   const embeds: TwigEmbed[] = [];
+  const componentTags: TwigComponentTag[] = [];
   const blockCallSet = new Set<string>();
   const uses: TwigUseClause[] = [];
   let dynamicBlockCall = false;
@@ -141,11 +154,20 @@ function parse(source: string): Structure {
       const name = tokens[1];
       if (name?.kind !== 'name') { continue; }
       let embed: string | undefined;
+      let component: string | undefined;
       let depth = 0;
       for (const frame of frames) {
-        if (frame.kind === 'embed') { embed = frame.template; } else { depth += 1; }
+        if (frame.kind === 'embed') { embed = frame.template; component = undefined; }
+        else if (frame.kind === 'component') { component = frame.component; embed = undefined; }
+        else { depth += 1; }
       }
-      const block = { name: name.value, nameRange: { start: name.start, end: name.end }, depth, ...(embed === undefined ? {} : { embed }) };
+      const block = {
+        name: name.value,
+        nameRange: { start: name.start, end: name.end },
+        depth,
+        ...(embed === undefined ? {} : { embed }),
+        ...(component === undefined ? {} : { component }),
+      };
       // The inline form carries its content in the tag and has no endblock.
       if (tokens.length > 2) { blocks.push({ ...block, range: { start: region.start, end: region.end } }); }
       else { frames.push({ kind: 'block', ...block, start: region.start }); }
@@ -162,15 +184,28 @@ function parse(source: string): Structure {
       if (index === -1) { continue; }
       const [frame] = frames.splice(index, 1) as [Extract<Frame, { kind: 'embed' }>];
       embeds.push({ template: frame.template, range: { start: frame.start, end: region.end } });
+    } else if (tag.value === 'component') {
+      const name = tokens[1];
+      const literal = name?.kind === 'string' && name.value.length >= 2 && name.value[0] === name.value[name.value.length - 1]
+        && !name.value.includes('#{')
+        ? name.value.slice(1, -1) : '';
+      frames.push({ kind: 'component', component: literal, start: region.start });
+    } else if (tag.value === 'endcomponent') {
+      const index = lastIndex(frames, 'component');
+      if (index === -1) { continue; }
+      const [frame] = frames.splice(index, 1) as [Extract<Frame, { kind: 'component' }>];
+      componentTags.push({ component: frame.component, range: { start: frame.start, end: region.end } });
     }
   }
   for (const frame of frames) {
     if (frame.kind === 'block') { blocks.push(closed(frame, source.length)); }
-    else { embeds.push({ template: frame.template, range: { start: frame.start, end: source.length } }); }
+    else if (frame.kind === 'embed') { embeds.push({ template: frame.template, range: { start: frame.start, end: source.length } }); }
+    else { componentTags.push({ component: frame.component, range: { start: frame.start, end: source.length } }); }
   }
   blocks.sort((left, right) => left.range.start - right.range.start);
   embeds.sort((left, right) => left.range.start - right.range.start);
-  return { blocks, embeds, blockCalls: [...blockCallSet], dynamicBlockCall, selfFormTheme, uses, hasDynamicUse };
+  componentTags.sort((left, right) => left.range.start - right.range.start);
+  return { blocks, embeds, componentTags, blockCalls: [...blockCallSet], dynamicBlockCall, selfFormTheme, uses, hasDynamicUse };
 }
 
 /** Collects literal `block('name')` calls and returns true if any dynamic `block(expr)` call appeared. */
@@ -257,8 +292,15 @@ function collectBlockCalls(tokens: readonly { kind: string; value: string }[], i
 }
 
 function closed(frame: Extract<Frame, { kind: 'block' }>, end: number): TwigBlock {
-  const { name, nameRange, depth, embed, start } = frame;
-  return { name, nameRange, depth, range: { start, end }, ...(embed === undefined ? {} : { embed }) };
+  const { name, nameRange, depth, embed, component, start } = frame;
+  return {
+    name,
+    nameRange,
+    depth,
+    range: { start, end },
+    ...(embed === undefined ? {} : { embed }),
+    ...(component === undefined ? {} : { component }),
+  };
 }
 
 function lastIndex(frames: readonly Frame[], kind: Frame['kind']): number {

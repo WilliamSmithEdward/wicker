@@ -25,7 +25,7 @@ import { WickerInlayHintsProvider } from './inlayHints.js';
 import { LiveComponentProvider } from './liveComponents.js';
 import { ConsoleMemory } from './consoleMemory.js';
 import { describeTimings } from './consoleTimings.js';
-import { RenderedByProvider } from './renderedBy.js';
+import { ComponentClassCodeLensProvider, RenderedByProvider } from './renderedBy.js';
 import {
   SEMANTIC_TOKENS_LEGEND,
   TemplateNameDecorator,
@@ -132,7 +132,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   };
 
   const explainProviders = registerProviders(context, sessions, renderedBy, stimulusCodeLens, inlayHints, semanticTokens);
-  registerCommands(context, sessions, output, state, refreshAllDiagnostics, explainProviders);
+  registerCommands(context, sessions, renderedBy, output, state, refreshAllDiagnostics, explainProviders);
   registerEventListeners(context, sessions, output, diagnostics, semanticTokens, templateNames, state, refreshDiagnostics, refreshAllDiagnostics, repaint);
 
   // The first index is built only now, with everything above registered:
@@ -221,6 +221,7 @@ function registerProviders(
     vscode.languages.registerHoverProvider(FRONTEND_AND_PHP, frontend),
     vscode.languages.registerReferenceProvider(FRONTEND_AND_PHP, frontend),
     vscode.languages.registerCodeLensProvider(TWIG_SELECTOR, renderedBy),
+    vscode.languages.registerCodeLensProvider({ language: 'php' }, new ComponentClassCodeLensProvider(renderedBy)),
     vscode.languages.registerCodeLensProvider(SCRIPT_SELECTOR, stimulusCodeLens),
     vscode.languages.registerInlayHintsProvider(SELECTOR, inlayHints),
     vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, twigVariables),
@@ -229,8 +230,9 @@ function registerProviders(
     vscode.languages.registerHoverProvider(TWIG_SELECTOR, twigCallables),
     vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, twigComponents, ':', ' ', "'", '"'),
     vscode.languages.registerDefinitionProvider(TWIG_SELECTOR, twigComponents),
-    vscode.languages.registerHoverProvider(TWIG_SELECTOR, twigComponents),
-    vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, twigBlocks),
+    vscode.languages.registerHoverProvider(SELECTOR, twigComponents),
+    vscode.languages.registerReferenceProvider(SELECTOR, twigComponents),
+    vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, twigBlocks, '"', "'"),
     vscode.languages.registerDefinitionProvider(TWIG_SELECTOR, twigBlocks),
     vscode.languages.registerHoverProvider(TWIG_SELECTOR, twigBlocks),
     vscode.languages.registerReferenceProvider(TWIG_SELECTOR, twigBlocks),
@@ -280,7 +282,7 @@ function registerProviders(
       { selector: FRONTEND_AND_PHP, provider: frontend },
       { selector: TWIG_SELECTOR, provider: twigVariables },
       { selector: TWIG_SELECTOR, provider: twigCallables },
-      { selector: TWIG_SELECTOR, provider: twigComponents },
+      { selector: SELECTOR, provider: twigComponents },
       { selector: TWIG_SELECTOR, provider: twigBlocks },
       { selector: TWIG_SELECTOR, provider: liveComponents },
     ],
@@ -297,6 +299,7 @@ function registerProviders(
 function registerCommands(
   context: vscode.ExtensionContext,
   sessions: SessionManager,
+  renderedBy: RenderedByProvider,
   output: vscode.OutputChannel,
   state: { readonly disposed: boolean },
   refreshAllDiagnostics: () => void,
@@ -314,6 +317,7 @@ function registerCommands(
         refreshAllDiagnostics();
       }
     }),
+    vscode.commands.registerCommand('wicker.findUsages', () => renderedBy.findUsagesOfActiveEditor()),
     vscode.commands.registerCommand('wicker.goToRoute', () => goToRoute(sessions)),
     vscode.commands.registerCommand('wicker.goToTemplate', () => goToTemplate(sessions)),
     vscode.commands.registerCommand('wicker.goToStimulusController', () => goToStimulusController(sessions)),

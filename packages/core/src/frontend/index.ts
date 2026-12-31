@@ -1,5 +1,6 @@
 import { scanTemplateReferences, type OffsetRange, type TemplateReference } from '../php/templateReferences.js';
 import { phpTypeDeclarations, type PhpTypeDeclaration } from '../php/dependencies.js';
+import { scanComponentDetails, type ComponentPropUsage, type ComponentSlotUsage, type ComponentUsage } from '../twig/componentReferences.js';
 import { scanTwigTemplateReferences, type TwigTemplateReference } from '../twig/twigReferences.js';
 import { contentFingerprint } from '../util/fingerprint.js';
 import { normalizeProjectPath } from '../util/paths.js';
@@ -21,6 +22,8 @@ export interface FrontendFile {
   readonly types: readonly PhpTypeDeclaration[];
   readonly renderReferences: readonly TemplateReference[];
   readonly templateReferences: readonly TwigTemplateReference[];
+  readonly componentUsages: readonly ComponentUsage[];
+  readonly componentSlots: readonly ComponentSlotUsage[];
   /** `fetch(this.xValue)` sites, parsed once here rather than per query. */
   readonly fetchValues: readonly { name: string; range: OffsetRange }[];
   readonly stimulus?: StimulusSource;
@@ -32,7 +35,27 @@ export interface IncomingReference {
   readonly projectPath: string;
   readonly kind: TwigTemplateReference['kind'];
 }
+/** An exact call site naming a template (`extends`, `include`, `embed`, etc.). */
+export interface IncomingUse {
+  readonly projectPath: string;
+  readonly kind: TwigTemplateReference['kind'];
+  readonly range: OffsetRange;
+}
+/** An opening component invocation (`<twig:Name>`, `component('Name')`, `{% component 'Name' %}`). */
+export interface ComponentUse {
+  readonly projectPath: string;
+  readonly range: OffsetRange;
+  readonly props: readonly ComponentPropUsage[];
+}
+/** A slot override (`<twig:block name="...">` or `{% component %} {% block %}`) targeting a component. */
+export interface ComponentSlotUse {
+  readonly projectPath: string;
+  readonly component: string;
+  readonly name: string;
+  readonly range: OffsetRange;
+}
 type IncomingMap = ReadonlyMap<string, readonly IncomingReference[]>;
+type IncomingUsesMap = ReadonlyMap<string, readonly IncomingUse[]>;
 
 /** Route lookups that depend only on the route list. */
 interface RouteLookups {
@@ -82,7 +105,12 @@ export class FrontendIndex {
   private routeMemo?: RouteLookups;
   private graphMemo?: GraphLookups;
   private actionMemo?: { revision: number; byMethod: ReadonlyMap<string, readonly FileAction[]> };
-  private incomingMemo?: { revision: number; byExtends: IncomingMap; byInclude: IncomingMap };
+  private incomingMemo?: { revision: number; byExtends: IncomingMap; byInclude: IncomingMap; usesByName: IncomingUsesMap };
+  private componentMemo?: {
+    revision: number;
+    usesByComponent: ReadonlyMap<string, readonly ComponentUse[]>;
+    slotsByComponent: ReadonlyMap<string, readonly ComponentSlotUse[]>;
+  };
   private typeMemo?: { revision: number; byName: ReadonlyMap<string, readonly string[]> };
 
   /** Returns true when the indexed content changed; unchanged text is a no-op. */
@@ -127,6 +155,7 @@ export class FrontendIndex {
     const actions = retainSource ? rawActions : rawActions.map(detachEndpointAction);
     const types = retainSource ? rawTypes : rawTypes.map(detachTypeDeclaration);
     const hadFrontend = existing !== undefined && hasFrontendData(existing.scan);
+    const componentDetails = isTwig ? scanComponentDetails(source) : { usages: [], slots: [] };
     this.files.set(path, {
       projectPath: path,
       source: retainedSource,
@@ -137,6 +166,8 @@ export class FrontendIndex {
       types,
       renderReferences,
       templateReferences: isTwig ? scanTwigTemplateReferences(source) : [],
+      componentUsages: componentDetails.usages,
+      componentSlots: componentDetails.slots,
       fetchValues: fetchValueReferences(source, scan.scripts),
       ...(isScript ? { stimulus: stimulusSource(source) } : {}),
     });
@@ -257,6 +288,22 @@ export class FrontendIndex {
     return this.incoming().byInclude.get(templateName) ?? [];
   }
 
+  /** Every exact incoming Twig reference site (`extends`, `include`, `embed`, etc.) naming `templateName`. */
+  incomingUses(templateName: string): readonly IncomingUse[] {
+    return this.incoming().usesByName.get(templateName) ?? [];
+  }
+
+  /** Every opening `<twig:Name>`, `component('Name')`, or `{% component 'Name' %}` usage across indexed Twig files. */
+  componentUsedBy(componentName: string): readonly ComponentUse[] {
+    return this.componentGraph().usesByComponent.get(componentName) ?? [];
+  }
+
+  /** Every `<twig:block name="...">` or `{% component %} {% block %}` slot override targeting `componentName`. */
+  componentSlotsFor(componentName: string, blockName?: string): readonly ComponentSlotUse[] {
+    const all = this.componentGraph().slotsByComponent.get(componentName) ?? [];
+    return blockName === undefined ? all : all.filter((slot) => slot.name === blockName);
+  }
+
   /**
    * The files declaring a class, by its fully qualified name.
    *
@@ -284,11 +331,12 @@ export class FrontendIndex {
     return this.typeMemo.byName.get(className.toLowerCase()) ?? [];
   }
 
-  /** Both directions in one walk, since either question reads every file. */
-  private incoming(): { byExtends: IncomingMap; byInclude: IncomingMap } {
+  /** Both directions and exact ranges in one walk, since every question reads every Twig file. */
+  private incoming(): { byExtends: IncomingMap; byInclude: IncomingMap; usesByName: IncomingUsesMap } {
     if (this.incomingMemo?.revision !== this.twigRevision) {
       const byExtends = new Map<string, IncomingReference[]>();
       const byInclude = new Map<string, IncomingReference[]>();
+      const usesByName = new Map<string, IncomingUse[]>();
       for (const file of this.files.values()) {
         for (const reference of file.templateReferences) {
           if (reference.isCandidateList) { continue; }
@@ -299,6 +347,10 @@ export class FrontendIndex {
           } else if (!found.some((entry) => entry.projectPath === file.projectPath && entry.kind === reference.kind)) {
             found.push({ projectPath: file.projectPath, kind: reference.kind });
           }
+          const uses = usesByName.get(reference.templateName);
+          const useEntry: IncomingUse = { projectPath: file.projectPath, kind: reference.kind, range: reference.nameRange };
+          if (uses === undefined) { usesByName.set(reference.templateName, [useEntry]); }
+          else { uses.push(useEntry); }
         }
       }
       for (const map of [byExtends, byInclude]) {
@@ -307,9 +359,55 @@ export class FrontendIndex {
             left.kind.localeCompare(right.kind));
         }
       }
-      this.incomingMemo = { revision: this.twigRevision, byExtends, byInclude };
+      for (const entries of usesByName.values()) {
+        entries.sort((left, right) => left.projectPath.localeCompare(right.projectPath) ||
+          left.range.start - right.range.start);
+      }
+      this.incomingMemo = { revision: this.twigRevision, byExtends, byInclude, usesByName };
     }
     return this.incomingMemo;
+  }
+
+  private componentGraph(): {
+    usesByComponent: ReadonlyMap<string, readonly ComponentUse[]>;
+    slotsByComponent: ReadonlyMap<string, readonly ComponentSlotUse[]>;
+  } {
+    if (this.componentMemo?.revision !== this.twigRevision) {
+      const usesByComponent = new Map<string, ComponentUse[]>();
+      const slotsByComponent = new Map<string, ComponentSlotUse[]>();
+      for (const file of this.files.values()) {
+        for (const usage of file.componentUsages) {
+          if (usage.closing) { continue; }
+          const entry: ComponentUse = {
+            projectPath: file.projectPath,
+            range: usage.range,
+            props: usage.props ?? [],
+          };
+          const list = usesByComponent.get(usage.name);
+          if (list === undefined) { usesByComponent.set(usage.name, [entry]); }
+          else { list.push(entry); }
+        }
+        for (const slot of file.componentSlots) {
+          const entry: ComponentSlotUse = {
+            projectPath: file.projectPath,
+            component: slot.component,
+            name: slot.name,
+            range: slot.range,
+          };
+          const list = slotsByComponent.get(slot.component);
+          if (list === undefined) { slotsByComponent.set(slot.component, [entry]); }
+          else { list.push(entry); }
+        }
+      }
+      for (const list of usesByComponent.values()) {
+        list.sort((a, b) => a.projectPath.localeCompare(b.projectPath) || a.range.start - b.range.start);
+      }
+      for (const list of slotsByComponent.values()) {
+        list.sort((a, b) => a.projectPath.localeCompare(b.projectPath) || a.range.start - b.range.start);
+      }
+      this.componentMemo = { revision: this.twigRevision, usesByComponent, slotsByComponent };
+    }
+    return this.componentMemo;
   }
 
   /**

@@ -17,6 +17,10 @@ export interface ComponentProp {
   readonly name: string;
   readonly range: OffsetRange;
   readonly kind: 'property' | 'setter' | 'mount' | 'props';
+  /** True when declared in `{% props %}` without a default value (required at runtime). */
+  readonly required?: boolean;
+  /** Compact preview of the declared default expression when present. */
+  readonly defaultValue?: string;
 }
 
 const COMPONENT_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*(?::[a-zA-Z_][a-zA-Z0-9_]*)*$/;
@@ -63,7 +67,23 @@ export function anonymousComponentProps(source: string): readonly ComponentProp[
       const first = entry[0];
       if (first?.kind === 'name' && isTwigVariableName(first.value) &&
         (entry.length === 1 || entry[1]?.value === '=')) {
-        props.push({ name: first.value, range: first, kind: 'props' });
+        if (entry.length === 1) {
+          props.push({ name: first.value, range: first, kind: 'props', required: true });
+        } else {
+          const defaultStart = entry[2]?.start;
+          const defaultEnd = entry[entry.length - 1]?.end;
+          const rawDefault = defaultStart !== undefined && defaultEnd !== undefined
+            ? source.slice(defaultStart, defaultEnd).replace(/\s+/g, ' ').trim() : '';
+          const defaultValue = rawDefault.length === 0 ? undefined
+            : rawDefault.length <= 40 ? rawDefault : `${rawDefault.slice(0, 39)}…`;
+          props.push({
+            name: first.value,
+            range: first,
+            kind: 'props',
+            required: false,
+            ...(defaultValue === undefined ? {} : { defaultValue }),
+          });
+        }
       }
     }
   }

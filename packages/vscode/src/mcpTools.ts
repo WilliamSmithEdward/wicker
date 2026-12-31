@@ -48,6 +48,7 @@ import { basename, inIgnoredDirectory } from './paths.js';
 import { LineIndex } from './ranges.js';
 import { templateControllers, templateScripts } from './relatedScripts.js';
 import { templateStyles } from './relatedStyles.js';
+import { componentsForTemplate, componentUsagesOf, observedCallerContextKeys } from './templateUsages.js';
 import { isEnabled, type ProjectSession, type SessionManager } from './session.js';
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
@@ -176,6 +177,16 @@ export function createWickerMcpConfig(
         name: v.name,
         origins: v.origins.map((o) => ({ kind: o.kind, label: o.label, projectPath: o.projectPath })),
       }));
+      const registeredComponents = componentsForTemplate(sessions, session, resolved.projectPath).map((component) => {
+        const uses = componentUsagesOf(sessions, session, component.name);
+        return {
+          name: component.name,
+          live: component.live,
+          usageCount: uses.length,
+          usedIn: [...new Set(uses.map((u) => u.projectPath))].slice(0, 20),
+        };
+      });
+      const callerContextKeys = observedCallerContextKeys(sessions, session, resolved.projectPath);
       return {
         project: basename(session.project.root),
         name: resolved.name,
@@ -185,6 +196,8 @@ export function createWickerMcpConfig(
         references,
         extendedBy,
         includedBy: [...includedByMap.values()],
+        ...(registeredComponents.length > 0 ? { registeredComponents } : {}),
+        ...(callerContextKeys.length > 0 ? { callerContextKeys } : {}),
         blocks,
         components,
         contextVariables: variables,
@@ -383,13 +396,19 @@ export function createWickerMcpConfig(
         const tpl = session.lookup(component.template);
         const ownedTemplate = tpl && sessions.owns(session, tpl.projectPath) ? tpl : undefined;
         let props: string[] = [];
+        let requiredProps: string[] | undefined;
         let classPath: string | undefined;
         let liveActions: string[] | undefined;
         let liveWritableProps: string[] | undefined;
 
         if (!component.className && ownedTemplate) {
           const tplText = await readSourceText(session, ownedTemplate.projectPath);
-          if (tplText !== undefined) { props = anonymousComponentProps(tplText).map((p) => p.name); }
+          if (tplText !== undefined) {
+            const parsedProps = anonymousComponentProps(tplText);
+            props = parsedProps.map((p) => p.name);
+            const req = parsedProps.filter((p) => p.required).map((p) => p.name);
+            if (req.length > 0) { requiredProps = req; }
+          }
         } else if (component.className && session.components.manifest) {
           for (const candidate of classToProjectPaths(session.components.manifest, component.className)) {
             if (!sessions.owns(session, candidate)) { continue; }
@@ -411,6 +430,8 @@ export function createWickerMcpConfig(
           }
         }
 
+        const uses = componentUsagesOf(sessions, session, component.name);
+        const usedInTemplates = [...new Set(uses.map((u) => u.projectPath))];
         results.push({
           project: basename(session.project.root),
           name: component.name,
@@ -420,6 +441,9 @@ export function createWickerMcpConfig(
           className: component.className,
           classPath,
           props,
+          ...(requiredProps === undefined ? {} : { requiredProps }),
+          usageCount: uses.length,
+          usedInTemplates: usedInTemplates.slice(0, 20),
           ...(liveActions === undefined ? {} : { liveActions }),
           ...(liveWritableProps === undefined ? {} : { liveWritableProps }),
         });
@@ -1055,20 +1079,16 @@ export function createWickerMcpConfig(
               }
             }
           } else if (kind === 'component') {
-            for (const file of fIndex.all()) {
+            for (const usage of fIndex.componentUsedBy(name)) {
               if (truncated) { break; }
-              if (!file.projectPath.endsWith('.twig') || !sessions.owns(session, file.projectPath)) { continue; }
-              const usages = scanComponentReferences(file.source).filter((u) => !u.closing && u.name === name);
-              if (usages.length === 0) { continue; }
-              const li = await lineIndexFor(file.projectPath);
-              for (const usage of usages) {
-                if (!pushRef({
-                  project,
-                  role: 'component-usage',
-                  projectPath: file.projectPath,
-                  ...(li === undefined ? {} : { line: li.positionAt(usage.range.start).line + 1 }),
-                })) { break; }
-              }
+              if (!sessions.owns(session, usage.projectPath)) { continue; }
+              const li = await lineIndexFor(usage.projectPath);
+              if (!pushRef({
+                project,
+                role: 'component-usage',
+                projectPath: usage.projectPath,
+                ...(li === undefined ? {} : { line: li.positionAt(usage.range.start).line + 1 }),
+              })) { break; }
             }
           } else if (kind === 'stimulus') {
             const controllers = stimulusControllers(sessions, session);

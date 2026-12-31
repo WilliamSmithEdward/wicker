@@ -24,7 +24,8 @@ const uri = fixture;
 const eventually = (check: () => Promise<boolean>): Promise<void> =>
   until(check, 'Component surfaces should update');
 const items = async (document: vscode.TextDocument, position: vscode.Position): Promise<vscode.CompletionItem[]> =>
-  (await completionItems(document, position)).filter((item) => ['Wicker · Twig component', 'Wicker · Component prop'].includes(item.detail ?? ''));
+  (await completionItems(document, position)).filter((item) =>
+    item.detail === 'Wicker · Twig component' || (item.detail?.startsWith('Wicker · Component prop') ?? false));
 
 suite('Twig Components', () => {
   let page: vscode.TextDocument;
@@ -226,6 +227,166 @@ suite('Twig Components', () => {
     } finally {
       await replace(nested, original);
       await vscode.window.showTextDocument(nested);
+      await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+    }
+  });
+
+  test('component and partial anchors provide CodeLens, Peek usages, prop/slot references, caller contract tooltips, and sidebar Used by', async () => {
+    const alertTpl = await vscode.workspace.openTextDocument(uri('templates/components/Alert.html.twig'));
+    const originalAlert = alertTpl.getText();
+    const rowTpl = await vscode.workspace.openTextDocument(uri('templates/task/_row.html.twig'));
+    try {
+      await replace(alertTpl, '<div {{ attributes }}>{% block content %}{{ message }}{% endblock %}</div>');
+      await replace(badge, "{% props label, size = 'small' %}<span>{{ label }}</span>");
+      await replace(page, [
+        "{% extends 'base.html.twig' %}",
+        "{% include 'task/_row.html.twig' with { title: 'Demo', compact: true } %}",
+        '<twig:Alert tone="warning" message="Watch out"><twig:block name="content">Custom</twig:block></twig:Alert>',
+        '<twig:Badge label="New" size="large" />',
+      ].join('\n'));
+
+      // 1. Component template & PHP class CodeLens anchors
+      const tplLenses = await vscode.commands.executeCommand<vscode.CodeLens[]>('vscode.executeCodeLensProvider', alertTpl.uri);
+      const tplTitles = (tplLenses ?? []).map((l) => l.command?.title ?? '');
+      assert.ok(tplTitles.includes('<twig:Alert> · Used in 1 template'), `got ${JSON.stringify(tplTitles)}`);
+      assert.ok(tplTitles.includes('Class: Alert'), `got ${JSON.stringify(tplTitles)}`);
+
+      const phpLenses = await vscode.commands.executeCommand<vscode.CodeLens[]>('vscode.executeCodeLensProvider', php.uri);
+      const phpTitles = (phpLenses ?? []).map((l) => l.command?.title ?? '');
+      assert.ok(phpTitles.includes('Template: components/Alert.html.twig'), `got ${JSON.stringify(phpTitles)}`);
+      assert.ok(phpTitles.includes('<twig:Alert> · Used in 1 template'), `got ${JSON.stringify(phpTitles)}`);
+
+      // 2. Partial CodeLens anchor + implicit caller contract tooltip
+      const rowLenses = await vscode.commands.executeCommand<vscode.CodeLens[]>('vscode.executeCodeLensProvider', rowTpl.uri);
+      const incLens = (rowLenses ?? []).find((l) => (l.command?.title ?? '').startsWith('Included in '));
+      assert.ok(incLens, `expected partial lens, got ${JSON.stringify((rowLenses ?? []).map((l) => l.command?.title))}`);
+      assert.match(incLens.command?.tooltip ?? '', /Callers pass:.*title/);
+      assert.match(incLens.command?.tooltip ?? '', /compact/);
+
+      // 3. Anywhere-in-file Find Usages command
+      await vscode.window.showTextDocument(alertTpl);
+      const foundUsages = await vscode.commands.executeCommand<vscode.Location[]>('wicker.findUsages');
+      assert.ok(foundUsages && foundUsages.some((loc) => loc.uri.fsPath.endsWith('index.html.twig')));
+
+      // 4. Per-prop references & declared-prop hover (both PHP class and anonymous {% props %})
+      const toneOffset = php.getText().indexOf('tone');
+      const phpPropRefs = await vscode.commands.executeCommand<vscode.Location[]>(
+        'vscode.executeReferenceProvider', php.uri, php.positionAt(toneOffset + 1),
+      );
+      assert.ok(
+        phpPropRefs?.some((loc) => loc.uri.fsPath.endsWith('index.html.twig') && page.getText(loc.range) === 'tone'),
+        'PHP component prop Find References should include Twig <twig:Alert tone="..."> call site',
+      );
+
+      const sizeOffset = badge.getText().indexOf('size');
+      const anonPropRefs = await vscode.commands.executeCommand<vscode.Location[]>(
+        'vscode.executeReferenceProvider', badge.uri, badge.positionAt(sizeOffset + 1),
+      );
+      assert.ok(
+        anonPropRefs?.some((loc) => loc.uri.fsPath.endsWith('index.html.twig') && page.getText(loc.range) === 'size'),
+        'Anonymous {% props %} Find References should include Twig <twig:Badge size="..."> call site',
+      );
+      const propHovers = await vscode.commands.executeCommand<vscode.Hover[]>(
+        'vscode.executeHoverProvider', badge.uri, badge.positionAt(sizeOffset + 1),
+      );
+      const propHoverText = propHovers?.flatMap((h) => h.contents.map((c) => typeof c === 'string' ? c : c.value)).join('\n') ?? '';
+      assert.match(propHoverText, /Passed in 1 usage/);
+      assert.match(propHoverText, /large/);
+
+      // 5. Component slot (<twig:block name="...">) completion, definition, hover, and block references
+      const slotOffset = page.getText().indexOf('name="content"') + 'name="'.length + 2;
+      const slotDefs = await definitions(page.positionAt(slotOffset));
+      assert.ok(slotDefs.some((d) => d.targetUri.fsPath.endsWith('Alert.html.twig') && alertTpl.getText(d.targetSelectionRange) === 'content'));
+
+      const slotCompletions = await completionItems(page, page.positionAt(slotOffset));
+      assert.ok(slotCompletions.some((item) => item.label === 'content' && item.detail === 'Wicker · <twig:Alert> block'));
+
+      const blockDefOffset = alertTpl.getText().indexOf('block content') + 'block '.length + 2;
+      const blockRefs = await vscode.commands.executeCommand<vscode.Location[]>(
+        'vscode.executeReferenceProvider', alertTpl.uri, alertTpl.positionAt(blockDefOffset),
+      );
+      assert.ok(
+        blockRefs?.some((loc) => loc.uri.fsPath.endsWith('index.html.twig') && page.getText(loc.range) === 'content'),
+        'Find References on {% block content %} in Alert.html.twig should include <twig:block name="content">',
+      );
+
+      // 5b. DocumentHighlight links {% props %} declaration to {{ label }} reads and <twig:Alert> to <twig:block>
+      const labelDeclPos = badge.positionAt(badge.getText().indexOf('label') + 1);
+      const propHighlights = await vscode.commands.executeCommand<vscode.DocumentHighlight[]>(
+        'vscode.executeDocumentHighlights', badge.uri, labelDeclPos,
+      );
+      assert.equal(propHighlights?.length, 2, 'should highlight both {% props label %} and {{ label }}');
+
+      const alertTagPos = page.positionAt(page.getText().indexOf('twig:Alert') + 6);
+      const compHighlights = await vscode.commands.executeCommand<vscode.DocumentHighlight[]>(
+        'vscode.executeDocumentHighlights', page.uri, alertTagPos,
+      );
+      assert.ok((compHighlights?.length ?? 0) >= 3, 'should highlight <twig:Alert>, </twig:Alert>, and <twig:block name="content">');
+
+      // 5c. Required vs default metadata on {% props %} completion and Twig component() prop IntelliSense
+      const badgeCompItems = await items(page, await at('<twig:Badge §/>'));
+      const labelItem = badgeCompItems.find((i) => i.label === 'label');
+      const sizeItem = badgeCompItems.find((i) => i.label === 'size');
+      assert.equal(labelItem?.detail, 'Wicker · Component prop (required)');
+      assert.equal(sizeItem?.detail, 'Wicker · Component prop');
+      assert.ok((labelItem?.sortText ?? '') < (sizeItem?.sortText ?? ''), 'required props should sort ahead of defaulted ones');
+
+      const callPropPos = await at("{{ component('Alert', { message: 'hi', to§ne: 'info' }) }}");
+      const callPropDefs = await definitions(callPropPos);
+      assert.equal(callPropDefs.length, 1);
+      assert.equal(php.getText(callPropDefs[0]!.targetSelectionRange), 'tone');
+
+      // 5d. {% component 'Alert' %}{% block content %} resolves against Alert.html.twig with zero unknown-block diagnostics
+      await replace(page, [
+        "{% extends 'base.html.twig' %}",
+        "{% block body %}",
+        "  {% component 'Alert' with { tone: 'info' } %}",
+        "    {% block content %}Hello{% endblock %}",
+        "  {% endcomponent %}",
+        "{% endblock %}",
+      ].join('\n'));
+      const tagBlockOffset = page.getText().indexOf('block content') + 'block '.length + 2;
+      const tagBlockDefs = await definitions(page.positionAt(tagBlockOffset));
+      assert.ok(tagBlockDefs.some((d) => d.targetUri.fsPath.endsWith('Alert.html.twig') && alertTpl.getText(d.targetSelectionRange) === 'content'));
+      assert.equal(
+        vscode.languages.getDiagnostics(page.uri).filter((d) => d.code === 'unknown-block').length,
+        0,
+        '{% block content %} inside {% component %} must not trigger unknown-block against base.html.twig',
+      );
+
+      // Restore component usage page before checking sidebar Used by
+      await replace(page, [
+        "{% extends 'base.html.twig' %}",
+        "{% include 'task/_row.html.twig' with { title: 'Demo', compact: true } %}",
+        '<twig:Alert tone="warning" message="Watch out"><twig:block name="content">Custom</twig:block></twig:Alert>',
+      ].join('\n'));
+
+      // 6. Sidebar Components -> <twig:Alert> -> Used by and Templates -> Alert.html.twig -> Used as <twig:Alert>
+      const sessions = memorySessions();
+      await sessions.initialize();
+      const tree = new ProjectTreeProvider(sessions);
+      try {
+        const root = (await tree.getChildren()).find((node) => node.root.toString() === uri('').toString())!;
+        const section = (await tree.getChildren(root)).find((node) => node.kind === 'section' && node.section === 'components')!;
+        const rows = await tree.getChildren(section);
+        const alertNode = rows.find((node) => node.kind === 'component' && node.name === 'Alert')!;
+        const alertItem = await tree.getTreeItem(alertNode);
+        assert.equal(alertItem.description, '1 template');
+        const alertChildren = await tree.getChildren(alertNode);
+        const usedBy = alertChildren.find((node) => node.kind === 'componentUsedBy');
+        assert.ok(usedBy, 'expected Used by group under <twig:Alert>');
+        const useRows = await tree.getChildren(usedBy);
+        assert.equal(useRows.length, 1);
+        const useItem = await tree.getTreeItem(useRows[0]!);
+        assert.equal(useItem.label, 'index.html.twig');
+        assert.deepEqual(tree.getParent(useRows[0]!), usedBy);
+        assert.deepEqual(tree.getParent(usedBy), alertNode);
+      } finally {
+        tree.dispose(); sessions.dispose();
+      }
+    } finally {
+      await replace(alertTpl, originalAlert);
+      await vscode.window.showTextDocument(alertTpl);
       await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
     }
   });

@@ -1,7 +1,9 @@
 import {
   resolveOutletReference,
-  scanComponentReferences,
+  scanComponentDetails,
+  scanTwigTemplateReferences,
   stimulusHtmlName,
+  twigBlocks,
   type StimulusController,
   type StimulusSource,
 } from '@wicker/core';
@@ -246,10 +248,43 @@ async function collectFrontendTokens(
   }
 
   if (session.components.components.length > 0) {
-    const knownComponents = new Set(session.components.components.map((c) => c.name));
-    for (const usage of scanComponentReferences(source)) {
-      if (knownComponents.has(usage.name)) {
+    const byName = new Map(session.components.components.map((c) => [c.name, c]));
+    const { usages, slots } = scanComponentDetails(source);
+    for (const usage of usages) {
+      if (byName.has(usage.name)) {
         out.push({ range: rangeOf(document, usage.range), type: 'wickerComponent' });
+      }
+    }
+    if (slots.length > 0) {
+      const blocksCache = new Map<string, ReadonlySet<string>>();
+      const blocksForComponent = (componentName: string): ReadonlySet<string> => {
+        const cached = blocksCache.get(componentName);
+        if (cached !== undefined) { return cached; }
+        const names = new Set<string>();
+        const component = byName.get(componentName);
+        if (component !== undefined) {
+          const visited = new Set<string>();
+          let next: string | undefined = component.template;
+          while (next !== undefined && visited.size < 10) {
+            const tpl = session.lookup(next);
+            if (tpl === undefined || visited.has(tpl.projectPath) || !sessions.owns(session, tpl.projectPath)) { break; }
+            visited.add(tpl.projectPath);
+            const file = fIndex.get(tpl.projectPath);
+            if (file === undefined || !file.sourceRetained) { break; }
+            for (const block of twigBlocks(file.source)) {
+              if (block.embed === undefined && block.component === undefined) { names.add(block.name); }
+            }
+            const parent = scanTwigTemplateReferences(file.source).find((r) => r.kind === 'extends' && !r.isCandidateList);
+            next = parent?.templateName;
+          }
+        }
+        blocksCache.set(componentName, names);
+        return names;
+      };
+      for (const slot of slots) {
+        if (blocksForComponent(slot.component).has(slot.name)) {
+          out.push({ range: rangeOf(document, slot.range), type: 'wickerComponent' });
+        }
       }
     }
   }

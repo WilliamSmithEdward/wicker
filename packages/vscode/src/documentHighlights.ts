@@ -71,6 +71,17 @@ export class TwigDocumentHighlightProvider implements vscode.DocumentHighlightPr
           .map((s) => new vscode.DocumentHighlight(rangeOf(document, s.range), vscode.DocumentHighlightKind.Read)),
       ];
     }
+    const slotAt = compSlots.find((s) => offset >= s.range.start && offset <= s.range.end);
+    if (slotAt !== undefined) {
+      return [
+        ...compUsages
+          .filter((u) => u.name === slotAt.component)
+          .map((u) => new vscode.DocumentHighlight(rangeOf(document, u.range), vscode.DocumentHighlightKind.Read)),
+        ...compSlots
+          .filter((s) => s.component === slotAt.component && s.name === slotAt.name)
+          .map((s) => new vscode.DocumentHighlight(rangeOf(document, s.range), vscode.DocumentHighlightKind.Write)),
+      ];
+    }
 
     // 3. Declared `{% props %}` and their Twig expression/statement reads inside the same component template.
     const propHighlights = highlightDeclaredProps(document, source, offset);

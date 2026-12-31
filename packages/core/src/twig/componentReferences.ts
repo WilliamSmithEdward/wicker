@@ -217,8 +217,7 @@ export function scanComponentDetails(source: string): ComponentScanResult {
   const slots: ComponentSlotUsage[] = [];
   const regions = lexTwigRegions(source);
   const masked: string[] = [];
-  const twigComponentStack: string[] = [];
-  let embedDepth = 0;
+  const twigFrames: ({ readonly kind: 'embed' } | { readonly kind: 'component'; readonly name: string })[] = [];
   let verbatim = false;
   let functionCallStarts: Set<number> | undefined;
 
@@ -231,20 +230,29 @@ export function scanComponentDetails(source: string): ComponentScanResult {
     if (verbatim) { masked.push(' '.repeat(text.length)); continue; }
     if (tag === 'verbatim') { verbatim = true; masked.push(' '.repeat(text.length)); continue; }
 
-    if (tag === 'embed') { embedDepth++; }
-    else if (tag === 'endembed') { embedDepth = Math.max(0, embedDepth - 1); }
-    else if (tag === 'endcomponent') { twigComponentStack.pop(); }
-    else if (tag === 'block' && twigComponentStack.length > 0 && embedDepth === 0) {
+    if (tag === 'embed') {
+      twigFrames.push({ kind: 'embed' });
+    } else if (tag === 'endembed') {
+      for (let i = twigFrames.length - 1; i >= 0; i--) {
+        if (twigFrames[i]!.kind === 'embed') { twigFrames.splice(i, 1); break; }
+      }
+    } else if (tag === 'endcomponent') {
+      for (let i = twigFrames.length - 1; i >= 0; i--) {
+        if (twigFrames[i]!.kind === 'component') { twigFrames.splice(i, 1); break; }
+      }
+    } else if (tag === 'block') {
+      const top = twigFrames.at(-1);
       const blockName = tokens[1];
-      if (blockName?.kind === 'name') {
+      if (top?.kind === 'component' && top.name.length > 0 && blockName?.kind === 'name') {
         slots.push({
-          component: twigComponentStack[twigComponentStack.length - 1]!,
+          component: top.name,
           name: blockName.value,
           range: { start: blockName.start, end: blockName.end },
         });
       }
     }
 
+    let pushedComponentFrame = false;
     for (let at = 0; at < tokens.length; at++) {
       if (tokens[at]?.value !== 'component') { continue; }
       const functionCall = tokens[at + 1]?.value === '(' && !['.', '?.', '|'].includes(tokens[at - 1]?.value ?? '');
@@ -254,7 +262,7 @@ export function scanComponentDetails(source: string): ComponentScanResult {
       const token = tokens[nameAt];
       if (token?.kind !== 'string' || !['"', "'"].includes(token.value[0] ?? '')) { continue; }
       const next = tokens[nameAt + 1]?.value;
-      if (next !== undefined && !(functionCall ? [',', ')'] : ['with']).includes(next)) { continue; }
+      if (next !== undefined && !(functionCall ? [',', ')'] : ['with', 'only']).includes(next)) { continue; }
       const closed = token.value.length > 1 && token.value.endsWith(token.value[0]!);
       if (!closed) { continue; }
       if (functionCall) {
@@ -273,11 +281,10 @@ export function scanComponentDetails(source: string): ComponentScanResult {
         if (functionCall) {
           props = propsFromComponentCall(source, tokens, at + 1);
         } else {
-          twigComponentStack.push(name);
+          twigFrames.push({ kind: 'component', name });
+          pushedComponentFrame = true;
           if (tokens[nameAt + 1]?.value === 'with') {
-            let tail = tokens.slice(nameAt + 2);
-            if (tail.at(-1)?.value === 'only') { tail = tail.slice(0, -1); }
-            props = propsFromTwigMap(source, tail);
+            props = propsFromTwigMap(source, stripTrailingOnly(tokens.slice(nameAt + 2)));
           }
         }
         usages.push({
@@ -286,6 +293,10 @@ export function scanComponentDetails(source: string): ComponentScanResult {
           ...(props.length > 0 ? { props } : {}),
         });
       }
+    }
+    if (tag === 'component' && !pushedComponentFrame) {
+      // Dynamic `{% component expr %}` still owns an `{% endcomponent %}` closer.
+      twigFrames.push({ kind: 'component', name: '' });
     }
     masked.push(region.kind === 'text' ? text : ' '.repeat(text.length));
   }
@@ -548,7 +559,7 @@ export function componentReferenceAt(source: string, offset: number): ComponentR
         const token = tokens[nameAt];
         if (token?.kind !== 'string' || !['"', "'"].includes(token.value[0] ?? '')) { continue; }
         const next = tokens[nameAt + 1]?.value;
-        if (next !== undefined && !(functionCall ? [',', ')'] : ['with']).includes(next)) { continue; }
+        if (next !== undefined && !(functionCall ? [',', ')'] : ['with', 'only']).includes(next)) { continue; }
         const closed = token.value.length > 1 && token.value.endsWith(token.value[0]!);
         const range = { start: token.start + 1, end: token.end - (closed ? 1 : 0) };
         if (functionCall) {

@@ -29,8 +29,10 @@ In the editor today:
   literal includes and inheritance, updated as PHP or Twig is edited
 - Twig filter and function completion from the project's console discovery,
   with hover, official reference links for standard names and unknown-name warnings
-- Twig Component name and prop completion, hover and navigation to the registered
-  PHP class, Twig template and prop declarations
+- Twig Component name, prop and slot (`<twig:block name="...">` and `{% component %}`
+  `{% block %}`) completion, hover, navigation and Find All References across
+  registered PHP classes, anonymous `{% props %}` (with required/default metadata)
+  and Twig templates
 - Diagnostics for a template that resolves to nothing, distinguishing a missing
   file from an unregistered namespace, and staying silent on a name built at
   runtime
@@ -39,16 +41,21 @@ In the editor today:
 - Resolved links coloured distinctly in Twig templates via semantic tokens
   (`wickerTemplate`, `wickerStimulusController`, `wickerStimulusMember`,
   `wickerRoute`, `wickerComponent`, `wickerAsset`), while unresolved names keep
-  the plain string colour; placing the cursor on a Stimulus controller in Twig
-  highlights all of its linked targets, actions, values, classes and outlets in
-  the file, and resolved PHP template names use the `wicker.templateName`
-  colour without replacing PHP's own semantic colouring
+  the plain string colour; placing the cursor on a Stimulus controller, Twig
+  component, `<twig:block>` slot or `{% props %}` declaration highlights all of
+  its co-linked references in the file, and resolved PHP template names use the
+  `wicker.templateName` colour without replacing PHP's own semantic colouring
 - Twig syntax highlighting, with HTML, JavaScript and CSS embedded
-- "Rendered by" links above a Twig template, opening each PHP render call or
-  `#[Template]` attribute that resolves to it, including unsaved PHP edits, and
-  a count of the templates extending it
-- A Wicker sidebar with a leaf icon, detected projects, namespace status and
-  templates grouped by namespace
+- Top-of-file CodeLens anchors with native inline Peek References across
+  reusable Symfony files: PHP `Rendered by` links, `<twig:Name> · Used in N
+  templates` and `Class:`/`Template:` links on Twig/Live components, `Extended
+  by` on layouts, grouped `Included in` / `Used in` anchors with observed
+  `Callers pass: ...` partial-contract tooltips, and `Mounted in N templates` on
+  Stimulus controllers, plus a **Wicker: Find usages** editor-title action and
+  command callable from any line
+- A Wicker sidebar with a leaf icon, detected projects, namespace status,
+  templates grouped by namespace, and `Used by` / `Included by` / `Extended by`
+  navigation directly to exact call sites
 
 Underneath it:
 

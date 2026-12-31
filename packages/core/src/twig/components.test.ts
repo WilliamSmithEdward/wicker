@@ -226,4 +226,25 @@ describe('scanComponentReferences', () => {
     const valPos = "{{ component('Alert', { tone: 'in§fo' }) }}";
     expect(componentReferenceAt(valPos.replace('§', ''), valPos.indexOf('§'))).toBeUndefined();
   });
+
+  it('keeps component slot stacks aligned across dynamic {% component %}, nested {% embed %}, and {% component ... only %}', () => {
+    const src = `
+      {% component 'Card' only %}
+        {% component dynamicName %}
+          {% block inner_dynamic %}skip{% endblock %}
+        {% endcomponent %}
+        {% block footer %}keep{% endblock %}
+      {% endcomponent %}
+      {% embed 'layout.twig' %}
+        {% component 'Alert' %}
+          {% block content %}nested inside embed{% endblock %}
+        {% endcomponent %}
+      {% endembed %}
+    `;
+    const { usages, slots } = scanComponentDetails(src);
+    expect(usages.map((u) => u.name)).toEqual(['Card', 'Alert']);
+    expect(slots.map((s) => `${s.component}:${s.name}`)).toEqual(['Card:footer', 'Alert:content']);
+    const onlyAt = "{% component 'Ca§rd' only %}{% endcomponent %}";
+    expect(componentReferenceAt(onlyAt.replace('§', ''), onlyAt.indexOf('§'))).toMatchObject({ kind: 'name', name: 'Card' });
+  });
 });

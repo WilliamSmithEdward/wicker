@@ -13,7 +13,7 @@ import { commonPrefix, leafName, parentPath, pathLevel, pathSegments } from './p
 import { controllerScripts, templateControllers, templateScripts, type BoundController, type BoundWiring, type RelatedScript } from './relatedScripts.js';
 import { templateStyles, type RelatedStyle } from './relatedStyles.js';
 import { chainChildren, templateEntrypoints, type ChainEntry } from './loadingChain.js';
-import { componentsForTemplate, componentUsagesOf, observedCallerContextKeys } from './templateUsages.js';
+import { componentClassPathOf, componentsForTemplate, componentUsagesOf, observedCallerContextKeys } from './templateUsages.js';
 
 const SHOW_BUNDLES_KEY = 'wicker.sidebar.showBundleTemplates';
 type WarningReason = 'namespaces' | 'indexLimit' | 'console';
@@ -213,7 +213,7 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
       const uses = componentUsagesOf(this.sessions, session, component.name);
       return [
         ...(session.lookup(component.template) ? [{ kind: 'componentPart' as const, root: node.root, name: node.name, part: 'template' as const }] : []),
-        ...(componentClassPath(this.sessions, session, component) ? [{ kind: 'componentPart' as const, root: node.root, name: node.name, part: 'class' as const }] : []),
+        ...(componentClassPathOf(this.sessions, session, component) ? [{ kind: 'componentPart' as const, root: node.root, name: node.name, part: 'class' as const }] : []),
         ...(uses.length > 0 ? [{ kind: 'componentUsedBy' as const, root: node.root, name: node.name }] : []),
       ];
     }
@@ -597,7 +597,7 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
       return item;
     }
     const template = node.part === 'template' ? session.lookup(component.template) : undefined;
-    const classPath = node.part === 'class' ? componentClassPath(this.sessions, session, component) : undefined;
+    const classPath = node.part === 'class' ? componentClassPathOf(this.sessions, session, component) : undefined;
     const path = template?.projectPath ?? classPath;
     const item = new vscode.TreeItem(path === undefined ? node.part : basename(path));
     item.description = node.part === 'template' ? 'Template' : 'Class';
@@ -1632,14 +1632,6 @@ function boundControllerFor(sessions: SessionManager, session: ProjectSession,
 /** The components this project registered, by the name markup writes. */
 function componentsInProject(session: ProjectSession): readonly TwigComponent[] {
   return session.components.components.slice().sort((left, right) => left.name.localeCompare(right.name));
-}
-
-/** A component's PHP class, when it has one and this session owns it. */
-function componentClassPath(sessions: SessionManager, session: ProjectSession, component: TwigComponent): string | undefined {
-  if (component.className === undefined) { return undefined; }
-  // Two classes of the same name cannot be told apart from the registration.
-  const declarations = frontendIndex(sessions, session).classPaths(component.className);
-  return declarations.length === 1 ? declarations[0] : undefined;
 }
 
 /**

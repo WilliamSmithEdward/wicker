@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.3.0
+
+### Added
+
+- **Unified top-of-file CodeLens anchors with native Peek References across reusable Symfony files:**
+  - **UX Twig / Live Component templates:** Shows `<twig:Name> · Used in N templates` (or `0 usages` once discovery finishes) plus a one-click `Class: ShortName` jump for class-backed components.
+  - **Component PHP classes:** Shows `Template: ...` and `<twig:Name> · Used in N templates` anchored directly above the `class` declaration.
+  - **Reusable partials, embeds, macros, and form themes:** Shows a single grouped anchor (`Included in N templates`, `Embedded in N templates`, `Imported in N templates`, or `Used in N templates`) whose tooltip breaks down call kinds and summarizes explicit caller context keys (`Callers pass: ...`) observed across `{% include ... with { ... } %}`, `include('...', { ... })`, and `{% embed ... with { ... } %}`.
+  - **Layouts and Stimulus controllers:** Upgraded `Extended by N templates` and `Mounted in N templates` to open VS Code's native inline Peek References at exact call/mount sites instead of jumping away or showing a bare filename QuickPick.
+- **Anywhere-in-file Find Usages command:** Added **Wicker: Find usages of this template, component, or controller** (`wicker.findUsages`) to the Twig editor title bar (`$(references)`), editor context menu (Twig, PHP, JS, TS), and Command Palette so you can peek all usages from any cursor line without scrolling back to line 1.
+- **Component prop and slot references, IntelliSense, and highlighting:**
+  - Added `Shift+F12` Find All References and observed-value hovers for component props across anonymous `{% props %}` declarations, component PHP class properties/setters/`mount()` parameters, HTML `<twig:Name prop="...">` attributes, and Twig `component('Name', { prop: ... })` / `{% component 'Name' with { prop: ... } %}` mappings.
+  - Added required vs. default metadata on anonymous `{% props %}` declarations (sorting required props first in completion and showing `(required)` / `Default:` in completion and hover).
+  - Added completion, Go to Definition, Hover, Find All References, symmetric document highlights, and resolved semantic token colouring for `<twig:block name="...">` and `{% component 'Name' %} {% block %}` slots (while preventing false-positive `unknown-block` warnings inside `{% component %}` tags).
+  - Added in-file document highlights linking `{% props %}` declarations with every Twig variable read in the same component template.
+- **Sidebar `Used by` and MCP usage metadata:**
+  - Added usage counts and a collapsible **`Used by`** group under **Components -> `<twig:Name>`** (mirrored as **`Used as <twig:Name>`** under **Templates**) jumping directly to exact `<twig:Name>` / `component()` offsets, upgraded **Included by** rows to jump directly to exact `{% include %}` / `{% embed %}` / `{% import %}` offsets, and added `Callers pass: ...` summaries to sidebar template tooltips.
+  - Enriched MCP `wicker_list_components` (`usageCount`, `usedInTemplates`, `requiredProps`) and `wicker_inspect_template` (`registeredComponents`, `callerContextKeys`).
+
 ## 1.2.1
 
 ### Fixed

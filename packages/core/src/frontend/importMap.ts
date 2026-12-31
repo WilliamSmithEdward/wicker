@@ -109,15 +109,19 @@ function matching(tokens: readonly PhpToken[], open: number): number {
 }
 
 /**
- * Computes an insertion edit adding a local asset entry to `importmap.php`,
- * or `undefined` when the specifier is already declared or the file does not
- * have a recognizable top-level `return [ ... ];` array.
+ * Computes a text edit adding a local asset entry to `importmap.php`, or
+ * `undefined` when the specifier is already declared or the file does not have
+ * a recognizable top-level `return [ ... ];` array.
+ *
+ * `offset` and `end` define the replacement span (`offset === end` for pure
+ * insertions; `end > offset` only when preserving an inline trailing comment
+ * on a comma-less previous entry).
  */
 export function importMapInsertEdit(
   source: string,
   specifier: string,
   projectPath: string,
-): { readonly offset: number; readonly text: string } | undefined {
+): { readonly offset: number; readonly end: number; readonly text: string } | undefined {
   if (specifier.length === 0 || parseImportMap(source).some((entry) => entry.specifier === specifier)) {
     return undefined;
   }
@@ -142,24 +146,39 @@ export function importMapInsertEdit(
   const relPath = normalized.startsWith('./') ? normalized : `./${normalized}`;
   const escapedPath = relPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   const entry = `${indent}'${escapedSpec}' => [${eol}${indent}${indent}'path' => '${escapedPath}',${eol}${indent}],${eol}`;
+  const lineStart = source.lastIndexOf('\n', closeToken.start - 1) + 1;
+  const closePrefix = source.slice(lineStart, closeToken.start);
 
   if (prevToken === undefined || prevToken === openToken) {
-    return { offset: closeToken.start, text: `${eol}${entry}` };
+    if (inner.includes('\n') && /^[ \t]*$/.test(closePrefix)) {
+      return { offset: lineStart, end: lineStart, text: entry };
+    }
+    return { offset: closeToken.start, end: closeToken.start, text: `${eol}${entry}` };
   }
-  const needsComma = prevToken.text !== ',';
+
   const between = source.slice(prevToken.end, closeToken.start);
   const hasNewlineBeforeClose = between.includes('\n');
-  if (needsComma) {
+  if (prevToken.text !== ',') {
+    const nl = between.indexOf('\n');
+    const restOfLine = (nl === -1 ? between : between.slice(0, nl)).replace(/\r$/, '');
+    if (restOfLine.trim().length === 0) {
+      if (nl !== -1) {
+        return { offset: prevToken.end, end: prevToken.end, text: `,${eol}${entry.slice(0, -eol.length)}` };
+      }
+      return { offset: prevToken.end, end: prevToken.end, text: `,${eol}${entry}` };
+    }
+    // Preserve an inline comment sitting on the comma-less previous entry's line.
+    const replaceEnd = prevToken.end + (nl === -1 ? between.length : nl + 1);
     return {
       offset: prevToken.end,
-      text: `,${hasNewlineBeforeClose ? '' : eol}${eol}${entry}`.replace(`${eol}${eol}`, eol),
+      end: replaceEnd,
+      text: `,${restOfLine}${eol}${entry}`,
     };
   }
+
   // Insert right before the closing `]` line's leading whitespace so formatting stays aligned.
-  const lineStart = source.lastIndexOf('\n', closeToken.start - 1) + 1;
-  const prefix = source.slice(lineStart, closeToken.start);
-  if (/^[ \t]*$/.test(prefix) && hasNewlineBeforeClose) {
-    return { offset: lineStart, text: entry };
+  if (/^[ \t]*$/.test(closePrefix) && hasNewlineBeforeClose) {
+    return { offset: lineStart, end: lineStart, text: entry };
   }
-  return { offset: closeToken.start, text: `${eol}${entry}` };
+  return { offset: closeToken.start, end: closeToken.start, text: `${eol}${entry}` };
 }

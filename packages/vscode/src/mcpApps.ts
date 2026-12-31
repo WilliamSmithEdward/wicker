@@ -99,33 +99,63 @@ ul.list li:first-child { border-top: none; }
 const BRIDGE_SCRIPT = `
 const pending = new Map();
 let nextId = 1;
-function post(msg) { window.parent.postMessage(msg, '*'); }
-function rpc(method, params) {
+let initialized = false;
+let lastHeight = 0;
+let sizeScheduled = false;
+
+function post(msg) {
+  if (!window.parent || window.parent === window) return;
+  window.parent.postMessage(msg, '*');
+}
+function rpc(method, params, timeoutMs = 30000) {
   const id = nextId++;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error('Request timed out: ' + method));
+    }, timeoutMs);
+    pending.set(id, {
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    });
     post({ jsonrpc: '2.0', id, method, params });
   });
 }
 function applyContext(ctx) {
-  if (!ctx) return;
-  if (ctx.theme) document.documentElement.dataset.theme = ctx.theme;
-  if (ctx.styles && ctx.styles.variables) {
+  if (!ctx || typeof ctx !== 'object') return;
+  if (typeof ctx.theme === 'string') document.documentElement.dataset.theme = ctx.theme;
+  if (ctx.styles && ctx.styles.variables && typeof ctx.styles.variables === 'object') {
     for (const [k, v] of Object.entries(ctx.styles.variables)) {
-      if (typeof v === 'string') document.documentElement.style.setProperty(k, v);
+      if (k.startsWith('--') && typeof v === 'string') {
+        document.documentElement.style.setProperty(k, v);
+      }
     }
   }
 }
+function toolErrorText(result) {
+  if (!result || !result.isError) return null;
+  const text = result.content && result.content[0] && result.content[0].text;
+  return typeof text === 'string' && text.length > 0 ? text : 'Tool call failed.';
+}
 function parseResult(result) {
-  if (!result) return null;
+  if (!result || result.isError) return null;
   if (result.structuredContent && typeof result.structuredContent === 'object') return result.structuredContent;
   const text = result.content && result.content[0] && result.content[0].text;
   if (typeof text === 'string') { try { return JSON.parse(text); } catch { return null; } }
   return null;
 }
 function reportSize() {
-  const height = Math.ceil(document.documentElement.scrollHeight);
-  post({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height } });
+  if (!initialized || sizeScheduled) return;
+  sizeScheduled = true;
+  requestAnimationFrame(() => {
+    sizeScheduled = false;
+    const raw = Math.ceil(document.body.getBoundingClientRect().height + 24);
+    const height = Math.max(80, Math.min(4000, raw));
+    if (height !== lastHeight) {
+      lastHeight = height;
+      post({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height } });
+    }
+  });
 }
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -134,8 +164,9 @@ function el(tag, cls, text) {
   return node;
 }
 window.addEventListener('message', (event) => {
+  if (event.source !== window.parent) return;
   const msg = event.data;
-  if (!msg || typeof msg !== 'object') return;
+  if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
   if (msg.id !== undefined && pending.has(msg.id)) {
     const entry = pending.get(msg.id);
     pending.delete(msg.id);
@@ -143,7 +174,7 @@ window.addEventListener('message', (event) => {
     else entry.resolve(msg.result);
     return;
   }
-  if (msg.method === 'ping' && msg.id !== undefined) {
+  if ((msg.method === 'ping' || msg.method === 'ui/resource-teardown') && msg.id !== undefined) {
     post({ jsonrpc: '2.0', id: msg.id, result: {} });
     return;
   }
@@ -152,18 +183,24 @@ window.addEventListener('message', (event) => {
   } else if (msg.method === 'ui/notifications/tool-input') {
     if (typeof onToolInput === 'function') onToolInput(msg.params);
   } else if (msg.method === 'ui/notifications/tool-result') {
+    const errText = toolErrorText(msg.params);
+    if (errText) {
+      if (typeof renderError === 'function') { renderError(errText); reportSize(); }
+      return;
+    }
     const data = parseResult(msg.params);
     if (data && typeof renderData === 'function') { renderData(data); reportSize(); }
   }
 });
 if (typeof ResizeObserver !== 'undefined') {
-  new ResizeObserver(() => reportSize()).observe(document.documentElement);
+  new ResizeObserver(() => reportSize()).observe(document.body);
 }
 rpc('ui/initialize', {
   appInfo: { name: 'wicker-mcp-app', version: '1.0.0' },
   appCapabilities: {},
   protocolVersion: '2026-01-26'
 }).then((res) => {
+  initialized = true;
   if (res && res.hostContext) applyContext(res.hostContext);
   post({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
   reportSize();
@@ -195,6 +232,10 @@ const root = document.getElementById('root');
 const diagPanel = document.getElementById('diag-panel');
 const btnReindex = document.getElementById('btn-reindex');
 const btnDiag = document.getElementById('btn-diag');
+
+function renderError(message) {
+  root.replaceChildren(el('div', 'card badge err', message));
+}
 
 function renderData(data) {
   root.replaceChildren();
@@ -235,14 +276,28 @@ function renderData(data) {
   }
 }
 
+function showPanelError(container, title, message) {
+  container.replaceChildren();
+  const card = el('div', 'card');
+  card.append(el('div', 'card-title', title));
+  card.append(el('div', 'badge err', message));
+  container.append(card);
+}
+
 btnReindex.addEventListener('click', async () => {
   btnReindex.disabled = true;
   btnReindex.textContent = 'Reindexing...';
   try {
-    await rpc('tools/call', { name: 'wicker_reindex', arguments: {} });
+    const reindexRes = await rpc('tools/call', { name: 'wicker_reindex', arguments: {} });
+    const reindexErr = toolErrorText(reindexRes);
+    if (reindexErr) { showPanelError(diagPanel, 'Reindex failed', reindexErr); return; }
     const res = await rpc('tools/call', { name: 'wicker_project_overview', arguments: {} });
+    const err = toolErrorText(res);
+    if (err) { showPanelError(diagPanel, 'Overview failed', err); return; }
     const data = parseResult(res);
     if (data) renderData(data);
+  } catch (err) {
+    showPanelError(diagPanel, 'Reindex failed', err && err.message ? err.message : String(err));
   } finally {
     btnReindex.disabled = false;
     btnReindex.textContent = 'Reindex';
@@ -254,10 +309,13 @@ btnDiag.addEventListener('click', async () => {
   btnDiag.disabled = true;
   try {
     const res = await rpc('tools/call', { name: 'wicker_diagnostics', arguments: {} });
+    const err = toolErrorText(res);
+    if (err) { showPanelError(diagPanel, 'Diagnostics failed', err); return; }
     const data = parseResult(res);
+    if (!data) { showPanelError(diagPanel, 'Diagnostics failed', 'Unexpected empty response.'); return; }
     diagPanel.replaceChildren();
     const card = el('div', 'card');
-    const items = (data && Array.isArray(data.diagnostics)) ? data.diagnostics : [];
+    const items = Array.isArray(data.diagnostics) ? data.diagnostics : [];
     card.append(el('div', 'card-title', 'Open-document Diagnostics (' + items.length + ')'));
     if (items.length === 0) {
       card.append(el('div', 'muted', 'No active Wicker diagnostics on open documents.'));
@@ -272,6 +330,8 @@ btnDiag.addEventListener('click', async () => {
       card.append(list);
     }
     diagPanel.append(card);
+  } catch (err) {
+    showPanelError(diagPanel, 'Diagnostics failed', err && err.message ? err.message : String(err));
   } finally {
     btnDiag.disabled = false;
     reportSize();
@@ -300,6 +360,10 @@ export function pageGraphAppHtml(): string {
 ${BRIDGE_SCRIPT}
 const root = document.getElementById('root');
 
+function renderError(message) {
+  root.replaceChildren(el('div', 'card badge err', message));
+}
+
 function onToolInput(params) {
   const args = params && params.arguments;
   if (args && args.template) {
@@ -319,10 +383,16 @@ function addListSection(parent, label, items, renderItem) {
   parent.append(ul);
 }
 
+function formatReasons(item) {
+  if (!item || typeof item !== 'object') return '';
+  if (Array.isArray(item.reasons) && item.reasons.length > 0) return item.reasons.join('; ');
+  return typeof item.reason === 'string' ? item.reason : '';
+}
+
 function renderData(data) {
   root.replaceChildren();
   if (data.error) {
-    root.append(el('div', 'card badge err', data.error));
+    renderError(data.error);
     return;
   }
   const header = el('div', 'card');
@@ -333,20 +403,24 @@ function renderData(data) {
   const assets = el('div', 'card');
   addListSection(assets, 'Importmap Entrypoints', data.entrypoints || [], (ep) => {
     const li = el('li');
-    li.append(el('span', 'mono', typeof ep === 'string' ? ep : (ep.name || ep.specifier || JSON.stringify(ep))));
-    if (ep && ep.projectPath) li.append(el('span', 'muted mono', ep.projectPath));
+    const primary = typeof ep === 'string' ? ep : (ep.projectPath || ep.name || ep.specifier || '');
+    li.append(el('span', 'mono', primary));
+    const reason = formatReasons(ep);
+    if (reason) li.append(el('span', 'muted', reason));
     return li;
   });
   addListSection(assets, 'Scripts', data.scripts || [], (s) => {
     const li = el('li');
     li.append(el('span', 'mono', s.projectPath || String(s)));
-    if (s.reason) li.append(el('span', 'muted', s.reason));
+    const reason = formatReasons(s);
+    if (reason) li.append(el('span', 'muted', reason));
     return li;
   });
   addListSection(assets, 'Stylesheets', data.styles || [], (s) => {
     const li = el('li');
     li.append(el('span', 'mono', s.projectPath || String(s)));
-    if (s.reason) li.append(el('span', 'muted', s.reason));
+    const reason = formatReasons(s);
+    if (reason) li.append(el('span', 'muted', reason));
     return li;
   });
   root.append(assets);

@@ -1296,6 +1296,13 @@ class WickerFrontendTestController {
       assert.match(js.getText(), /static outlets = \['wicker-peer'\];/);
       // The declaration opened beside the template; put the layout back.
       await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+      // A preceding `data-action="click->..."` must not trick connectOutlet into writing a duplicate outlet attribute.
+      const withAction = await fixes('<div data-controller="wicker-te§st" data-action="click->wicker-test#refresh" data-wicker-test-wicker-peer-outlet=".peer"></div>');
+      const connectWithAction = withAction.find((action) => action.title.startsWith('Connect wicker-test to another controller'));
+      assert.ok(connectWithAction?.command);
+      assert.equal(await vscode.commands.executeCommand(connectWithAction.command.command, ...connectWithAction.command.arguments!, 'wicker-peer'), true);
+      assert.equal(page.getText().match(/data-wicker-test-wicker-peer-outlet=/g)?.length, 1);
+      await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
       // The helper form also connects through an outlet, rewriting the
       // stimulus_controller() call and declaring static outlets in the controller.
       await replace(js, originals.js);
@@ -1349,15 +1356,21 @@ class WickerFrontendTestController {
       const importMapDoc = await vscode.workspace.openTextDocument(importMapUri);
       assert.ok(importMapDoc.getText().includes("'#app/controllers/wicker_test_controller'"));
       assert.ok(importMapDoc.getText().includes('./assets/controllers/wicker_test_controller.js'));
+      // Unsaved importmap.php edit clears the missing bare specifier squiggle immediately.
+      await until(() => bareDiag() === undefined, 'unsaved importmap.php quick fix should clear bare import diagnostic');
+      await vscode.window.showTextDocument(importMapDoc);
       await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
 
-      // 2. Logical CSS class hover explains logical slot and optional presence check.
-      await replace(js, jsSource.replace("static targets = ['output'];", "static targets = ['output'];\n  static classes = ['loading'];"));
-      const markup = `<div {{ stimulus_controller('wicker-test', {}, { loading: 'opacity-50' }) }} data-action="click->wicker-test#refresh"><output data-wicker-test-target="output"></output><span data-wicker-test-target="missing"></span><a href="{{ path('wicker_test_json') }}">API</a></div>`;
+      // 2. Logical CSS class hover explains logical slot and emits valid camelCase JS properties for dashed names.
+      await replace(js, jsSource.replace("static targets = ['output'];", "static targets = ['output'];\n  static classes = ['loading', 'no-results'];"));
+      const markup = `<div {{ stimulus_controller('wicker-test', {}, { loading: 'opacity-50', 'no-results': 'hidden' }) }} data-action="click->wicker-test#refresh"><output data-wicker-test-target="output"></output><span data-wicker-test-target="missing"></span><a href="{{ path('wicker_test_json') }}">API</a></div>`;
       await replace(page, markup);
       const classHover = await hoverTextOf(page, markup.replace('loading', 'load§ing'));
       assert.match(classHover, /logical Stimulus CSS class slot/);
       assert.match(classHover, /hasLoadingClass/);
+      const dashedClassHover = await hoverTextOf(page, markup.replace('no-results', 'no-res§ults'));
+      assert.match(dashedClassHover, /this\.noResultsClass/);
+      assert.match(dashedClassHover, /this\.hasNoResultsClass/);
 
       // 3. Semantic highlighting colours resolved Stimulus controller, declared members, and resolved route,
       //    while leaving undeclared Stimulus members uncoloured.

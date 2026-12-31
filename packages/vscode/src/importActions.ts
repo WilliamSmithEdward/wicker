@@ -69,7 +69,7 @@ export class ImportExtensionActionProvider implements vscode.CodeActionProvider 
           continue;
         }
         const importMapUri = session.uriOf(IMPORTMAP_FILE);
-        for (const asset of candidates) {
+        for (const { asset, direct } of candidates) {
           const edit = importMapInsertEdit(importMapSource, specifier, asset.projectPath);
           if (edit === undefined) { continue; }
           const action = new vscode.CodeAction(
@@ -77,9 +77,13 @@ export class ImportExtensionActionProvider implements vscode.CodeActionProvider 
             vscode.CodeActionKind.QuickFix,
           );
           action.edit = new vscode.WorkspaceEdit();
-          action.edit.insert(importMapUri, positionInSource(importMapSource, edit.offset), edit.text);
+          const replaceRange = new vscode.Range(
+            positionInSource(importMapSource, edit.offset),
+            positionInSource(importMapSource, edit.end),
+          );
+          action.edit.replace(importMapUri, replaceRange, edit.text);
           action.diagnostics = [diagnostic];
-          action.isPreferred = candidates.length === 1;
+          action.isPreferred = direct && candidates.length === 1;
           action.command = { command: 'vscode.open', title: 'Open importmap.php', arguments: [importMapUri] };
           actions.push(action);
         }
@@ -93,7 +97,10 @@ export class ImportExtensionActionProvider implements vscode.CodeActionProvider 
  * Finds concrete local mapped assets a missing bare specifier likely refers to,
  * returning at most three matches and never inventing non-existent files.
  */
-function matchingLocalAssets(session: ProjectSession, specifier: string): readonly MappedAsset[] {
+function matchingLocalAssets(
+  session: ProjectSession,
+  specifier: string,
+): readonly { readonly asset: MappedAsset; readonly direct: boolean }[] {
   const { map } = session.assets;
   const stems = new Set<string>();
   const trimmed = specifier.replace(/^\/+/, '');
@@ -102,7 +109,9 @@ function matchingLocalAssets(session: ProjectSession, specifier: string): readon
   const addVariants = (base: string): void => {
     if (base.length === 0) { return; }
     stems.add(base);
-    if (!/\.[a-z0-9]+$/i.test(base)) {
+    // Append .js/.ts even for stems containing dots (e.g. `date.utils`), only
+    // skipping strings that already end in an explicit asset extension.
+    if (!/\.(?:[jt]s|css|json)$/i.test(base)) {
       for (const ext of EXTENSIONS) { stems.add(`${base}${ext}`); }
     }
   };
@@ -114,25 +123,37 @@ function matchingLocalAssets(session: ProjectSession, specifier: string): readon
     if (slash > 1 && slash < trimmed.length - 1) {
       addVariants(trimmed.slice(slash + 1));
     }
+  } else if (trimmed.startsWith('@')) {
+    const slash = trimmed.indexOf('/');
+    if (slash > 1 && slash < trimmed.length - 1) {
+      addVariants(trimmed.slice(slash + 1));
+    }
   }
 
   const found = new Map<string, MappedAsset>();
   for (const candidate of stems) {
     const asset = map.lookup(candidate);
-    if (asset) { found.set(asset.projectPath, asset); }
-  }
-  if (found.size > 0) { return [...found.values()].slice(0, 3); }
-
-  // Fall back to unique suffix match among mapped JS/TS assets (for example
-  // `dates` matching `utils/dates.js`), only when unambiguous.
-  const suffixNeedles = [...stems].filter((s) => !s.startsWith('#'));
-  const suffixMatches: MappedAsset[] = [];
-  for (const logicalPath of map.logicalPaths()) {
-    if (!/\.[jt]s$/i.test(logicalPath)) { continue; }
-    if (suffixNeedles.some((needle) => logicalPath === needle || logicalPath.endsWith(`/${needle}`))) {
-      const asset = map.lookup(logicalPath);
-      if (asset) { suffixMatches.push(asset); }
+    if (asset && !asset.projectPath.startsWith('vendor/')) {
+      found.set(asset.projectPath, asset);
     }
   }
-  return suffixMatches.length <= 3 ? suffixMatches : [];
+  if (found.size > 0) {
+    return [...found.values()].slice(0, 3).map((asset) => ({ asset, direct: true }));
+  }
+
+  // Fall back to unique suffix match among local (non-vendor) mapped JS/TS
+  // assets (for example `dates` matching `utils/dates.js`), only when unambiguous.
+  const suffixNeedles = [...stems].filter((s) => !s.startsWith('#') && !s.startsWith('@'));
+  const suffixMatches = new Map<string, MappedAsset>();
+  for (const logicalPath of map.logicalPaths()) {
+    if (logicalPath.startsWith('@') || !/\.[jt]s$/i.test(logicalPath)) { continue; }
+    if (suffixNeedles.some((needle) => logicalPath === needle || logicalPath.endsWith(`/${needle}`))) {
+      const asset = map.lookup(logicalPath);
+      if (asset && !asset.projectPath.startsWith('vendor/')) {
+        suffixMatches.set(asset.projectPath, asset);
+      }
+    }
+  }
+  if (suffixMatches.size === 0 || suffixMatches.size > 3) { return []; }
+  return [...suffixMatches.values()].map((asset) => ({ asset, direct: false }));
 }

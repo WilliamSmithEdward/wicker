@@ -65,7 +65,7 @@ suite('Wicker MCP server and explainConnection', () => {
     assert.ok(overviewResult.structuredContent.projects[0]!.templates.files > 0);
     assert.deepEqual(JSON.parse(overviewResult.content[0]!.text), overviewResult.structuredContent);
 
-    // 4. wicker_search_assets resolves importmap entries and mapped assets
+    // 4. wicker_search_assets resolves importmap entries and flags missing relative JS imports as unresolved
     const assetsCall = await rpc(5, 'tools/call', {
       name: 'wicker_search_assets',
       arguments: { specifier: 'app' },
@@ -79,6 +79,16 @@ suite('Wicker MCP server and explainConnection', () => {
     assert.ok(assetsData.importMapEntries.some((e) => e.specifier === 'app'));
     assert.equal(assetsData.resolution?.resolved, true);
     assert.equal(assetsData.resolution?.kind, 'importmap-entrypoint');
+
+    const brokenRelCall = await rpc(51, 'tools/call', {
+      name: 'wicker_search_assets',
+      arguments: { specifier: './does-not-exist.js', fromFile: 'assets/app.js' },
+    });
+    const brokenRel = (brokenRelCall['result'] as {
+      structuredContent: { resolution?: { resolved: boolean; reason?: string } };
+    }).structuredContent;
+    assert.equal(brokenRel.resolution?.resolved, false);
+    assert.match(brokenRel.resolution?.reason ?? '', /not a mapped asset/);
 
     // 5. wicker_find_references locates Twig blocks and template callers
     const blockRefsCall = await rpc(6, 'tools/call', {
@@ -100,7 +110,10 @@ suite('Wicker MCP server and explainConnection', () => {
     }).structuredContent;
     assert.ok(tplRefs.references.some((r) => r.role === 'twig-extends' && r.projectPath === 'templates/task/index.html.twig'));
 
-    // 6. wicker_diagnostics on-demand `files[]` checks a closed template with a broken include
+    // 6. wicker_diagnostics on-demand `files[]` checks a closed template without opening it or polluting Problems
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    const targetUri = fixtureUri('templates/task/index.html.twig');
+    const wasOpen = vscode.workspace.textDocuments.some((d) => !d.isClosed && d.uri.fsPath.toLowerCase() === targetUri.fsPath.toLowerCase());
     const diagCall = await rpc(8, 'tools/call', {
       name: 'wicker_diagnostics',
       arguments: { files: ['templates/task/index.html.twig'] },
@@ -111,6 +124,13 @@ suite('Wicker MCP server and explainConnection', () => {
     assert.equal(diagData.mode, 'on-demand');
     assert.deepEqual(diagData.checkedFiles, ['templates/task/index.html.twig']);
     assert.ok(diagData.diagnostics.some((d) => d.message.includes('task/_gone.html.twig')));
+    if (!wasOpen) {
+      assert.equal(
+        vscode.languages.getDiagnostics(targetUri).filter((d) => d.source === 'wicker').length,
+        0,
+        'on-demand diagnostics on a closed file must not pollute the live VS Code Problems panel',
+      );
+    }
 
     // 7. Resources, dynamic resource templates, and MCP App HTML resource
     const resList = await rpc(9, 'resources/list');
@@ -144,7 +164,7 @@ suite('Wicker MCP server and explainConnection', () => {
     assert.ok(compValues.includes('task/index.html.twig'));
   });
 
-  test('explains the Symfony/Twig connection at the active cursor', async () => {
+  test('explains the Symfony/Twig connection at the active cursor and ignores non-Wicker symbols', async () => {
     const taskDoc = await vscode.workspace.openTextDocument(fixtureUri('templates/task/index.html.twig'));
     const editor = await vscode.window.showTextDocument(taskDoc, { preview: false });
     const baseOffset = taskDoc.getText().indexOf('base.html.twig') + 2;
@@ -152,6 +172,14 @@ suite('Wicker MCP server and explainConnection', () => {
     editor.selection = new vscode.Selection(basePos, basePos);
     const explanation = await vscode.commands.executeCommand<string>('wicker.explainConnection');
     assert.ok(explanation && explanation.includes('templates/base.html.twig'), `expected base.html.twig explanation, got ${explanation}`);
+    assert.ok(!explanation.includes('\\_'), 'cleanMarkdown should not leak escaped underscores');
+
+    // On a plain JS token unrelated to Wicker, explainConnection stays quiet (does not dump TS hover).
+    const jsDoc = await vscode.workspace.openTextDocument(fixtureUri('assets/app.js'));
+    const jsEditor = await vscode.window.showTextDocument(jsDoc, { preview: false });
+    jsEditor.selection = new vscode.Selection(new vscode.Position(0, 2), new vscode.Position(0, 2));
+    const none = await vscode.commands.executeCommand<string | undefined>('wicker.explainConnection');
+    assert.equal(none, undefined);
     await vscode.commands.executeCommand('workbench.action.closePanel');
   });
 });

@@ -1,4 +1,4 @@
-import { resolveOutletReference, stimulusControllerOutletEdit, stimulusSource, type FrontendReference, type OffsetRange, type StimulusController, type StimulusSource } from '@wicker/core';
+import { resolveOutletReference, stimulusControllerOutletEdit, stimulusHtmlName, stimulusSource, type FrontendReference, type OffsetRange, type StimulusController, type StimulusSource } from '@wicker/core';
 import * as vscode from 'vscode';
 
 import { readDocumentText, readSourceText, scanOf, stimulusMemberName } from './frontendProject.js';
@@ -45,7 +45,7 @@ export class StimulusMemberActionProvider implements vscode.CodeActionProvider {
     const controllers = session.frontend.controllers.filter((entry) => this.sessions.owns(session, entry.projectPath));
     if (found.kind === 'controller') {
       return controllers.some((entry) => entry.name === found.name)
-        ? connectAction(document, documentText, found)
+        ? connectAction(document, documentText, found, controllers)
         : createController(session, controllers, found.name);
     }
 
@@ -129,6 +129,7 @@ export async function connectOutlet(sessions: SessionManager, uri: vscode.Uri, o
 
   // Re-read the document after the user prompt so edits made while QuickPick
   // was open never apply against a stale offset.
+  const version = document.version;
   const source = readDocumentText(document);
   if (source === undefined) { return false; }
   const found = scanOf(session, path, source, true).references.find((entry) =>
@@ -140,9 +141,9 @@ export async function connectOutlet(sessions: SessionManager, uri: vscode.Uri, o
   const end = attributeEnd(source, found.range);
   if (end !== undefined) {
     const attribute = `data-${name}-${chosen}-outlet`;
-    // The tag this element opens with, so a binding already there is not written twice.
-    const tagEnd = source.indexOf('>', end);
-    const tag = source.slice(Math.max(0, source.lastIndexOf('<', found.range.start)), tagEnd === -1 ? undefined : tagEnd + 1);
+    // Scan the full enclosing HTML start tag (skipping quoted attribute values
+    // such as `data-action="click->..."`) so an existing outlet binding is not written twice.
+    const tag = enclosingHtmlTag(source, found.range.start, end);
     if (!tag.includes(`${attribute}=`)) {
       edit.insert(uri, document.positionAt(end), ` ${attribute}="${selector}"`);
     }
@@ -161,6 +162,9 @@ export async function connectOutlet(sessions: SessionManager, uri: vscode.Uri, o
   } catch {
     return false;
   }
+  if (document.isClosed || document.version !== version || sessions.sessionFor(document) !== session) {
+    return false;
+  }
   const controllerSource = readDocumentText(controllerDocument);
   if (controllerSource === undefined) { return false; }
   const info = stimulusSource(controllerSource);
@@ -170,7 +174,7 @@ export async function connectOutlet(sessions: SessionManager, uri: vscode.Uri, o
     edit.insert(controllerUri, controllerDocument.positionAt(declaration.offset), declaration.text);
   }
 
-  if (!await vscode.workspace.applyEdit(edit)) { return false; }
+  if (edit.size > 0 && !await vscode.workspace.applyEdit(edit)) { return false; }
   // Beside, so the binding just written stays in view next to its declaration.
   await vscode.window.showTextDocument(controllerDocument, { preview: true, viewColumn: vscode.ViewColumn.Beside });
   return true;
@@ -207,7 +211,13 @@ function createController(session: ProjectSession, controllers: readonly Stimulu
  * whether the controller is bound via `data-controller="..."` or
  * `stimulus_controller('...')`.
  */
-function connectAction(document: vscode.TextDocument, source: string, found: FrontendReference): vscode.CodeAction[] {
+function connectAction(
+  document: vscode.TextDocument,
+  source: string,
+  found: FrontendReference,
+  controllers: readonly StimulusController[],
+): vscode.CodeAction[] {
+  if (!controllers.some((entry) => entry.name !== found.name)) { return []; }
   if (!canConnectOutletAt(source, found.range)) { return []; }
   const action = new vscode.CodeAction(`Connect ${found.name} to another controller through an outlet...`,
     vscode.CodeActionKind.RefactorRewrite);
@@ -232,6 +242,50 @@ function attributeEnd(source: string, range: OffsetRange): number | undefined {
   return closing === -1 ? undefined : closing + 1;
 }
 
+/**
+ * Extracts the HTML start tag enclosing `aroundOffset` while skipping quoted
+ * attribute values (such as `data-action="click->..."`) and Twig delimiters.
+ */
+function enclosingHtmlTag(source: string, aroundOffset: number, afterAttrEnd: number): string {
+  // Walk backward to the nearest unquoted `<tag` opener.
+  let open = aroundOffset;
+  let quote = '';
+  for (let i = aroundOffset; i >= 0; i--) {
+    const ch = source[i]!;
+    if (quote) {
+      if (ch === quote) { quote = ''; }
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '<' && /[a-zA-Z]/.test(source[i + 1] ?? '')) {
+      open = i;
+      break;
+    }
+  }
+  // Walk forward from `afterAttrEnd` to the unquoted closing `>` of that tag.
+  let close = source.length;
+  quote = '';
+  for (let i = afterAttrEnd; i < source.length; i++) {
+    const ch = source[i]!;
+    if (quote) {
+      if (ch === quote) { quote = ''; }
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '{' && ['{', '%', '#'].includes(source[i + 1] ?? '')) {
+      const endSeq = source[i + 1] === '{' ? '}}' : `${source[i + 1]!}}`;
+      const endTwig = source.indexOf(endSeq, i + 2);
+      i = endTwig === -1 ? source.length : endTwig + 1;
+      continue;
+    }
+    if (ch === '>') {
+      close = i + 1;
+      break;
+    }
+  }
+  return source.slice(open, close);
+}
+
 const CONTROLLER_SCAFFOLD = `import { Controller } from '@hotwired/stimulus';
 
 export default class extends Controller {
@@ -246,8 +300,13 @@ const ADDABLE: readonly FrontendReference['kind'][] = ['controller', 'action', '
 const IDENTIFIER = /^[a-z0-9]+(?:-[a-z0-9]+)*(?:--[a-z0-9]+(?:-[a-z0-9]+)*)*$/;
 
 function alreadyDeclared(info: StimulusSource, reference: FrontendReference): boolean {
-  return (reference.kind === 'action' ? info.actions : declared(info, reference.kind))
-    .some((member) => member.name === reference.name);
+  const list = reference.kind === 'action' ? info.actions : declared(info, reference.kind);
+  if (list.some((member) => member.name === reference.name)) { return true; }
+  if (reference.kind === 'value' || reference.kind === 'class') {
+    const normalized = stimulusHtmlName(reference.name).replaceAll('_', '-');
+    return list.some((member) => stimulusHtmlName(member.name).replaceAll('_', '-') === normalized);
+  }
+  return false;
 }
 
 /** The static list a declaration of this kind joins. */
@@ -260,8 +319,8 @@ function declared(info: StimulusSource, kind: FrontendReference['kind']): readon
  *
  * A method goes just inside the closing brace, with a typed parameter when
  * the file is TypeScript. A declaration joins its static list when one
- * exists, and starts one at the top of the body when it does not, which is
- * where every Stimulus controller keeps them.
+ * exists (including empty `[]` / `{}`), and starts one at the top of the body
+ * when it does not, which is where every Stimulus controller keeps them.
  */
 function edited(sourceText: string, isTypeScript: boolean, info: StimulusSource, reference: FrontendReference):
 { title: string; offset: number; text: string } {
@@ -278,18 +337,24 @@ function edited(sourceText: string, isTypeScript: boolean, info: StimulusSource,
   }
 
   const entry = reference.kind === 'value' ? `${reference.name}: String` : `'${reference.name}'`;
-  if (reference.kind === 'value' && info.valuesRange !== undefined) {
-    // Insert right after the last value property (before the closing `}`),
-    // because `values[i].range` spans only the key identifier, not `: Type`.
-    let insertAt = info.valuesRange.end;
-    while (insertAt > info.valuesRange.start && /\s/.test(sourceText[insertAt - 1]!)) {
+  const existingRange = reference.kind === 'value' ? info.valuesRange
+    : reference.kind === 'target' ? info.targetsRange
+      : reference.kind === 'class' ? info.classesRange
+        : reference.kind === 'outlet' ? info.outletsRange : undefined;
+
+  if (existingRange !== undefined) {
+    let insertAt = existingRange.end;
+    while (insertAt > existingRange.start && /\s/.test(sourceText[insertAt - 1]!)) {
       insertAt--;
     }
-    const empty = insertAt === info.valuesRange.start;
+    const empty = insertAt === existingRange.start;
     const trailingComma = !empty && sourceText[insertAt - 1] === ',';
-    const text = empty ? ` ${entry} ` : trailingComma ? ` ${entry}` : `, ${entry}`;
-    return { title: `Add ${reference.name} to static values`, offset: insertAt, text };
+    const text = empty
+      ? (reference.kind === 'value' ? ` ${entry} ` : entry)
+      : trailingComma ? ` ${entry}` : `, ${entry}`;
+    return { title: `Add ${reference.name} to static ${plural(reference.kind)}`, offset: insertAt, text };
   }
+
   const last = declared(info, reference.kind).at(-1);
   if (last) {
     return { title: `Add ${reference.name} to static ${plural(reference.kind)}`,

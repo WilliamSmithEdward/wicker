@@ -15,16 +15,17 @@ import {
   stimulusHtmlName,
   stimulusMemberUseRanges,
   twigBlocks,
+  type SymfonyRoute,
 } from '@wicker/core';
 
 import { describeTimings } from './consoleTimings.js';
-import { collectDiagnosticsForDocument, isCheckableDocument } from './diagnostics.js';
+import { collectDiagnosticsForProjectFile } from './diagnostics.js';
 import {
   controllerDependencies,
   frontendIndex,
   generatedAliasPath,
+  isStylesheet,
   readSourceText,
-  resolveSpecifier,
   routeAction,
   routeConsumers,
   stimulusControllers,
@@ -51,6 +52,7 @@ import { isEnabled, type ProjectSession, type SessionManager } from './session.j
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
 const MAX_CHECK_FILES = 50;
+const REFERENCE_KINDS = new Set(['template', 'route', 'stimulus', 'block', 'component']);
 
 const SERVER_INSTRUCTIONS = [
   'Wicker provides live Symfony, Twig, Stimulus, Twig/Live Components, and AssetMapper intelligence directly from the active VS Code workspace (including unsaved editor buffers and Symfony console discovery).',
@@ -84,10 +86,14 @@ export function createWickerMcpConfig(
 
   const resolveTemplateIn = (session: ProjectSession, query: string): { name: string; projectPath: string } | undefined => {
     const direct = session.lookup(query);
-    if (direct) { return { name: direct.name, projectPath: direct.projectPath }; }
-    const normalized = query.replaceAll('\\', '/');
-    const byPath = session.index.templatesForProjectPath(normalized);
-    if (byPath.length > 0) { return { name: byPath[0]!.name, projectPath: byPath[0]!.projectPath }; }
+    if (direct && sessions.owns(session, direct.projectPath)) {
+      return { name: direct.name, projectPath: direct.projectPath };
+    }
+    const normalized = normalizeProjectPath(query);
+    if (normalized === undefined) { return undefined; }
+    const byPath = session.index.templatesForProjectPath(normalized)
+      .find((entry) => sessions.owns(session, entry.projectPath));
+    if (byPath) { return { name: byPath.name, projectPath: byPath.projectPath }; }
     return undefined;
   };
 
@@ -134,6 +140,7 @@ export function createWickerMcpConfig(
       if (!resolved) { continue; }
       const source = await readSourceText(session, resolved.projectPath);
       const fIndex = frontendIndex(sessions, session);
+      const aliases = session.index.namesForProjectPath(resolved.projectPath);
       const renderSites = session.renderSites.index.forTemplate(resolved.projectPath, session.index)
         .filter((site) => sessions.owns(session, site.projectPath))
         .map((site) => ({
@@ -150,9 +157,21 @@ export function createWickerMcpConfig(
         resolvedPath: session.lookup(ref.templateName)?.projectPath,
       }));
       const blocks = source === undefined ? [] : twigBlocks(source).map((b) => b.name);
-      const components = source === undefined ? [] : [...new Set(scanComponentReferences(source).map((c) => c.name))];
+      const components = source === undefined ? [] : [...new Set(scanComponentReferences(source).filter((c) => !c.closing).map((c) => c.name))];
+      const extendedBy = [...new Set(aliases.flatMap((alias) => fIndex.extendedBy(alias)))]
+        .filter((p) => sessions.owns(session, p));
+      const includedByMap = new Map<string, { readonly projectPath: string; readonly kind: string }>();
+      for (const alias of aliases) {
+        for (const entry of fIndex.includedBy(alias)) {
+          if (sessions.owns(session, entry.projectPath)) {
+            includedByMap.set(`${entry.projectPath}\0${entry.kind}`, entry);
+          }
+        }
+      }
+      // Offset `source.length` captures top-level `{% props %}`, `{% types %}`,
+      // and `{% set %}` declarations and hits TemplateContextIndex's cached endScope.
       const variables = session.templateContexts.index.variablesFor(
-        resolved.projectPath, 0, session.index, session.renderSites.index, (p) => sessions.owns(session, p),
+        resolved.projectPath, source?.length ?? 0, session.index, session.renderSites.index, (p) => sessions.owns(session, p),
       ).map((v) => ({
         name: v.name,
         origins: v.origins.map((o) => ({ kind: o.kind, label: o.label, projectPath: o.projectPath })),
@@ -161,11 +180,11 @@ export function createWickerMcpConfig(
         project: basename(session.project.root),
         name: resolved.name,
         projectPath: resolved.projectPath,
-        aliases: session.index.templatesForProjectPath(resolved.projectPath).map((t) => t.name),
+        aliases,
         renderedBy: renderSites,
         references,
-        extendedBy: fIndex.extendedBy(resolved.name).filter((p) => sessions.owns(session, p)),
-        includedBy: fIndex.includedBy(resolved.name).filter((entry) => sessions.owns(session, entry.projectPath)),
+        extendedBy,
+        includedBy: [...includedByMap.values()],
         blocks,
         components,
         contextVariables: variables,
@@ -190,9 +209,10 @@ export function createWickerMcpConfig(
       return { count: list.length, controllers: list };
     }
 
+    const normalizedNeedle = normalizeProjectPath(needle) ?? needle.replaceAll('\\', '/');
     for (const session of selectSessions(projectFilter)) {
       const ctrl = stimulusControllers(sessions, session).find((c) =>
-        c.name === needle || c.projectPath === needle.replaceAll('\\', '/'));
+        c.name === needle || c.projectPath === normalizedNeedle);
       if (!ctrl) { continue; }
       const text = await readSourceText(session, ctrl.projectPath);
       const info = text === undefined ? undefined : stimulusSourceOf(session, ctrl.projectPath, text);
@@ -219,7 +239,7 @@ export function createWickerMcpConfig(
           name: d.name,
           composedEvent: d.defaultPrefix ? `${ctrl.name}:${d.name}` : undefined,
         })) ?? [],
-        actionParams: [...new Set(info?.paramAccesses.map((p) => p.name) ?? [])],
+        actionParams: [...new Set((info?.paramAccesses ?? []).map((p) => p.name).filter((n) => n.length > 0))],
         mountedIn: templatesBinding(sessions, session, ctrl.name),
       };
     }
@@ -240,11 +260,12 @@ export function createWickerMcpConfig(
     const results: unknown[] = [];
 
     for (const session of selectSessions(opts.project)) {
+      if (results.length >= limit) { break; }
       for (const route of session.frontend.routes) {
         if (query && !route.name.toLowerCase().includes(query)
           && !route.path.toLowerCase().includes(query)
           && !route.controller.toLowerCase().includes(query)) { continue; }
-        if (method && !route.methods.toUpperCase().includes(method)) { continue; }
+        if (method && !route.methods.toUpperCase().split('|').includes(method)) { continue; }
         if (format && route.format.toLowerCase() !== format) { continue; }
 
         const target = routeAction(sessions, session, route);
@@ -265,7 +286,6 @@ export function createWickerMcpConfig(
         });
         if (results.length >= limit) { break; }
       }
-      if (results.length >= limit) { break; }
     }
     return { count: results.length, routes: results };
   };
@@ -277,6 +297,8 @@ export function createWickerMcpConfig(
     for (const session of selectSessions(projectFilter)) {
       const fIndex = frontendIndex(sessions, session);
       const byKey = new Map<string, { projectPath: string; className: string }>();
+      const routesByController = new Map<string, SymfonyRoute[]>();
+
       for (const ctrl of session.renderSites.index.controllers()) {
         if (sessions.owns(session, ctrl.projectPath)) {
           byKey.set(`${ctrl.projectPath}\0${ctrl.className}`, { projectPath: ctrl.projectPath, className: ctrl.className });
@@ -285,29 +307,34 @@ export function createWickerMcpConfig(
       for (const route of session.frontend.routes) {
         const target = routeAction(sessions, session, route);
         if (target && sessions.owns(session, target.projectPath)) {
-          byKey.set(`${target.projectPath}\0${target.action.className}`, {
-            projectPath: target.projectPath,
-            className: target.action.className,
-          });
+          const key = `${target.projectPath}\0${target.action.className}`;
+          byKey.set(key, { projectPath: target.projectPath, className: target.action.className });
+          const list = routesByController.get(key);
+          if (list) { list.push(route); } else { routesByController.set(key, [route]); }
         }
       }
 
-      for (const ctrl of byKey.values()) {
+      for (const [key, ctrl] of byKey) {
         const shortName = ctrl.className.split('\\').at(-1) ?? ctrl.className;
         if (lower && !ctrl.className.toLowerCase().includes(lower)
           && shortName.toLowerCase() !== lower
           && !ctrl.projectPath.toLowerCase().includes(lower)) { continue; }
 
-        const routes = session.frontend.routes.filter((r) => {
-          const target = routeAction(sessions, session, r);
-          return target?.projectPath === ctrl.projectPath && target.action.className === ctrl.className;
-        });
-        const deps = lower
-          ? controllerDependencies(sessions, session, ctrl).map((d) => ({
-            type: d.declaration.name,
-            projectPath: d.projectPath,
-          }))
-          : undefined;
+        const routes = routesByController.get(key) ?? [];
+        if (!lower) {
+          results.push({
+            project: basename(session.project.root),
+            className: ctrl.className,
+            projectPath: ctrl.projectPath,
+            routeCount: routes.length,
+          });
+          continue;
+        }
+
+        const deps = controllerDependencies(sessions, session, ctrl).map((d) => ({
+          type: d.declaration.name,
+          projectPath: d.projectPath,
+        }));
         const fileActions = fIndex.get(ctrl.projectPath)?.actions
           .filter((a) => a.className === ctrl.className)
           .map((a) => ({
@@ -322,11 +349,9 @@ export function createWickerMcpConfig(
           className: ctrl.className,
           projectPath: ctrl.projectPath,
           routeCount: routes.length,
-          ...(lower ? {
-            dependencies: deps,
-            actions: fileActions,
-            routes: routes.map((r) => ({ name: r.name, methods: r.methods, path: r.path })),
-          } : {}),
+          dependencies: deps,
+          actions: fileActions,
+          routes: routes.map((r) => ({ name: r.name, methods: r.methods, path: r.path })),
         });
       }
     }
@@ -336,30 +361,38 @@ export function createWickerMcpConfig(
   const listComponentsData = async (opts: {
     query?: string | undefined;
     liveOnly?: boolean | undefined;
+    limit?: number | undefined;
     project?: string | undefined;
   }): Promise<Record<string, unknown>> => {
     const query = opts.query?.toLowerCase();
     const liveOnly = opts.liveOnly === true;
+    const limit = clampLimit(opts.limit, 50, 200);
     const results: unknown[] = [];
+    let truncated = false;
 
     for (const session of selectSessions(opts.project)) {
+      if (results.length >= limit) { truncated = true; break; }
       for (const component of session.components.components) {
         if (liveOnly && !component.live) { continue; }
         if (query && !component.name.toLowerCase().includes(query)
           && !(component.className?.toLowerCase().includes(query) ?? false)
           && !component.template.toLowerCase().includes(query)) { continue; }
 
+        if (results.length >= limit) { truncated = true; break; }
+
         const tpl = session.lookup(component.template);
+        const ownedTemplate = tpl && sessions.owns(session, tpl.projectPath) ? tpl : undefined;
         let props: string[] = [];
         let classPath: string | undefined;
         let liveActions: string[] | undefined;
         let liveWritableProps: string[] | undefined;
 
-        if (!component.className && tpl) {
-          const tplText = await readSourceText(session, tpl.projectPath);
+        if (!component.className && ownedTemplate) {
+          const tplText = await readSourceText(session, ownedTemplate.projectPath);
           if (tplText !== undefined) { props = anonymousComponentProps(tplText).map((p) => p.name); }
         } else if (component.className && session.components.manifest) {
           for (const candidate of classToProjectPaths(session.components.manifest, component.className)) {
+            if (!sessions.owns(session, candidate)) { continue; }
             const src = await readSourceText(session, candidate);
             if (src === undefined) { continue; }
             const decl = componentClassSource(src, component.className);
@@ -383,7 +416,7 @@ export function createWickerMcpConfig(
           name: component.name,
           live: component.live,
           template: component.template,
-          templatePath: tpl?.projectPath,
+          templatePath: ownedTemplate?.projectPath,
           className: component.className,
           classPath,
           props,
@@ -392,7 +425,7 @@ export function createWickerMcpConfig(
         });
       }
     }
-    return { count: results.length, components: results };
+    return { count: results.length, ...(truncated ? { truncated: true } : {}), components: results };
   };
 
   const openDiagnosticsData = (pathFilter?: string, sevFilter?: string): Record<string, unknown> => {
@@ -443,7 +476,7 @@ export function createWickerMcpConfig(
         type: 'object',
         properties: {
           query: { type: 'string', description: 'Optional substring filter matching route name, path, or controller.' },
-          method: { type: 'string', description: 'Optional HTTP method filter (e.g. GET, POST, DELETE).' },
+          method: { type: 'string', description: 'Optional exact HTTP method filter (e.g. GET, POST, DELETE).' },
           format: { type: 'string', description: 'Optional format filter (e.g. json).' },
           limit: { type: 'number', description: 'Maximum routes to return (default 50, max 200).' },
           project: { type: 'string', description: 'Optional project root or folder name filter.' },
@@ -460,11 +493,11 @@ export function createWickerMcpConfig(
       },
       annotations: { ...READ_ONLY, title: 'List Symfony Routes' },
       handler: (args) => listRoutesData({
-        ...(str(args['query']) === undefined ? {} : { query: str(args['query']) }),
-        ...(str(args['method']) === undefined ? {} : { method: str(args['method']) }),
-        ...(str(args['format']) === undefined ? {} : { format: str(args['format']) }),
-        ...(typeof args['limit'] === 'number' ? { limit: args['limit'] } : {}),
-        ...(str(args['project']) === undefined ? {} : { project: str(args['project']) }),
+        query: str(args['query']),
+        method: str(args['method']),
+        format: str(args['format']),
+        limit: typeof args['limit'] === 'number' ? args['limit'] : undefined,
+        project: str(args['project']),
       }),
     },
 
@@ -500,6 +533,7 @@ export function createWickerMcpConfig(
         const results: unknown[] = [];
 
         for (const session of selectSessions(str(args['project']))) {
+          if (results.length >= limit) { break; }
           for (const name of session.index.allNames()) {
             const parsed = parseTemplateName(name);
             const ns = parsed.ok && parsed.value.namespace !== null ? `@${parsed.value.namespace}` : 'main';
@@ -511,7 +545,6 @@ export function createWickerMcpConfig(
             results.push({ project: basename(session.project.root), name, projectPath: entry.projectPath, namespace: ns });
             if (results.length >= limit) { break; }
           }
-          if (results.length >= limit) { break; }
         }
         return { count: results.length, templates: results };
       },
@@ -592,6 +625,7 @@ export function createWickerMcpConfig(
         properties: {
           query: { type: 'string', description: 'Optional substring filter matching component name, class, or template.' },
           liveOnly: { type: 'boolean', description: 'Return only Symfony UX Live Components.' },
+          limit: { type: 'number', description: 'Maximum components to return (default 50, max 200).' },
           project: { type: 'string', description: 'Optional project root or folder name filter.' },
         },
         additionalProperties: false,
@@ -600,15 +634,17 @@ export function createWickerMcpConfig(
         type: 'object',
         properties: {
           count: { type: 'number' },
+          truncated: { type: 'boolean' },
           components: { type: 'array', items: { type: 'object' } },
         },
         required: ['count', 'components'],
       },
       annotations: { ...READ_ONLY, title: 'List Twig & Live Components' },
       handler: async (args) => listComponentsData({
-        ...(str(args['query']) === undefined ? {} : { query: str(args['query']) }),
+        query: str(args['query']),
         liveOnly: args['liveOnly'] === true,
-        ...(str(args['project']) === undefined ? {} : { project: str(args['project']) }),
+        limit: typeof args['limit'] === 'number' ? args['limit'] : undefined,
+        project: str(args['project']),
       }),
     },
 
@@ -732,6 +768,7 @@ export function createWickerMcpConfig(
         const results: unknown[] = [];
 
         for (const session of selectSessions(str(args['project']))) {
+          if (results.length >= limit) { break; }
           const catalog = session.loaderPaths.callables;
           if (!catalog) { continue; }
           const entries = [
@@ -748,7 +785,6 @@ export function createWickerMcpConfig(
             });
             if (results.length >= limit) { break; }
           }
-          if (results.length >= limit) { break; }
         }
         return { count: results.length, callables: results };
       },
@@ -783,12 +819,14 @@ export function createWickerMcpConfig(
       handler: (args) => {
         const query = str(args['query'])?.toLowerCase();
         const specifier = str(args['specifier']);
-        const fromFile = str(args['fromFile'])?.replaceAll('\\', '/');
+        const rawFromFile = str(args['fromFile']);
+        const fromFile = rawFromFile === undefined ? undefined : normalizeProjectPath(rawFromFile);
         const entrypointsOnly = args['entrypointsOnly'] === true;
         const limit = clampLimit(args['limit'], 50, 200);
         const importMapEntries: unknown[] = [];
         const assets: unknown[] = [];
         let resolution: Record<string, unknown> | undefined;
+        let unresolvedRelative: string | undefined;
 
         for (const session of selectSessions(str(args['project']))) {
           const project = basename(session.project.root);
@@ -796,14 +834,30 @@ export function createWickerMcpConfig(
 
           if (specifier !== undefined && resolution === undefined) {
             const cleaned = specifier.replace(/[?#].*$/, '');
-            const byLogical = map.lookup(cleaned);
-            const byImportMap = importMap.find((e) => e.specifier === specifier);
-            const byGenerated = generatedAliasPath(sessions, session, specifier);
-            const byRelative = fromFile ? resolveRelativeImport(fromFile, cleaned) : undefined;
-            const relativeMapped = byRelative ? map.forProjectPath(byRelative) : undefined;
-            const byCss = fromFile ? resolveSpecifier(sessions, session, fromFile, specifier) : undefined;
+            const ownsFrom = fromFile !== undefined && sessions.owns(session, fromFile);
+            const byRelative = ownsFrom ? resolveRelativeImport(fromFile, cleaned) : undefined;
+            if (byRelative !== undefined) { unresolvedRelative = byRelative; }
+            const relativeMapped = byRelative !== undefined && sessions.owns(session, byRelative)
+              ? map.forProjectPath(byRelative) : undefined;
+            const byImportMap = importMap.find((e) => e.specifier === specifier
+              && (e.projectPath === undefined || sessions.owns(session, e.projectPath)));
+            const byGeneratedRaw = generatedAliasPath(sessions, session, specifier);
+            const byGenerated = byGeneratedRaw !== undefined && sessions.owns(session, byGeneratedRaw) ? byGeneratedRaw : undefined;
+            const byLogicalRaw = map.lookup(cleaned);
+            const byLogical = byLogicalRaw !== undefined && sessions.owns(session, byLogicalRaw.projectPath) ? byLogicalRaw : undefined;
 
-            if (byImportMap) {
+            if (byRelative !== undefined) {
+              if (relativeMapped) {
+                resolution = {
+                  project,
+                  specifier,
+                  resolved: true,
+                  kind: ownsFrom && isStylesheet(fromFile) ? 'stylesheet-reference' : 'relative-asset',
+                  logicalPath: relativeMapped.logicalPath,
+                  projectPath: relativeMapped.projectPath,
+                };
+              }
+            } else if (byImportMap) {
               resolution = {
                 project,
                 specifier,
@@ -811,15 +865,6 @@ export function createWickerMcpConfig(
                 kind: byImportMap.entrypoint ? 'importmap-entrypoint' : 'importmap-entry',
                 projectPath: byImportMap.projectPath,
                 version: byImportMap.version,
-              };
-            } else if (relativeMapped) {
-              resolution = {
-                project,
-                specifier,
-                resolved: true,
-                kind: 'relative-asset',
-                logicalPath: relativeMapped.logicalPath,
-                projectPath: relativeMapped.projectPath,
               };
             } else if (byGenerated) {
               resolution = {
@@ -834,32 +879,16 @@ export function createWickerMcpConfig(
                 project,
                 specifier,
                 resolved: true,
-                kind: 'logical-asset',
+                kind: ownsFrom && isStylesheet(fromFile) ? 'stylesheet-reference' : 'logical-asset',
                 logicalPath: byLogical.logicalPath,
                 projectPath: byLogical.projectPath,
-              };
-            } else if (byCss) {
-              resolution = {
-                project,
-                specifier,
-                resolved: true,
-                kind: 'stylesheet-reference',
-                projectPath: byCss.replace(/[?#].*$/, ''),
-              };
-            } else {
-              resolution = {
-                project,
-                specifier,
-                resolved: false,
-                reason: byRelative !== undefined
-                  ? `Relative path "${byRelative}" is not a mapped asset (check file extension and AssetMapper roots).`
-                  : `"${specifier}" was not found in importmap.php or AssetMapper logical paths.`,
               };
             }
           }
 
           for (const entry of importMap) {
             if (entrypointsOnly && !entry.entrypoint) { continue; }
+            if (entry.projectPath !== undefined && !sessions.owns(session, entry.projectPath)) { continue; }
             if (query && !entry.specifier.toLowerCase().includes(query)
               && !(entry.projectPath?.toLowerCase().includes(query) ?? false)) { continue; }
             importMapEntries.push({
@@ -871,16 +900,26 @@ export function createWickerMcpConfig(
             });
           }
 
-          if (!entrypointsOnly) {
+          if (!entrypointsOnly && assets.length < limit) {
             for (const logicalPath of map.logicalPaths()) {
+              if (assets.length >= limit) { break; }
               const asset = map.lookup(logicalPath);
               if (!asset || !sessions.owns(session, asset.projectPath)) { continue; }
               if (query && !logicalPath.toLowerCase().includes(query)
                 && !asset.projectPath.toLowerCase().includes(query)) { continue; }
               assets.push({ project, logicalPath, projectPath: asset.projectPath });
-              if (assets.length >= limit) { break; }
             }
           }
+        }
+
+        if (specifier !== undefined && resolution === undefined) {
+          resolution = {
+            specifier,
+            resolved: false,
+            reason: unresolvedRelative !== undefined
+              ? `Relative path "${unresolvedRelative}" is not a mapped asset (check file extension and AssetMapper roots).`
+              : `"${specifier}" was not found in importmap.php or AssetMapper logical paths.`,
+          };
         }
 
         return {
@@ -916,6 +955,7 @@ export function createWickerMcpConfig(
             enum: ['target', 'value', 'class', 'outlet', 'action'],
             description: 'Optional Stimulus member kind when filtering kind="stimulus" with a member name.',
           },
+          limit: { type: 'number', description: 'Maximum references to return (default 200, max 500).' },
           project: { type: 'string', description: 'Optional project root or folder name filter.' },
         },
         required: ['kind', 'name'],
@@ -927,6 +967,7 @@ export function createWickerMcpConfig(
           kind: { type: 'string' },
           name: { type: 'string' },
           count: { type: 'number' },
+          truncated: { type: 'boolean' },
           references: { type: 'array', items: { type: 'object' } },
         },
         required: ['kind', 'name', 'count', 'references'],
@@ -937,111 +978,133 @@ export function createWickerMcpConfig(
         const name = str(args['name']);
         const member = str(args['member']);
         const memberKind = str(args['memberKind']) as 'target' | 'value' | 'class' | 'outlet' | 'action' | undefined;
+        const limit = clampLimit(args['limit'], 200, 500);
         if (!kind || !name) { throw new Error('Parameters "kind" and "name" are required.'); }
+        if (!REFERENCE_KINDS.has(kind)) {
+          throw new Error(`Invalid reference kind "${kind}". Expected one of: template, route, stimulus, block, component.`);
+        }
 
         const refs: unknown[] = [];
+        let truncated = false;
+        const pushRef = (entry: unknown): boolean => {
+          if (refs.length >= limit) { truncated = true; return false; }
+          refs.push(entry);
+          return true;
+        };
+
         for (const session of selectSessions(str(args['project']))) {
+          if (truncated) { break; }
           const project = basename(session.project.root);
           const fIndex = frontendIndex(sessions, session);
+          const lineCache = new Map<string, LineIndex | undefined>();
+          const lineIndexFor = async (projectPath: string): Promise<LineIndex | undefined> => {
+            if (lineCache.has(projectPath)) { return lineCache.get(projectPath); }
+            const indexed = fIndex.get(projectPath);
+            const text = indexed?.sourceRetained ? indexed.source : await readSourceText(session, projectPath);
+            const li = text === undefined ? undefined : new LineIndex(text);
+            lineCache.set(projectPath, li);
+            return li;
+          };
 
           if (kind === 'template') {
             const resolved = resolveTemplateIn(session, name);
             if (!resolved) { continue; }
             for (const site of session.renderSites.index.forTemplate(resolved.projectPath, session.index)) {
               if (!sessions.owns(session, site.projectPath)) { continue; }
-              refs.push({ project, role: 'php-render', projectPath: site.projectPath, controller: site.className, method: site.methodName, kind: site.kind });
+              if (!pushRef({ project, role: 'php-render', projectPath: site.projectPath, controller: site.className, method: site.methodName, kind: site.kind })) { break; }
             }
             for (const alias of session.index.namesForProjectPath(resolved.projectPath)) {
+              if (truncated) { break; }
               for (const child of fIndex.extendedBy(alias)) {
-                if (sessions.owns(session, child)) { refs.push({ project, role: 'twig-extends', projectPath: child }); }
+                if (sessions.owns(session, child) && !pushRef({ project, role: 'twig-extends', projectPath: child })) { break; }
               }
               for (const caller of fIndex.includedBy(alias)) {
-                if (sessions.owns(session, caller.projectPath)) {
-                  refs.push({ project, role: `twig-${caller.kind}`, projectPath: caller.projectPath });
-                }
+                if (sessions.owns(session, caller.projectPath) && !pushRef({ project, role: `twig-${caller.kind}`, projectPath: caller.projectPath })) { break; }
               }
             }
           } else if (kind === 'route') {
             for (const route of session.frontend.routes) {
+              if (truncated) { break; }
               if (route.name !== name && route.canonical !== name) { continue; }
               const action = routeAction(sessions, session, route);
               if (action && sessions.owns(session, action.projectPath)) {
-                refs.push({ project, role: 'php-action', projectPath: action.projectPath, controller: action.action.className, method: action.action.methodName });
+                if (!pushRef({ project, role: 'php-action', projectPath: action.projectPath, controller: action.action.className, method: action.action.methodName })) { break; }
               }
               for (const consumer of routeConsumers(sessions, session, route)) {
                 if (!sessions.owns(session, consumer.projectPath)) { continue; }
-                const file = fIndex.get(consumer.projectPath);
-                const line = file ? lineAtOffset(file.source, consumer.range.start) : undefined;
-                refs.push({ project, role: 'consumer', projectPath: consumer.projectPath, ...(line === undefined ? {} : { line }) });
+                const li = await lineIndexFor(consumer.projectPath);
+                const line = li === undefined ? undefined : li.positionAt(consumer.range.start).line + 1;
+                if (!pushRef({ project, role: 'consumer', projectPath: consumer.projectPath, ...(line === undefined ? {} : { line }) })) { break; }
               }
             }
           } else if (kind === 'block') {
             for (const file of fIndex.all()) {
+              if (truncated) { break; }
               if (!file.projectPath.endsWith('.twig') || !sessions.owns(session, file.projectPath)) { continue; }
-              const lineIndex = new LineIndex(file.source);
-              for (const block of twigBlocks(file.source)) {
-                if (block.name !== name) { continue; }
-                refs.push({
+              const matchedBlocks = twigBlocks(file.source).filter((b) => b.name === name);
+              if (matchedBlocks.length === 0) { continue; }
+              const li = await lineIndexFor(file.projectPath);
+              for (const block of matchedBlocks) {
+                if (!pushRef({
                   project,
                   role: block.embed ? 'embed-block' : 'block',
                   projectPath: file.projectPath,
-                  line: lineIndex.positionAt(block.nameRange.start).line + 1,
+                  ...(li === undefined ? {} : { line: li.positionAt(block.nameRange.start).line + 1 }),
                   ...(block.embed ? { embed: block.embed } : {}),
-                });
+                })) { break; }
               }
             }
           } else if (kind === 'component') {
             for (const file of fIndex.all()) {
+              if (truncated) { break; }
               if (!file.projectPath.endsWith('.twig') || !sessions.owns(session, file.projectPath)) { continue; }
-              const usages = scanComponentReferences(file.source).filter((u) => u.name === name);
+              const usages = scanComponentReferences(file.source).filter((u) => !u.closing && u.name === name);
               if (usages.length === 0) { continue; }
-              const lineIndex = new LineIndex(file.source);
+              const li = await lineIndexFor(file.projectPath);
               for (const usage of usages) {
-                refs.push({
+                if (!pushRef({
                   project,
                   role: 'component-usage',
                   projectPath: file.projectPath,
-                  line: lineIndex.positionAt(usage.range.start).line + 1,
-                });
+                  ...(li === undefined ? {} : { line: li.positionAt(usage.range.start).line + 1 }),
+                })) { break; }
               }
             }
           } else if (kind === 'stimulus') {
             const controllers = stimulusControllers(sessions, session);
-            const ctrl = controllers.find((c) => c.name === name || c.projectPath === name.replaceAll('\\', '/'));
+            const normalizedName = normalizeProjectPath(name) ?? name.replaceAll('\\', '/');
+            const ctrl = controllers.find((c) => c.name === name || c.projectPath === normalizedName);
             if (!ctrl) { continue; }
 
             if (!member) {
               for (const file of fIndex.all()) {
+                if (truncated) { break; }
                 if (!sessions.owns(session, file.projectPath)) { continue; }
                 const matching = file.scan.references.filter((r) =>
                   r.kind === 'controller' && controllerForReference(r, controllers)?.name === ctrl.name);
                 if (matching.length === 0) { continue; }
-                const lineIndex = new LineIndex(file.source);
+                const li = await lineIndexFor(file.projectPath);
                 for (const ref of matching) {
-                  refs.push({
+                  if (!pushRef({
                     project,
                     role: 'controller-mount',
                     projectPath: file.projectPath,
-                    line: lineIndex.positionAt(ref.range.start).line + 1,
-                  });
+                    ...(li === undefined ? {} : { line: li.positionAt(ref.range.start).line + 1 }),
+                  })) { break; }
                 }
               }
             } else {
               const targetKey = canonicalStimulusKey(member);
               for (const file of fIndex.all()) {
+                if (truncated) { break; }
                 if (!sessions.owns(session, file.projectPath)) { continue; }
-                const lineIndex = new LineIndex(file.source);
+                const matched: { role: string; start: number }[] = [];
                 for (const ref of file.scan.references) {
                   if (ref.kind === 'outlet') {
                     if (memberKind && memberKind !== 'outlet') { continue; }
                     const resolved = resolveOutletReference(ref, controllers);
                     if (resolved?.controller === ctrl.name && canonicalStimulusKey(resolved.name) === targetKey) {
-                      refs.push({
-                        project,
-                        role: 'outlet-binding',
-                        projectPath: file.projectPath,
-                        line: lineIndex.positionAt(resolved.range.start).line + 1,
-                      });
+                      matched.push({ role: 'outlet-binding', start: resolved.range.start });
                     }
                     continue;
                   }
@@ -1050,40 +1113,55 @@ export function createWickerMcpConfig(
                   if (controllerForReference(ref, controllers)?.name !== ctrl.name) { continue; }
                   const split = stimulusMemberName(ref, controllers);
                   if (canonicalStimulusKey(split.name) !== targetKey) { continue; }
-                  refs.push({
+                  matched.push({ role: `${ref.kind}-binding`, start: split.range.start });
+                }
+                if (matched.length === 0) { continue; }
+                const li = await lineIndexFor(file.projectPath);
+                for (const item of matched) {
+                  if (!pushRef({
                     project,
-                    role: `${ref.kind}-binding`,
+                    role: item.role,
                     projectPath: file.projectPath,
-                    line: lineIndex.positionAt(split.range.start).line + 1,
-                  });
+                    ...(li === undefined ? {} : { line: li.positionAt(item.start).line + 1 }),
+                  })) { break; }
                 }
               }
-              // Also include in-controller uses (`this.*Target`, callbacks, etc.).
-              const ctrlText = await readSourceText(session, ctrl.projectPath);
+              // Include in-controller uses (`this.*Target`, callbacks, etc.), matching
+              // declared JS identifiers even when the caller passed an HTML dashed name.
+              const ctrlText = truncated ? undefined : await readSourceText(session, ctrl.projectPath);
               if (ctrlText !== undefined) {
                 const info = stimulusSourceOf(session, ctrl.projectPath, ctrlText);
-                const lineIndex = new LineIndex(ctrlText);
+                const li = new LineIndex(ctrlText);
                 const kindsToCheck: readonly ('target' | 'value' | 'class')[] = memberKind === 'target' || memberKind === 'value' || memberKind === 'class'
                   ? [memberKind]
                   : memberKind === undefined ? ['target', 'value', 'class'] : [];
                 for (const k of kindsToCheck) {
-                  for (const range of stimulusMemberUseRanges(info, k, member)) {
-                    refs.push({
-                      project,
-                      role: `${k}-controller-use`,
-                      projectPath: ctrl.projectPath,
-                      line: lineIndex.positionAt(range.start).line + 1,
-                    });
+                  const list = k === 'target' ? info.targets : k === 'value' ? info.values : info.classes;
+                  const declaredNames = list.filter((m) => canonicalStimulusKey(m.name) === targetKey).map((m) => m.name);
+                  const lookupNames = declaredNames.length > 0 ? declaredNames : [member];
+                  for (const declName of lookupNames) {
+                    for (const range of stimulusMemberUseRanges(info, k, declName)) {
+                      if (!pushRef({
+                        project,
+                        role: `${k}-controller-use`,
+                        projectPath: ctrl.projectPath,
+                        line: li.positionAt(range.start).line + 1,
+                      })) { break; }
+                    }
                   }
                 }
                 if (memberKind === 'outlet' || memberKind === undefined) {
-                  for (const range of outletUseRanges(info, member)) {
-                    refs.push({
-                      project,
-                      role: 'outlet-controller-use',
-                      projectPath: ctrl.projectPath,
-                      line: lineIndex.positionAt(range.start).line + 1,
-                    });
+                  const declaredOutlets = info.outlets.filter((o) => canonicalStimulusKey(o.name) === targetKey).map((o) => o.name);
+                  const lookupOutlets = declaredOutlets.length > 0 ? declaredOutlets : [member];
+                  for (const declName of lookupOutlets) {
+                    for (const range of outletUseRanges(info, declName)) {
+                      if (!pushRef({
+                        project,
+                        role: 'outlet-controller-use',
+                        projectPath: ctrl.projectPath,
+                        line: li.positionAt(range.start).line + 1,
+                      })) { break; }
+                    }
                   }
                 }
               }
@@ -1091,7 +1169,14 @@ export function createWickerMcpConfig(
           }
         }
 
-        return { kind, name, ...(member ? { member } : {}), count: refs.length, references: refs };
+        return {
+          kind,
+          name,
+          ...(member ? { member } : {}),
+          count: refs.length,
+          ...(truncated ? { truncated: true } : {}),
+          references: refs,
+        };
       },
     },
 
@@ -1120,6 +1205,7 @@ export function createWickerMcpConfig(
           mode: { type: 'string' },
           checkedFiles: { type: 'array', items: { type: 'string' } },
           skippedFiles: { type: 'array', items: { type: 'string' } },
+          truncated: { type: 'boolean' },
           diagnostics: { type: 'array', items: { type: 'object' } },
         },
         required: ['count', 'mode', 'diagnostics'],
@@ -1135,12 +1221,15 @@ export function createWickerMcpConfig(
           return openDiagnosticsData(str(args['path']), sevFilter);
         }
 
+        const uniqueFiles = [...new Set(rawFiles.map((item) => item.trim()))];
+        const truncated = uniqueFiles.length > MAX_CHECK_FILES;
+        const batch = uniqueFiles.slice(0, MAX_CHECK_FILES);
+        const skippedFiles: string[] = uniqueFiles.slice(MAX_CHECK_FILES);
         const activeSessions = selectSessions(str(args['project']));
         const checkedFiles: string[] = [];
-        const skippedFiles: string[] = [];
         const items: unknown[] = [];
 
-        for (const raw of rawFiles.slice(0, MAX_CHECK_FILES)) {
+        for (const raw of batch) {
           const normalized = normalizeProjectPath(raw);
           if (normalized === undefined || normalized.length === 0 || inIgnoredDirectory(normalized)) {
             skippedFiles.push(raw);
@@ -1149,21 +1238,16 @@ export function createWickerMcpConfig(
           let handled = false;
           for (const session of activeSessions) {
             if (!sessions.owns(session, normalized)) { continue; }
-            const uri = session.uriOf(normalized);
-            try {
-              const doc = await vscode.workspace.openTextDocument(uri);
-              if (!isCheckableDocument(doc)) { continue; }
-              handled = true;
-              checkedFiles.push(normalized);
-              for (const diag of collectDiagnosticsForDocument(sessions, session, doc)) {
-                const sev = severityName(diag.severity);
-                if (sevFilter && sev !== sevFilter) { continue; }
-                items.push(formatDiagnostic(normalized, diag));
-              }
-              break;
-            } catch {
-              // File might belong to another session or not exist.
+            const found = await collectDiagnosticsForProjectFile(sessions, session, normalized);
+            if (found === undefined) { continue; }
+            handled = true;
+            checkedFiles.push(normalized);
+            for (const diag of found) {
+              const sev = severityName(diag.severity);
+              if (sevFilter && sev !== sevFilter) { continue; }
+              items.push(formatDiagnostic(normalized, diag));
             }
+            break;
           }
           if (!handled) { skippedFiles.push(raw); }
         }
@@ -1173,6 +1257,7 @@ export function createWickerMcpConfig(
           mode: 'on-demand',
           checkedFiles,
           ...(skippedFiles.length > 0 ? { skippedFiles } : {}),
+          ...(truncated ? { truncated: true } : {}),
           diagnostics: items,
         };
       },
@@ -1193,6 +1278,9 @@ export function createWickerMcpConfig(
       },
       annotations: { title: 'Rebuild Wicker Index', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       handler: async () => {
+        if (!isEnabled()) {
+          return { status: 'disabled', projectCount: 0 };
+        }
         await vscode.commands.executeCommand('wicker.reindex');
         return { status: 'reindexed', projectCount: selectSessions().length };
       },
@@ -1222,7 +1310,7 @@ export function createWickerMcpConfig(
       title: 'Symfony UX Twig & Live Components',
       description: 'All registered Twig Components and Live Components with templates, PHP classes, props, and live actions.',
       mimeType: 'application/json',
-      handler: () => listComponentsData({}),
+      handler: () => listComponentsData({ limit: 200 }),
     },
     {
       uri: 'wicker://stimulus',
@@ -1391,18 +1479,22 @@ export function createWickerMcpConfig(
     const candidates = new Set<string>();
     const active = selectSessions();
 
-    const wantTemplates = (ref.type === 'ref/resource' && ref.uri === 'wicker://template/{name}')
+    const wantTemplates = (ref.type === 'ref/resource' && ref.uri === 'wicker://template/{name}' && argument.name === 'name')
       || (ref.type === 'ref/prompt' && ref.name === 'trace-page' && argument.name === 'template');
-    const wantStimulus = (ref.type === 'ref/resource' && ref.uri === 'wicker://stimulus/{controller}')
+    const wantStimulus = (ref.type === 'ref/resource' && ref.uri === 'wicker://stimulus/{controller}' && argument.name === 'controller')
       || (ref.type === 'ref/prompt' && ref.name === 'audit-stimulus-wiring' && argument.name === 'controller');
-    const wantRoutes = (ref.type === 'ref/resource' && ref.uri === 'wicker://route/{name}')
+    const wantRoutes = (ref.type === 'ref/resource' && ref.uri === 'wicker://route/{name}' && argument.name === 'name')
       || (ref.type === 'ref/prompt' && ref.name === 'inspect-route' && argument.name === 'route');
-    const wantControllers = ref.type === 'ref/resource' && ref.uri === 'wicker://controller/{name}';
+    const wantControllers = ref.type === 'ref/resource' && ref.uri === 'wicker://controller/{name}' && argument.name === 'name';
 
     for (const session of active) {
       if (wantTemplates) {
+        const includeNamespaces = prefix.startsWith('@');
         for (const name of session.index.allNames()) {
-          if (!name.startsWith('@') && name.toLowerCase().includes(prefix)) { candidates.add(name); }
+          if (!includeNamespaces && name.startsWith('@')) { continue; }
+          const entry = session.lookup(name);
+          if (!entry || !sessions.owns(session, entry.projectPath)) { continue; }
+          if (name.toLowerCase().includes(prefix)) { candidates.add(name); }
         }
       } else if (wantStimulus) {
         for (const ctrl of stimulusControllers(sessions, session)) {
@@ -1414,8 +1506,17 @@ export function createWickerMcpConfig(
         }
       } else if (wantControllers) {
         for (const ctrl of session.renderSites.index.controllers()) {
+          if (!sessions.owns(session, ctrl.projectPath)) { continue; }
           const short = ctrl.className.split('\\').at(-1) ?? ctrl.className;
           if (short.toLowerCase().includes(prefix) || ctrl.className.toLowerCase().includes(prefix)) {
+            candidates.add(short);
+          }
+        }
+        for (const route of session.frontend.routes) {
+          const target = routeAction(sessions, session, route);
+          if (!target || !sessions.owns(session, target.projectPath)) { continue; }
+          const short = target.action.className.split('\\').at(-1) ?? target.action.className;
+          if (short.toLowerCase().includes(prefix) || target.action.className.toLowerCase().includes(prefix)) {
             candidates.add(short);
           }
         }
@@ -1456,10 +1557,6 @@ function formatDiagnostic(file: string, diag: vscode.Diagnostic): Record<string,
     code: typeof diag.code === 'object' ? String(diag.code.value) : diag.code,
     message: diag.message,
   };
-}
-
-function lineAtOffset(source: string, offset: number): number {
-  return new LineIndex(source).positionAt(offset).line + 1;
 }
 
 function canonicalStimulusKey(name: string): string {

@@ -23,7 +23,7 @@ interface McpServerDefinitionProviderLike {
   resolveMcpServerDefinition?(
     server: McpHttpServerDefinitionLike,
     token: vscode.CancellationToken,
-  ): vscode.ProviderResult<McpHttpServerDefinitionLike>;
+  ): vscode.ProviderResult<McpHttpServerDefinitionLike | undefined>;
 }
 
 type McpHttpServerDefinitionCtor = new (
@@ -84,7 +84,16 @@ export class WickerMcpProvider implements vscode.Disposable {
             await this.server.stop();
             return [];
           }
-          const url = await this.server.start();
+          let url: string;
+          try {
+            url = await this.server.start();
+          } catch {
+            return [];
+          }
+          if (this.disposed || !mcpEnabled()) {
+            await this.server.stop();
+            return [];
+          }
           return [
             new HttpDef(
               'Wicker Symfony & Twig',
@@ -95,8 +104,20 @@ export class WickerMcpProvider implements vscode.Disposable {
           ];
         },
         resolveMcpServerDefinition: async (definition) => {
-          if (this.disposed || !mcpEnabled()) { return definition; }
-          const url = await this.server.start();
+          if (this.disposed || !mcpEnabled()) {
+            await this.server.stop();
+            return undefined;
+          }
+          let url: string;
+          try {
+            url = await this.server.start();
+          } catch {
+            return undefined;
+          }
+          if (this.disposed || !mcpEnabled()) {
+            await this.server.stop();
+            return undefined;
+          }
           return new HttpDef(
             definition.label,
             vscode.Uri.parse(url),
@@ -139,7 +160,12 @@ export class WickerMcpProvider implements vscode.Disposable {
 
   /** Starts the server (used by tests to verify live MCP tool calls). */
   async ensureRunning(): Promise<{ readonly url: string; readonly token: string }> {
+    if (this.disposed) { throw new Error('Wicker MCP provider has been disposed.'); }
     const url = await this.server.start();
+    if (this.disposed) {
+      await this.server.stop();
+      throw new Error('Wicker MCP provider has been disposed.');
+    }
     return { url, token: this.server.bearerToken };
   }
 

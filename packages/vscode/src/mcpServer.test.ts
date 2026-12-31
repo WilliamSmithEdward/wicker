@@ -41,6 +41,13 @@ describe('McpHttpServer', () => {
           handler: () => ({ ok: true }),
         },
         {
+          uri: 'wicker://throws',
+          name: 'throws',
+          description: 'Throws.',
+          mimeType: 'application/json',
+          handler: () => { throw new Error('resource boom'); },
+        },
+        {
           uri: 'ui://wicker/test.html',
           name: 'test-app',
           description: 'Test MCP App.',
@@ -75,7 +82,9 @@ describe('McpHttpServer', () => {
       }),
     });
 
-    const url = await server.start();
+    // Concurrent start() calls coalesce onto the same bound port (no leaked second server).
+    const [url, url2] = await Promise.all([server.start(), server.start()]);
+    expect(url2).toBe(url);
     const auth = { Authorization: `Bearer ${server.bearerToken}`, 'Content-Type': 'application/json' };
     const rpc = async (id: number, method: string, params: Record<string, unknown> = {}): Promise<{ status: number; headers: Headers; body: Record<string, unknown> }> => {
       const res = await fetch(url, { method: 'POST', headers: auth, body: JSON.stringify({ jsonrpc: '2.0', id, method, params }) });
@@ -92,9 +101,14 @@ describe('McpHttpServer', () => {
     const localOrigin = await fetch(url, { method: 'POST', headers: { ...auth, Origin: 'http://127.0.0.1:9999' }, body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'ping' }) });
     expect(localOrigin.status).toBe(200);
 
-    // GET without Accept: text/event-stream returns 405; DELETE returns 204.
+    // GET without Accept: text/event-stream returns 405; POST with Accept: text/plain returns 406.
     expect((await fetch(url, { method: 'GET', headers: auth })).status).toBe(405);
+    expect((await fetch(url, { method: 'POST', headers: { ...auth, Accept: 'text/plain' }, body: '{}' })).status).toBe(406);
+    // DELETE with wrong session ID returns 404; without session ID returns 204.
+    expect((await fetch(url, { method: 'DELETE', headers: { ...auth, 'Mcp-Session-Id': 'wrong-session' } })).status).toBe(404);
     expect((await fetch(url, { method: 'DELETE', headers: auth })).status).toBe(204);
+    // Unsupported MCP-Protocol-Version header returns 400.
+    expect((await fetch(url, { method: 'POST', headers: { ...auth, 'MCP-Protocol-Version': '1999-01-01' }, body: '{}' })).status).toBe(400);
 
     // initialize negotiates requested protocol version & returns instructions + capabilities.
     const init = await rpc(1, 'initialize', { protocolVersion: '2025-11-25' });
@@ -114,19 +128,32 @@ describe('McpHttpServer', () => {
     expect(initResult.capabilities).toHaveProperty('prompts');
     expect(initResult.capabilities).toHaveProperty('completions');
 
-    // Stateless MCP 2026-07-28 server/discover
+    // Stateless MCP 2026-07-28 server/discover omits stateful session ID and uses 2026-07-28
     const disc = await rpc(2, 'server/discover', {});
+    expect(disc.headers.get('mcp-protocol-version')).toBe('2026-07-28');
+    expect(disc.headers.get('mcp-session-id')).toBeNull();
     const discResult = disc.body['result'] as { resultType: string; supportedVersions: string[] };
     expect(discResult.resultType).toBe('complete');
     expect(discResult.supportedVersions).toEqual([...SUPPORTED_PROTOCOL_VERSIONS]);
 
-    // notifications/initialized returns 202
+    // Notifications (including known methods without id) return 202 with no body
     const notifRes = await fetch(url, {
       method: 'POST',
       headers: auth,
       body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
     });
     expect(notifRes.status).toBe(202);
+    const pingNotif = await fetch(url, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'ping' }),
+    });
+    expect(pingNotif.status).toBe(202);
+
+    // Empty JSON-RPC batch returns 400 and -32600
+    const emptyBatch = await fetch(url, { method: 'POST', headers: auth, body: '[]' });
+    expect(emptyBatch.status).toBe(400);
+    expect(((await emptyBatch.json()) as { error: { code: number } }).error.code).toBe(-32600);
 
     // tools/list includes outputSchema and _meta.ui
     const list = await rpc(3, 'tools/list');
@@ -150,9 +177,13 @@ describe('McpHttpServer', () => {
     const unk = await rpc(6, 'tools/call', { name: 'nope', arguments: {} });
     expect((unk.body['error'] as { code: number }).code).toBe(-32602);
 
-    // resources/list, resources/templates/list, resources/read (static + MCP App + dynamic template)
+    // resources/list, resources/templates/list, resources/read (static + error + MCP App + dynamic template)
     const resList = await rpc(7, 'resources/list');
-    expect((resList.body['result'] as { resources: { uri: string }[] }).resources.map((r) => r.uri)).toEqual(['wicker://status', 'ui://wicker/test.html']);
+    expect((resList.body['result'] as { resources: { uri: string }[] }).resources.map((r) => r.uri)).toEqual([
+      'wicker://status', 'wicker://throws', 'ui://wicker/test.html',
+    ]);
+    const throwingRes = await rpc(71, 'resources/read', { uri: 'wicker://throws' });
+    expect((throwingRes.body['error'] as { code: number; message: string })).toMatchObject({ code: -32603, message: 'resource boom' });
     const tplList = await rpc(8, 'resources/templates/list');
     expect((tplList.body['result'] as { resourceTemplates: { uriTemplate: string }[] }).resourceTemplates.map((t) => t.uriTemplate)).toEqual(['wicker://item/{id}']);
     const appRead = await rpc(9, 'resources/read', { uri: 'ui://wicker/test.html' });

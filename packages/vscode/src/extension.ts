@@ -14,7 +14,7 @@ import {
 import { Deferred } from './debounce.js';
 import { collectDiagnosticsForDocument, isCheckableDocument } from './diagnostics.js';
 import { TwigDocumentHighlightProvider } from './documentHighlights.js';
-import { explainConnection } from './explainConnection.js';
+import { explainConnection, type WickerExplainProviders } from './explainConnection.js';
 import { counted } from './text.js';
 import { describeImportMap } from './importDiagnostics.js';
 import { ImportExtensionActionProvider } from './importActions.js';
@@ -131,8 +131,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     for (const uri of stale) { diagnostics.delete(uri); }
   };
 
-  registerProviders(context, sessions, renderedBy, stimulusCodeLens, inlayHints, semanticTokens);
-  registerCommands(context, sessions, output, state, refreshAllDiagnostics);
+  const explainProviders = registerProviders(context, sessions, renderedBy, stimulusCodeLens, inlayHints, semanticTokens);
+  registerCommands(context, sessions, output, state, refreshAllDiagnostics, explainProviders);
   registerEventListeners(context, sessions, output, diagnostics, semanticTokens, templateNames, state, refreshDiagnostics, refreshAllDiagnostics, repaint);
 
   // The first index is built only now, with everything above registered:
@@ -166,7 +166,7 @@ function registerProviders(
   stimulusCodeLens: StimulusCodeLensProvider,
   inlayHints: WickerInlayHintsProvider,
   semanticTokens: TemplateSemanticTokensProvider,
-): void {
+): WickerExplainProviders {
   const twigVariables = new TwigVariableProvider(sessions);
   const twigCallables = new TwigCallableProvider(sessions);
   const twigComponents = new TwigComponentProvider(sessions);
@@ -181,6 +181,31 @@ function registerProviders(
     const reference = templateReferenceAt(document, position);
     const session = reference === undefined ? undefined : sessions.sessionFor(document);
     return reference === undefined || session === undefined ? undefined : { session, reference };
+  };
+
+  const templateDefinitionProvider: vscode.DefinitionProvider = {
+    provideDefinition(document, position) {
+      const found = locate(document, position);
+      const template = found?.session.lookup(found.reference.templateName);
+      if (found === undefined || template === undefined) {
+        return undefined;
+      }
+      return [
+        {
+          originSelectionRange: found.reference.nameRange,
+          targetUri: found.session.uriFor(template),
+          targetRange: new vscode.Range(0, 0, 0, 0),
+          targetSelectionRange: new vscode.Range(0, 0, 0, 0),
+        } satisfies vscode.LocationLink,
+      ];
+    },
+  };
+
+  const templateHoverProvider: vscode.HoverProvider = {
+    provideHover(document, position) {
+      const found = locate(document, position);
+      return found && new vscode.Hover(hoverContent(found.session, found.reference), found.reference.nameRange);
+    },
   };
 
   context.subscriptions.push(
@@ -206,29 +231,8 @@ function registerProviders(
     vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, liveComponents, '"', "'", '|'),
     vscode.languages.registerHoverProvider(TWIG_SELECTOR, liveComponents),
     vscode.languages.registerDefinitionProvider(TWIG_SELECTOR, liveComponents),
-    vscode.languages.registerDefinitionProvider(SELECTOR, {
-      provideDefinition(document, position) {
-        const found = locate(document, position);
-        const template = found?.session.lookup(found.reference.templateName);
-        if (found === undefined || template === undefined) {
-          return undefined;
-        }
-        return [
-          {
-            originSelectionRange: found.reference.nameRange,
-            targetUri: found.session.uriFor(template),
-            targetRange: new vscode.Range(0, 0, 0, 0),
-            targetSelectionRange: new vscode.Range(0, 0, 0, 0),
-          } satisfies vscode.LocationLink,
-        ];
-      },
-    }),
-    vscode.languages.registerHoverProvider(SELECTOR, {
-      provideHover(document, position) {
-        const found = locate(document, position);
-        return found && new vscode.Hover(hoverContent(found.session, found.reference), found.reference.nameRange);
-      },
-    }),
+    vscode.languages.registerDefinitionProvider(SELECTOR, templateDefinitionProvider),
+    vscode.languages.registerHoverProvider(SELECTOR, templateHoverProvider),
     vscode.languages.registerCompletionItemProvider(
       SELECTOR,
       {
@@ -263,6 +267,25 @@ function registerProviders(
     vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new ImportExtensionActionProvider(sessions), ImportExtensionActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new UnusedStimulusActionProvider(sessions), UnusedStimulusActionProvider.metadata),
   );
+
+  return {
+    hovers: [
+      { selector: SELECTOR, provider: templateHoverProvider },
+      { selector: FRONTEND_AND_PHP, provider: frontend },
+      { selector: TWIG_SELECTOR, provider: twigVariables },
+      { selector: TWIG_SELECTOR, provider: twigCallables },
+      { selector: TWIG_SELECTOR, provider: twigComponents },
+      { selector: TWIG_SELECTOR, provider: twigBlocks },
+      { selector: TWIG_SELECTOR, provider: liveComponents },
+    ],
+    definitions: [
+      { selector: SELECTOR, provider: templateDefinitionProvider },
+      { selector: FRONTEND_AND_PHP, provider: frontend },
+      { selector: TWIG_SELECTOR, provider: twigComponents },
+      { selector: TWIG_SELECTOR, provider: twigBlocks },
+      { selector: TWIG_SELECTOR, provider: liveComponents },
+    ],
+  };
 }
 
 function registerCommands(
@@ -271,6 +294,7 @@ function registerCommands(
   output: vscode.OutputChannel,
   state: { readonly disposed: boolean },
   refreshAllDiagnostics: () => void,
+  explainProviders: WickerExplainProviders,
 ): void {
   context.subscriptions.push(
     vscode.commands.registerCommand('wicker.reindex', async () => {
@@ -289,7 +313,7 @@ function registerCommands(
     vscode.commands.registerCommand('wicker.goToStimulusController', () => goToStimulusController(sessions)),
     vscode.commands.registerCommand('wicker.goToComponent', () => goToComponent(sessions)),
     vscode.commands.registerCommand('wicker.showProjectInfo', (node?: SidebarNode) => showProjectInfo(sessions, output, node)),
-    vscode.commands.registerCommand('wicker.explainConnection', () => explainConnection(sessions, output)),
+    vscode.commands.registerCommand('wicker.explainConnection', () => explainConnection(sessions, output, explainProviders)),
     vscode.commands.registerCommand('wicker.connectOutlet', (uri: vscode.Uri, offset: number, name: string, peer?: string) =>
       connectOutlet(sessions, uri, offset, name, peer)),
   );
@@ -422,7 +446,12 @@ function registerEventListeners(
         if (state.disposed || document.isClosed) { return; }
         sessions.sessionFor(document);
         if (changeScheduled) { return; }
-        refreshDiagnostics(document);
+        if (document.uri.path.endsWith('/importmap.php')) {
+          // Unsaved importmap.php edits immediately affect open JS/TS import diagnostics.
+          refreshAllDiagnostics();
+        } else {
+          refreshDiagnostics(document);
+        }
         repaint(vscode.window.visibleTextEditors.filter((editor) => editor.document === document));
       });
     }),

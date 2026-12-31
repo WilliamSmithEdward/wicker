@@ -925,10 +925,25 @@ class RealController {
     expect(apply("{{ stimulus_controller('sender', controllerValues: { count: 1 }) }}")).toBe(
       `{{ stimulus_controller('sender', controllerValues: { count: 1 }, controllerOutlets: { 'counter': "[data-controller~='counter']" }) }}`,
     );
+    // Trailing commas count non-empty positional arguments only (never shifting outlets into controllerClasses).
+    expect(apply("{{ stimulus_controller('sender', ) }}")).toBe(
+      `{{ stimulus_controller('sender', {}, {}, { 'counter': "[data-controller~='counter']" } ) }}`,
+    );
+    expect(apply("{{ stimulus_controller('sender', { count: 1 }, ) }}")).toBe(
+      `{{ stimulus_controller('sender', { count: 1 }, {}, { 'counter': "[data-controller~='counter']" } ) }}`,
+    );
+    // Twig 3.12 `=` named argument separator is preserved, and `#{` in selectors is escaped.
+    expect(apply("{{ stimulus_controller(controllerName = 'sender') }}", 'counter', '#{unsafe}')).toBe(
+      `{{ stimulus_controller(controllerName = 'sender', controllerOutlets = { 'counter': "\\#{unsafe}" }) }}`,
+    );
     // Already bound outlet is detected as a no-op.
     const existing = "{{ stimulus_controller('sender', {}, {}, { 'counter': '#c' }) }}";
     expect(apply(existing)).toBe(existing);
-    // Non-literal outlets argument is declined rather than mangled.
+    // Non-literal, multi-hash, or method-call forms are declined rather than mangled.
     expect(apply("{{ stimulus_controller('sender', {}, {}, dynamicOutlets) }}")).toBeUndefined();
+    expect(apply("{{ stimulus_controller('sender', {}, {}, { a: '.a' } ?? { b: '.b' }) }}")).toBeUndefined();
+    const methodSrc = "{{ helper.stimulus_controller('sender') }}";
+    const start = methodSrc.indexOf('sender');
+    expect(stimulusControllerOutletEdit(methodSrc, { start, end: start + 6 }, 'counter', '.c')).toBeUndefined();
   });
 });

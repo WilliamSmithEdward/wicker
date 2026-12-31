@@ -17,6 +17,7 @@ export interface ComponentReference {
 export interface ComponentUsage {
   readonly name: string;
   readonly range: OffsetRange;
+  readonly closing?: boolean;
 }
 
 /**
@@ -85,10 +86,10 @@ export function scanComponentReferences(source: string): readonly ComponentUsage
     while (/[\w:.-]/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
     const tag = html.slice(tagStart, cursor);
     if (tag.length === 0) { continue; }
-    if (!closing && tag.startsWith('twig:') && !['twig:block', 'twig:component'].includes(tag)) {
+    if (tag.startsWith('twig:') && !['twig:block', 'twig:component'].includes(tag)) {
       const name = tag.slice(5);
       if (name.length > 0) {
-        usages.push({ name, range: { start: tagStart + 5, end: cursor } });
+        usages.push({ name, range: { start: tagStart + 5, end: cursor }, ...(closing ? { closing: true } : {}) });
       }
     }
     while (cursor < html.length && html[cursor] !== '>' && html[cursor] !== '<') {

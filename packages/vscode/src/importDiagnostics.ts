@@ -1,10 +1,10 @@
-import { assetExcluded, importSpecifiers, resolveRelativeImport } from '@wicker/core';
+import { assetExcluded, importSpecifiers, parseImportMap, resolveRelativeImport } from '@wicker/core';
 import { severityFromSettings } from './severity.js';
 import * as vscode from 'vscode';
 
 import { IMPORTMAP_READER } from './assetDiscovery.js';
 import { importMapReaderSource, readDocumentText } from './frontendProject.js';
-import { enginePathOf } from './paths.js';
+import { enginePathOf, sameDocumentUri } from './paths.js';
 import type { ProjectSession, SessionManager } from './session.js';
 import { rangeOf } from './ranges.js';
 
@@ -41,7 +41,14 @@ export function missingImportDiagnostics(
     return [];
   }
 
-  const { map, importMap, importMapFound, settings } = session.assets;
+  const { map, importMapFound, settings } = session.assets;
+  // Prefer an open dirty `importmap.php` buffer so applying the importmap Quick
+  // Fix clears the warning squiggle immediately before saving.
+  const importMapUri = session.uriOf('importmap.php');
+  const openImportMap = vscode.workspace.textDocuments.find((doc) =>
+    !doc.isClosed && doc.isDirty && sameDocumentUri(doc.uri, importMapUri));
+  const openImportMapText = openImportMap ? readDocumentText(openImportMap) : undefined;
+  const importMap = openImportMapText !== undefined ? parseImportMap(openImportMapText) : session.assets.importMap;
   // When configured AssetMapper roots are known, only check scripts served by
   // AssetMapper. Tooling configs and Node/Playwright tests outside those roots
   // resolve against Node or a bundler rather than importmap.php.

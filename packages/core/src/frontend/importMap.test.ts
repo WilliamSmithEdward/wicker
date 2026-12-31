@@ -71,7 +71,7 @@ describe('importMapInsertEdit', () => {
   const apply = (source: string, specifier: string, projectPath: string): string | undefined => {
     const edit = importMapInsertEdit(source, specifier, projectPath);
     if (!edit) { return undefined; }
-    return `${source.slice(0, edit.offset)}${edit.text}${source.slice(edit.offset)}`;
+    return `${source.slice(0, edit.offset)}${edit.text}${source.slice(edit.end)}`;
   };
 
   it('inserts a new local entry before the closing bracket and stays parseable', () => {
@@ -84,18 +84,31 @@ describe('importMapInsertEdit', () => {
     });
   });
 
-  it('adds a missing comma when the previous entry lacks a trailing comma', () => {
+  it('adds a missing comma without blank lines and preserves inline comments', () => {
     const noTrailing = `<?php\nreturn [\n    'app' => ['path' => './assets/app.js']\n];\n`;
     const updated = apply(noTrailing, 'utils/date', 'assets/utils/date.js');
     expect(updated).toBeDefined();
+    expect(updated).not.toContain('\n\n');
     expect(parseImportMap(updated!).map((e) => e.specifier)).toEqual(['app', 'utils/date']);
+
+    const withComment = `<?php\nreturn [\n    'app' => ['path' => './assets/app.js'] // main\n];\n`;
+    const updatedComment = apply(withComment, 'utils/date', 'assets/utils/date.js');
+    expect(updatedComment).toBeDefined();
+    expect(updatedComment).toContain("'app' => ['path' => './assets/app.js'], // main\n");
+    expect(parseImportMap(updatedComment!).map((e) => e.specifier)).toEqual(['app', 'utils/date']);
   });
 
-  it('handles an empty return array', () => {
+  it('handles single-line and multiline empty return arrays cleanly', () => {
     const empty = `<?php\nreturn [];\n`;
     const updated = apply(empty, 'app', 'assets/app.js');
     expect(updated).toBeDefined();
     expect(parseImportMap(updated!).map((e) => e.specifier)).toEqual(['app']);
+
+    const multilineEmpty = `<?php\nreturn [\n];\n`;
+    const updatedMulti = apply(multilineEmpty, 'app', 'assets/app.js');
+    expect(updatedMulti).toBeDefined();
+    expect(updatedMulti).not.toContain('[\n\n');
+    expect(parseImportMap(updatedMulti!).map((e) => e.specifier)).toEqual(['app']);
   });
 
   it('declines an already-declared specifier or a file with no return array', () => {

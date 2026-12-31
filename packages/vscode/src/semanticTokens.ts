@@ -3,6 +3,7 @@ import {
   scanComponentReferences,
   stimulusHtmlName,
   type StimulusController,
+  type StimulusSource,
 } from '@wicker/core';
 import * as vscode from 'vscode';
 
@@ -10,9 +11,11 @@ import {
   frontendIndex,
   generatedAliasPath,
   readDocumentText,
+  readSourceText,
   scanOf,
   stimulusControllers,
   stimulusMemberName,
+  stimulusSourceOf,
 } from './frontendProject.js';
 import { enginePathOf } from './paths.js';
 import { rangeOf } from './ranges.js';
@@ -73,17 +76,25 @@ export class TemplateSemanticTokensProvider implements vscode.DocumentSemanticTo
     this.changed.dispose();
   }
 
-  provideDocumentSemanticTokens(document: vscode.TextDocument): vscode.SemanticTokens | undefined {
+  async provideDocumentSemanticTokens(
+    document: vscode.TextDocument,
+    token?: vscode.CancellationToken,
+  ): Promise<vscode.SemanticTokens | undefined> {
+    if (token?.isCancellationRequested) { return undefined; }
     const session = this.sessions.sessionFor(document);
     if (session === undefined) {
       return undefined;
     }
+    const version = document.version;
 
     const spans: TokenSpan[] = [];
     for (const range of resolvedNameRanges(document, session)) {
       spans.push({ range, type: 'wickerTemplate' });
     }
-    collectFrontendTokens(this.sessions, session, document, spans);
+    await collectFrontendTokens(this.sessions, session, document, spans, token);
+    if (token?.isCancellationRequested || document.version !== version || this.sessions.sessionFor(document) !== session) {
+      return undefined;
+    }
 
     spans.sort((a, b) => a.range.start.compareTo(b.range.start) || a.range.end.compareTo(b.range.end));
 
@@ -99,12 +110,13 @@ export class TemplateSemanticTokensProvider implements vscode.DocumentSemanticTo
   }
 }
 
-function collectFrontendTokens(
+async function collectFrontendTokens(
   sessions: SessionManager,
   session: ProjectSession,
   document: vscode.TextDocument,
   out: TokenSpan[],
-): void {
+  token?: vscode.CancellationToken,
+): Promise<void> {
   const projectPath = session.relativePathOf(enginePathOf(document.uri));
   if (projectPath === undefined || !projectPath.endsWith('.twig')) { return; }
   const source = readDocumentText(document);
@@ -114,16 +126,40 @@ function collectFrontendTokens(
   const controllers = stimulusControllers(sessions, session);
   const controllerMap = new Map<string, StimulusController>(controllers.map((c) => [c.name, c]));
   const fIndex = frontendIndex(sessions, session);
+  const infoCache = new Map<string, StimulusSource | undefined>();
 
-  const memberDeclared = (controllerName: string, kind: 'action' | 'target' | 'value' | 'class' | 'outlet', memberName: string): boolean => {
+  const loadInfo = async (ctrl: StimulusController): Promise<StimulusSource | undefined> => {
+    if (infoCache.has(ctrl.projectPath)) { return infoCache.get(ctrl.projectPath); }
+    const indexed = fIndex.get(ctrl.projectPath);
+    if (indexed?.stimulus) {
+      infoCache.set(ctrl.projectPath, indexed.stimulus);
+      return indexed.stimulus;
+    }
+    // UX bundle controllers under vendor/ or evicted files are not retained in
+    // FrontendIndex; read them on demand via readSourceText just like hovers.
+    const text = await readSourceText(session, ctrl.projectPath);
+    const parsed = text === undefined ? undefined : stimulusSourceOf(session, ctrl.projectPath, text);
+    infoCache.set(ctrl.projectPath, parsed);
+    return parsed;
+  };
+
+  const memberDeclared = async (
+    controllerName: string,
+    kind: 'action' | 'target' | 'value' | 'class' | 'outlet',
+    memberName: string,
+    html: boolean,
+  ): Promise<boolean> => {
     const ctrl = controllerMap.get(controllerName);
     if (!ctrl) { return false; }
-    const info = fIndex.get(ctrl.projectPath)?.stimulus;
+    const info = await loadInfo(ctrl);
     if (!info) { return false; }
     const list = kind === 'action' ? info.actions
       : kind === 'target' ? info.targets
         : kind === 'value' ? info.values
           : kind === 'class' ? info.classes : info.outlets;
+    if (html) {
+      return list.some((m) => (kind === 'value' || kind === 'class' ? stimulusHtmlName(m.name) : m.name) === memberName);
+    }
     if (list.some((m) => m.name === memberName)) { return true; }
     if (kind === 'value' || kind === 'class') {
       const target = stimulusHtmlName(memberName).replaceAll('_', '-');
@@ -133,9 +169,24 @@ function collectFrontendTokens(
   };
 
   for (const ref of scan.references) {
+    if (token?.isCancellationRequested) { return; }
+
     if (ref.kind === 'controller') {
       if (controllerMap.has(ref.name)) {
         out.push({ range: rangeOf(document, ref.range), type: 'wickerStimulusController' });
+      }
+      continue;
+    }
+
+    if (ref.kind === 'actionParam') {
+      if (source.slice(ref.range.start, ref.range.end) === ref.name) {
+        const owner = longestPrefixController(controllers, ref.name);
+        if (owner !== undefined) {
+          out.push({
+            range: rangeOf(document, { start: ref.range.start, end: ref.range.start + owner.name.length }),
+            type: 'wickerStimulusController',
+          });
+        }
       }
       continue;
     }
@@ -149,7 +200,7 @@ function collectFrontendTokens(
           type: 'wickerStimulusController',
         });
       }
-      if (memberDeclared(resolved.controller, 'outlet', resolved.name)) {
+      if (await memberDeclared(resolved.controller, 'outlet', resolved.name, false)) {
         out.push({ range: rangeOf(document, resolved.range), type: 'wickerStimulusMember' });
       }
       continue;
@@ -164,7 +215,7 @@ function collectFrontendTokens(
           type: 'wickerStimulusController',
         });
       }
-      if (split.name.length > 0 && memberDeclared(split.controllerName, ref.kind, split.name)) {
+      if (split.name.length > 0 && await memberDeclared(split.controllerName, ref.kind, split.name, split.html)) {
         out.push({ range: rangeOf(document, split.range), type: 'wickerStimulusMember' });
       }
       continue;
@@ -202,6 +253,16 @@ function collectFrontendTokens(
       }
     }
   }
+}
+
+function longestPrefixController(controllers: readonly StimulusController[], name: string): StimulusController | undefined {
+  let best: StimulusController | undefined;
+  for (const controller of controllers) {
+    if (name.startsWith(`${controller.name}-`) && (best === undefined || controller.name.length > best.name.length)) {
+      best = controller;
+    }
+  }
+  return best;
 }
 
 /**

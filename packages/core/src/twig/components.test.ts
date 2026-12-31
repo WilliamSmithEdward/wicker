@@ -129,7 +129,7 @@ describe('scanComponentReferences', () => {
       <twig:block name="body" />
     `;
     const found = scanComponentReferences(src);
-    expect(found.map((u) => u.name)).toEqual(['Alert', 'UI:Badge', 'Counter', 'Card']);
+    expect(found.map((u) => `${u.closing ? '/' : ''}${u.name}`)).toEqual(['Alert', 'UI:Badge', '/UI:Badge', 'Counter', 'Card']);
     for (const usage of found) {
       expect(src.slice(usage.range.start, usage.range.end)).toBe(usage.name);
     }

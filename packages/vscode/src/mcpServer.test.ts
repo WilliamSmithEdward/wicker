@@ -1,3 +1,4 @@
+import * as http from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { McpHttpServer, SUPPORTED_PROTOCOL_VERSIONS } from './mcpServer.js';
@@ -104,11 +105,44 @@ describe('McpHttpServer', () => {
     // GET without Accept: text/event-stream returns 405; POST with Accept: text/plain returns 406.
     expect((await fetch(url, { method: 'GET', headers: auth })).status).toBe(405);
     expect((await fetch(url, { method: 'POST', headers: { ...auth, Accept: 'text/plain' }, body: '{}' })).status).toBe(406);
-    // DELETE with wrong session ID returns 404; without session ID returns 204.
+    // DELETE with wrong session ID returns 404; without session ID returns 204 echoing MCP-Protocol-Version.
     expect((await fetch(url, { method: 'DELETE', headers: { ...auth, 'Mcp-Session-Id': 'wrong-session' } })).status).toBe(404);
-    expect((await fetch(url, { method: 'DELETE', headers: auth })).status).toBe(204);
+    const delRes = await fetch(url, { method: 'DELETE', headers: { ...auth, 'MCP-Protocol-Version': '2025-11-25' } });
+    expect(delRes.status).toBe(204);
+    expect(delRes.headers.get('mcp-protocol-version')).toBe('2025-11-25');
     // Unsupported MCP-Protocol-Version header returns 400.
     expect((await fetch(url, { method: 'POST', headers: { ...auth, 'MCP-Protocol-Version': '1999-01-01' }, body: '{}' })).status).toBe(400);
+    // Non-JSON POST returns 415 Unsupported Media Type; application/json with charset is accepted.
+    expect((await fetch(url, { method: 'POST', headers: { Authorization: auth.Authorization, 'Content-Type': 'text/plain' }, body: '{}' })).status).toBe(415);
+    expect((await fetch(url, { method: 'POST', headers: { Authorization: auth.Authorization }, body: '{}' })).status).toBe(415);
+    const charsetRes = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: auth.Authorization, 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 900, method: 'ping' }),
+    });
+    expect(charsetRes.status).toBe(200);
+
+    // Client JSON-RPC responses (result or error with no method) are acknowledged with 202 Accepted.
+    const clientOkRes = await fetch(url, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 77, result: { roots: [] } }),
+    });
+    expect(clientOkRes.status).toBe(202);
+    const clientErrRes = await fetch(url, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 78, error: { code: -32000, message: 'declined' } }),
+    });
+    expect(clientErrRes.status).toBe(202);
+    // A payload with neither method nor result/error is still rejected as -32600 Invalid Request.
+    const malformedRpc = await fetch(url, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 79 }),
+    });
+    expect(malformedRpc.status).toBe(200);
+    expect(((await malformedRpc.json()) as { error: { code: number } }).error.code).toBe(-32600);
 
     // initialize negotiates requested protocol version & returns instructions + capabilities.
     const init = await rpc(1, 'initialize', { protocolVersion: '2025-11-25' });
@@ -239,5 +273,131 @@ describe('McpHttpServer', () => {
     const badRes = await fetch(url, { method: 'POST', headers: auth, body: '{not-json' });
     expect(badRes.status).toBe(400);
     expect(((await badRes.json()) as { error: { code: number } }).error.code).toBe(-32700);
+  });
+
+  it('enforces 413 body limits, 429 concurrency caps, abort cleanup, and null-prototype prompt arguments', async () => {
+    let releaseSlow: (() => void) | undefined;
+    let slowStarted: (() => void) | undefined;
+    const slowReady = new Promise<void>((resolve) => { slowStarted = resolve; });
+    const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    let capturedPromptArgs: Readonly<Record<string, string>> | undefined;
+
+    server = new McpHttpServer({
+      serverInfo: { name: 'wicker', version: '1.2.0' },
+      maxConcurrentRequests: 1,
+      maxBodyBytes: 256,
+      tools: [
+        {
+          name: 'slow',
+          description: 'Blocks until released.',
+          inputSchema: { type: 'object', properties: {} },
+          handler: async () => {
+            slowStarted?.();
+            await slowGate;
+            return { done: true };
+          },
+        },
+      ],
+      prompts: [
+        {
+          name: 'safe',
+          description: 'Checks prompt arg isolation.',
+          arguments: [{ name: 'target', required: true }],
+          handler: (args) => {
+            capturedPromptArgs = args;
+            return { messages: [{ role: 'user', content: { type: 'text', text: args['target'] ?? '' } }] };
+          },
+        },
+      ],
+    });
+
+    const url = await server.start();
+    const auth = { Authorization: `Bearer ${server.bearerToken}`, 'Content-Type': 'application/json' };
+
+    // prompts/get creates a null-prototype object and ignores unlisted/prototype keys.
+    const promptRes = await fetch(url, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'prompts/get',
+        params: { name: 'safe', arguments: { target: 'ok', extra: 'ignored', constructor: 'bad' } },
+      }),
+    });
+    expect(promptRes.status).toBe(200);
+    expect(capturedPromptArgs).toBeDefined();
+    expect(Object.getPrototypeOf(capturedPromptArgs)).toBeNull();
+    expect(capturedPromptArgs?.['target']).toBe('ok');
+    expect(capturedPromptArgs?.['extra']).toBeUndefined();
+
+    // 413 Payload Too Large with Connection: close on Content-Length overflow.
+    const tooBig = await fetch(url, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping', params: { pad: 'x'.repeat(300) } }),
+    });
+    expect(tooBig.status).toBe(413);
+    expect(tooBig.headers.get('connection')?.toLowerCase()).toBe('close');
+
+    // 413 Payload Too Large on chunked stream overflow (without Content-Length).
+    const parsedUrl = new URL(url);
+    const streamStatus = await new Promise<{ status: number | undefined; connection: string | undefined }>((resolve, reject) => {
+      const req = http.request({
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port,
+        path: parsedUrl.pathname,
+        method: 'POST',
+        headers: { ...auth, 'Transfer-Encoding': 'chunked' },
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode, connection: res.headers.connection }));
+      });
+      req.on('error', reject);
+      req.write('{"jsonrpc":"2.0","id":3,"method":"ping","params":{"pad":"');
+      req.write('y'.repeat(300));
+      req.end('"}}');
+    });
+    expect(streamStatus.status).toBe(413);
+    expect(streamStatus.connection?.toLowerCase()).toBe('close');
+
+    // 429 Too Many Requests when concurrency cap is saturated, and clean abort recovery.
+    const abortSlow = new AbortController();
+    const slowPromise = fetch(url, {
+      method: 'POST',
+      headers: auth,
+      signal: abortSlow.signal,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'slow', arguments: {} } }),
+    }).catch((err: unknown) => err);
+    await slowReady;
+
+    const throttled = await fetch(url, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'ping' }),
+    });
+    expect(throttled.status).toBe(429);
+    expect(throttled.headers.get('retry-after')).toBe('1');
+
+    // Abort the in-flight request mid-handler and release it; server must not throw or leak its slot.
+    abortSlow.abort();
+    releaseSlow?.();
+    await slowPromise;
+
+    // Concurrency slot is released cleanly after abort + completion.
+    let recovered = false;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const afterRes = await fetch(url, {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 6 + attempt, method: 'ping' }),
+      });
+      if (afterRes.status === 200) {
+        recovered = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(recovered).toBe(true);
   });
 });

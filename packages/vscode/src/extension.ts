@@ -139,10 +139,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   // on a large or remote project the read takes long enough that a command
   // or a hover asked for meanwhile should answer with nothing rather than not
   // exist. Reading the whole template tree is also past the point where
-  // silence reads as a hang, so it shows progress.
-  await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Window, title: 'Wicker: indexing templates' },
-    () => sessions.publishAll(),
+  // silence reads as a hang, so it shows progress, but only after a Symfony
+  // project is actually detected so non-Symfony workspaces stay silent on
+  // `onStartupFinished`.
+  await sessions.publishAll((work) =>
+    Promise.resolve(
+      vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Window, title: 'Wicker: indexing templates' },
+        work,
+      ),
+    ),
   );
   if (state.disposed) {
     return { sidebar, templateNames, mcp };

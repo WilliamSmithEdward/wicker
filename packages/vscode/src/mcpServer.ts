@@ -23,6 +23,7 @@ const MAX_BATCH_SIZE = 50;
 const MAX_SSE_CLIENTS = 16;
 const MAX_SUBSCRIPTIONS = 100;
 const MAX_SSE_BUFFER_BYTES = 65_536;
+const DEFAULT_MAX_CONCURRENT_REQUESTS = 32;
 const LOG_LEVELS = new Set(['debug', 'info', 'notice', 'warning', 'error', 'critical', 'alert', 'emergency']);
 
 export interface McpToolAnnotations {
@@ -113,6 +114,10 @@ export interface McpServerConfig {
   readonly resourceTemplates?: readonly McpResourceTemplateDefinition[];
   readonly prompts?: readonly McpPromptDefinition[];
   readonly complete?: McpCompletionHandler;
+  /** Maximum concurrent in-flight POST RPC requests before returning 429 (default 32). */
+  readonly maxConcurrentRequests?: number;
+  /** Maximum POST request body bytes before returning 413 (default 1_000_000). */
+  readonly maxBodyBytes?: number;
 }
 
 interface JsonRpcRequest {
@@ -145,6 +150,9 @@ export class McpHttpServer {
   private readonly prompts: readonly McpPromptDefinition[];
   private readonly sseClients = new Set<http.ServerResponse>();
   private readonly subscriptions = new Set<string>();
+  private readonly maxConcurrentRequests: number;
+  private readonly maxBodyBytes: number;
+  private inFlightRequests = 0;
   private lifecycleGeneration = 0;
   private starting: Promise<string> | undefined;
   private server: http.Server | undefined;
@@ -156,6 +164,8 @@ export class McpHttpServer {
     this.resources = config.resources ?? [];
     this.resourceTemplates = config.resourceTemplates ?? [];
     this.prompts = config.prompts ?? [];
+    this.maxConcurrentRequests = Math.max(1, config.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS);
+    this.maxBodyBytes = Math.max(64, config.maxBodyBytes ?? MAX_BODY_BYTES);
     this.toolsByName = new Map(config.tools.map((tool) => [tool.name, tool]));
     this.resourcesByUri = new Map(this.resources.map((res) => [res.uri, res]));
     this.promptsByName = new Map(this.prompts.map((prompt) => [prompt.name, prompt]));
@@ -288,7 +298,9 @@ export class McpHttpServer {
 
   private hostAllowed(req: http.IncomingMessage): boolean {
     const host = req.headers.host;
-    if (typeof host !== 'string' || host.length === 0) { return true; }
+    if (typeof host !== 'string' || host.length === 0) {
+      return req.httpVersionMajor < 1 || (req.httpVersionMajor === 1 && req.httpVersionMinor < 1);
+    }
     const match = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i.exec(host);
     if (!match) { return false; }
     if (match[2] !== undefined && this.port !== undefined && Number(match[2]) !== this.port) {
@@ -350,7 +362,7 @@ export class McpHttpServer {
       }
       this.subscriptions.clear();
       this.closeAllSseClients();
-      res.writeHead(204);
+      res.writeHead(204, { 'MCP-Protocol-Version': headerVersion || DEFAULT_HANDSHAKE_VERSION });
       res.end();
       return;
     }
@@ -388,6 +400,18 @@ export class McpHttpServer {
       return;
     }
 
+    const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+    const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+    if (mediaType !== 'application/json') {
+      res.writeHead(415, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Unsupported Media Type: expected application/json' },
+      }));
+      return;
+    }
+
     const accept = typeof req.headers.accept === 'string' ? req.headers.accept.toLowerCase() : '';
     if (accept.length > 0
       && !accept.includes('application/json')
@@ -398,71 +422,103 @@ export class McpHttpServer {
       return;
     }
 
-    let raw: string;
-    try {
-      raw = await readBody(req, MAX_BODY_BYTES);
-    } catch (error: unknown) {
-      if (res.headersSent || res.destroyed) { return; }
-      if (error instanceof BodyTooLargeError) {
-        res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request body too large' } }));
-        return;
-      }
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request aborted' } }));
+    if (this.inFlightRequests >= this.maxConcurrentRequests) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '1' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32000, message: 'Too many concurrent requests' },
+      }));
       return;
     }
 
-    let payload: unknown;
+    let aborted = false;
+    const onReqClose = (): void => {
+      if (!req.complete) { aborted = true; }
+    };
+    const onResClose = (): void => {
+      if (!res.writableEnded) { aborted = true; }
+    };
+    req.on('close', onReqClose);
+    res.on('close', onResClose);
+    this.inFlightRequests++;
+
     try {
-      payload = JSON.parse(raw);
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
-      return;
-    }
-
-    const baseVersion = headerVersion || DEFAULT_HANDSHAKE_VERSION;
-
-    if (Array.isArray(payload)) {
-      if (payload.length === 0 || payload.length > MAX_BATCH_SIZE) {
-        res.writeHead(400, this.responseHeaders(baseVersion, false, { 'Content-Type': 'application/json' }));
-        res.end(JSON.stringify({
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32600, message: payload.length === 0 ? 'Empty JSON-RPC batch' : `Batch size exceeds limit (${MAX_BATCH_SIZE})` },
-        }));
+      let raw: string;
+      try {
+        raw = await readBody(req, this.maxBodyBytes);
+      } catch (error: unknown) {
+        if (aborted || res.headersSent || res.destroyed || res.writableEnded) { return; }
+        if (error instanceof BodyTooLargeError) {
+          res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request body too large' } }));
+          return;
+        }
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request aborted' } }));
         return;
       }
-      const responses: unknown[] = [];
-      let effectiveVersion = baseVersion;
-      let allStateless = true;
-      for (const item of payload) {
-        const outcome = await this.dispatch(item, baseVersion);
-        if (outcome.version) { effectiveVersion = outcome.version; }
-        if (!outcome.stateless) { allStateless = false; }
-        if (outcome.response !== undefined) { responses.push(outcome.response); }
+
+      if (aborted || res.headersSent || res.destroyed || res.writableEnded) { return; }
+
+      let payload: unknown;
+      try {
+        payload = JSON.parse(raw);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
+        return;
       }
-      if (responses.length === 0) {
-        res.writeHead(202, this.responseHeaders(effectiveVersion, allStateless));
+
+      const baseVersion = headerVersion || DEFAULT_HANDSHAKE_VERSION;
+
+      if (Array.isArray(payload)) {
+        if (payload.length === 0 || payload.length > MAX_BATCH_SIZE) {
+          res.writeHead(400, this.responseHeaders(baseVersion, false, { 'Content-Type': 'application/json' }));
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: payload.length === 0 ? 'Empty JSON-RPC batch' : `Batch size exceeds limit (${MAX_BATCH_SIZE})` },
+          }));
+          return;
+        }
+        const responses: unknown[] = [];
+        let effectiveVersion = baseVersion;
+        let allStateless = true;
+        for (const item of payload) {
+          if (aborted || res.destroyed || res.writableEnded) { return; }
+          const outcome = await this.dispatch(item, baseVersion);
+          if (outcome.version) { effectiveVersion = outcome.version; }
+          if (!outcome.stateless) { allStateless = false; }
+          if (outcome.response !== undefined) { responses.push(outcome.response); }
+        }
+        if (aborted || res.headersSent || res.destroyed || res.writableEnded) { return; }
+        if (responses.length === 0) {
+          res.writeHead(202, this.responseHeaders(effectiveVersion, allStateless));
+          res.end();
+          return;
+        }
+        res.writeHead(200, this.responseHeaders(effectiveVersion, allStateless, { 'Content-Type': 'application/json' }));
+        res.end(JSON.stringify(responses));
+        return;
+      }
+
+      const outcome = await this.dispatch(payload, baseVersion);
+      if (aborted || res.headersSent || res.destroyed || res.writableEnded) { return; }
+      const effectiveVersion = outcome.version ?? baseVersion;
+      const stateless = outcome.stateless === true;
+      if (outcome.response === undefined) {
+        res.writeHead(202, this.responseHeaders(effectiveVersion, stateless));
         res.end();
         return;
       }
-      res.writeHead(200, this.responseHeaders(effectiveVersion, allStateless, { 'Content-Type': 'application/json' }));
-      res.end(JSON.stringify(responses));
-      return;
+      res.writeHead(200, this.responseHeaders(effectiveVersion, stateless, { 'Content-Type': 'application/json' }));
+      res.end(JSON.stringify(outcome.response));
+    } finally {
+      req.off('close', onReqClose);
+      res.off('close', onResClose);
+      this.inFlightRequests--;
     }
-
-    const outcome = await this.dispatch(payload, baseVersion);
-    const effectiveVersion = outcome.version ?? baseVersion;
-    const stateless = outcome.stateless === true;
-    if (outcome.response === undefined) {
-      res.writeHead(202, this.responseHeaders(effectiveVersion, stateless));
-      res.end();
-      return;
-    }
-    res.writeHead(200, this.responseHeaders(effectiveVersion, stateless, { 'Content-Type': 'application/json' }));
-    res.end(JSON.stringify(outcome.response));
   }
 
   private capabilities(): Record<string, unknown> {
@@ -485,7 +541,17 @@ export class McpHttpServer {
       return { response: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } } };
     }
     const request = rawRequest as JsonRpcRequest;
-    if (request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
+    if (request.jsonrpc !== '2.0') {
+      return { response: { jsonrpc: '2.0', id: validIdOrNull(request.id), error: { code: -32600, message: 'Invalid Request' } } };
+    }
+    // Streamable HTTP: client JSON-RPC responses (no `method`, valid `id`,
+    // and exclusively `result` or `error`) are acknowledged with 202 Accepted.
+    const hasResult = Object.hasOwn(rawRequest, 'result');
+    const hasError = Object.hasOwn(rawRequest, 'error');
+    if (request.method === undefined && request.id !== undefined && isValidId(request.id) && (hasResult !== hasError)) {
+      return { stateless: false };
+    }
+    if (typeof request.method !== 'string') {
       return { response: { jsonrpc: '2.0', id: validIdOrNull(request.id), error: { code: -32600, message: 'Invalid Request' } } };
     }
     if (request.id !== undefined && !isValidId(request.id)) {
@@ -723,18 +789,25 @@ export class McpHttpServer {
         return reply({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown prompt: ${name}` } });
       }
       const rawArgs = isPlainObject(params['arguments']) ? params['arguments'] : {};
-      const entries: [string, string][] = [];
+      const stringArgs = Object.create(null) as Record<string, string>;
       for (const arg of prompt.arguments ?? []) {
+        if (arg.name === '__proto__' || arg.name === 'constructor' || arg.name === 'prototype') {
+          continue;
+        }
         const val = Object.hasOwn(rawArgs, arg.name) ? rawArgs[arg.name] : undefined;
         const text = typeof val === 'string' ? val : undefined;
         if (arg.required && (!text || text.trim().length === 0)) {
           return reply({ jsonrpc: '2.0', id, error: { code: -32602, message: `Missing required prompt argument: ${arg.name}` } });
         }
         if (text !== undefined) {
-          entries.push([arg.name, text]);
+          Object.defineProperty(stringArgs, arg.name, {
+            value: text,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
       }
-      const stringArgs: Record<string, string> = Object.fromEntries(entries);
       try {
         const result = await prompt.handler(stringArgs);
         return reply({ jsonrpc: '2.0', id, result });
@@ -817,9 +890,10 @@ async function closeServerForcefully(server: http.Server): Promise<void> {
 }
 
 function readBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
-  const contentLength = Number(req.headers['content-length']);
+  const rawLength = req.headers['content-length'];
+  const contentLength = typeof rawLength === 'string' && rawLength.trim().length > 0 ? Number(rawLength) : NaN;
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    req.resume();
+    req.pause();
     return Promise.reject(new BodyTooLargeError());
   }
   return new Promise((resolve, reject) => {
@@ -840,7 +914,7 @@ function readBody(req: http.IncomingMessage, maxBytes: number): Promise<string> 
     const onData = (chunk: Buffer): void => {
       total += chunk.length;
       if (total > maxBytes) {
-        req.resume();
+        req.pause();
         finish(new BodyTooLargeError());
         return;
       }

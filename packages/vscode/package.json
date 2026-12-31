@@ -26,16 +26,19 @@
   ],
   "main": "./out/extension.js",
   "activationEvents": [
+    "onStartupFinished",
     "workspaceContains:composer.json",
     "workspaceContains:config/bundles.php",
-    "workspaceContains:src/Kernel.php"
+    "workspaceContains:src/Kernel.php",
+    "workspaceContains:**/*.twig"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "The Symfony console is not run in an untrusted workspace, so bundle namespaces, routes, Stimulus controllers and components come from configuration files only.",
+      "description": "The Symfony console is not run in an untrusted workspace, so bundle namespaces, routes, Stimulus controllers and components come from configuration files only. Workspace overrides of wicker.console.command and wicker.mcp.enabled are ignored.",
       "restrictedConfigurations": [
-        "wicker.console.command"
+        "wicker.console.command",
+        "wicker.mcp.enabled"
       ]
     },
     "virtualWorkspaces": {

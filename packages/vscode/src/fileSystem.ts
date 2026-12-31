@@ -1,9 +1,10 @@
+import { realpath } from 'node:fs/promises';
 import * as vscode from 'vscode';
 
 import type { DirectoryEntry, FileStat, WickerFileSystem } from '@wicker/core';
 import { normalizeRootPath, toProjectPath } from '@wicker/core';
 
-import { enginePathOf } from './paths.js';
+import { enginePathOf, isRealPathContained } from './paths.js';
 
 const decoder = new TextDecoder('utf-8');
 
@@ -124,6 +125,32 @@ export class VsCodeFileSystem implements WickerFileSystem {
       }
     }
     return result;
+  }
+
+  /**
+   * Confirms a file does not escape the project root (or enter an ignored tree)
+   * via symlinks. Uses `realpath` on local `file:` workspaces and rejects
+   * symlinks on remote/virtual filesystems where local `realpath` cannot run.
+   */
+  async isContainedRealPath(absolutePath: string): Promise<boolean> {
+    const uri = this.toUri(absolutePath);
+    if (this.rootUri.scheme !== 'file' || uri.scheme !== 'file') {
+      try {
+        const stat = await vscode.workspace.fs.stat(uri);
+        return (stat.type & vscode.FileType.SymbolicLink) === 0;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const [realRoot, realTarget] = await Promise.all([
+        realpath(this.rootUri.fsPath),
+        realpath(uri.fsPath),
+      ]);
+      return isRealPathContained(realRoot, realTarget);
+    } catch {
+      return false;
+    }
   }
 
   /** Builds a URI for a path, keeping the workspace's scheme and authority. */

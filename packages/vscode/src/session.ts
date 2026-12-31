@@ -248,9 +248,10 @@ export class ProjectSession implements vscode.Disposable {
   static async create(
     folder: vscode.WorkspaceFolder,
     memory: ConsoleMemory,
+    detected?: { readonly fileSystem: VsCodeFileSystem; readonly project: SymfonyProject },
   ): Promise<ProjectSession | undefined> {
-    const fileSystem = new VsCodeFileSystem(folder.uri);
-    const project = await discoverSymfonyProject(fileSystem, enginePathOf(folder.uri));
+    const fileSystem = detected?.fileSystem ?? new VsCodeFileSystem(folder.uri);
+    const project = detected?.project ?? await discoverSymfonyProject(fileSystem, enginePathOf(folder.uri));
     if (project === undefined) {
       return undefined;
     }

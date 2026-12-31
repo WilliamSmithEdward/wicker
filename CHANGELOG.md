@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.2.1
+
+### Fixed
+
+- **MCP server visibility in VS Code Customizations:** Added `onStartupFinished`
+  and `workspaceContains:**/*.twig` activation events so `Wicker Symfony & Twig`
+  appears immediately under **Chat: Open Customizations -> MCP Servers** without
+  first running `MCP: List Servers`. Startup workspace probing now checks for
+  Symfony project markers before showing indexing progress, keeping non-Symfony
+  workspaces quiet at startup.
+- **Untrusted workspace protection:** Restricted `wicker.mcp.enabled` in
+  `capabilities.untrustedWorkspaces.restrictedConfigurations` so untrusted
+  workspace settings cannot override the user's MCP preference.
+- **Loopback HTTP & MCP Streamable HTTP hardening:** Enforced `415 Unsupported
+  Media Type` on non-JSON `POST` requests, bounded concurrent `POST` requests
+  with `429 Too Many Requests`, acknowledged client JSON-RPC responses with
+  `202 Accepted`, required the HTTP/1.1 `Host` header, echoed
+  `MCP-Protocol-Version` on `DELETE 204`, paused oversized request streams
+  before returning `413` with `Connection: close`, cleaned up aborted in-flight
+  requests on socket close, and isolated `prompts/get` arguments on a
+  null-prototype object.
+- **Case-insensitive path exclusion and symlink containment:** Made
+  `inIgnoredDirectory()` case-insensitive across `vendor`, `var`, `node_modules`,
+  `.git`, and `public/`, and verified `realpath` containment before on-demand
+  closed-file diagnostics reads so symlinks escaping the project root are
+  rejected.
+
 ## 1.2.0
 
 ### Added

@@ -2,7 +2,7 @@
   "name": "wicker",
   "displayName": "Wicker: Symfony & Twig Tooling",
   "description": "Symfony, Twig, Stimulus, AssetMapper and UX Components tooling, plus a built-in MCP server for VS Code AI agents.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publisher": "WilliamSmithE",
   "license": "MIT",
   "repository": {
@@ -590,7 +590,7 @@
     "vsix": "npm run build && node scripts/package.mjs"
   },
   "dependencies": {
-    "@wicker/core": "1.2.0"
+    "@wicker/core": "1.2.1"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",

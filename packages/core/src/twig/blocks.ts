@@ -7,6 +7,8 @@ import { lexTwigRegions } from './twigLexer.js';
 export interface TwigBlock {
   readonly name: string;
   readonly nameRange: OffsetRange;
+  /** Offset of the optional matching block name inside `{% endblock name %}`. */
+  readonly endNameRange?: OffsetRange;
   /** From the opening tag to the end of its `endblock`, or of the tag alone in the inline form. */
   readonly range: OffsetRange;
   /** How many blocks enclose this one. */
@@ -15,6 +17,12 @@ export interface TwigBlock {
   readonly embed?: string;
   /** The component an enclosing `{% component %}` names, when the block overrides a component slot; empty when dynamic. */
   readonly component?: string;
+}
+
+/** A literal `block('name')` or `block('name', _self)` call targeting a block on this template chain. */
+export interface TwigBlockCall {
+  readonly name: string;
+  readonly range: OffsetRange;
 }
 
 /** An `{% embed %}` and the template it takes its blocks from. */
@@ -45,6 +53,7 @@ interface Structure {
   readonly embeds: readonly TwigEmbed[];
   readonly componentTags: readonly TwigComponentTag[];
   readonly blockCalls: readonly string[];
+  readonly blockCallRanges: readonly TwigBlockCall[];
   readonly dynamicBlockCall: boolean;
   readonly selfFormTheme: boolean;
   readonly uses: readonly TwigUseClause[];
@@ -80,6 +89,9 @@ export function twigComponentTags(source: string): readonly TwigComponentTag[] {
  */
 export function twigBlockCalls(source: string): readonly string[] { return structure(source).blockCalls; }
 
+/** Exact inner-string ranges of literal `block('name')` / `block('name', _self)` calls. */
+export function twigBlockCallRanges(source: string): readonly TwigBlockCall[] { return structure(source).blockCallRanges; }
+
 /** True when the template calls `block(expr)` on itself with a non-literal block name. */
 export function hasDynamicBlockCall(source: string): boolean { return structure(source).dynamicBlockCall; }
 
@@ -97,6 +109,7 @@ function parse(source: string): Structure {
   const embeds: TwigEmbed[] = [];
   const componentTags: TwigComponentTag[] = [];
   const blockCallSet = new Set<string>();
+  const blockCallRanges: TwigBlockCall[] = [];
   const uses: TwigUseClause[] = [];
   let dynamicBlockCall = false;
   let selfFormTheme = false;
@@ -108,7 +121,7 @@ function parse(source: string): Structure {
       if (verbatim) { continue; }
       const hit = source.indexOf('block', region.innerStart);
       if (hit === -1 || hit >= region.innerEnd) { continue; }
-      if (collectBlockCalls(tokenizeTwigExpression(source, region.innerStart, region.innerEnd), blockCallSet)) {
+      if (collectBlockCalls(tokenizeTwigExpression(source, region.innerStart, region.innerEnd), blockCallSet, blockCallRanges)) {
         dynamicBlockCall = true;
       }
       continue;
@@ -121,7 +134,7 @@ function parse(source: string): Structure {
     if (tag.value === 'endverbatim') { verbatim = false; continue; }
     if (verbatim) { continue; }
 
-    if (collectBlockCalls(tokens, blockCallSet)) {
+    if (collectBlockCalls(tokens, blockCallSet, blockCallRanges)) {
       dynamicBlockCall = true;
     }
 
@@ -175,7 +188,11 @@ function parse(source: string): Structure {
       const index = lastIndex(frames, 'block');
       if (index === -1) { continue; }
       const [frame] = frames.splice(index, 1) as [Extract<Frame, { kind: 'block' }>];
-      blocks.push(closed(frame, region.end));
+      const endToken = tokens[1];
+      const endNameRange = endToken?.kind === 'name' && endToken.value === frame.name
+        ? { start: endToken.start, end: endToken.end }
+        : undefined;
+      blocks.push(closed(frame, region.end, endNameRange));
     } else if (tag.value === 'embed') {
       const name = tokens[1];
       frames.push({ kind: 'embed', template: name?.kind === 'string' ? name.value.slice(1, -1) : '', start: region.start });
@@ -205,11 +222,15 @@ function parse(source: string): Structure {
   blocks.sort((left, right) => left.range.start - right.range.start);
   embeds.sort((left, right) => left.range.start - right.range.start);
   componentTags.sort((left, right) => left.range.start - right.range.start);
-  return { blocks, embeds, componentTags, blockCalls: [...blockCallSet], dynamicBlockCall, selfFormTheme, uses, hasDynamicUse };
+  return { blocks, embeds, componentTags, blockCalls: [...blockCallSet], blockCallRanges, dynamicBlockCall, selfFormTheme, uses, hasDynamicUse };
 }
 
 /** Collects literal `block('name')` calls and returns true if any dynamic `block(expr)` call appeared. */
-function collectBlockCalls(tokens: readonly { kind: string; value: string }[], into: Set<string>): boolean {
+function collectBlockCalls(
+  tokens: readonly { kind: string; value: string; start: number; end: number }[],
+  into: Set<string>,
+  rangesInto: TwigBlockCall[],
+): boolean {
   let hasBlock = false;
   for (let i = 0; i + 2 < tokens.length; i++) {
     if (tokens[i]!.kind === 'name' && tokens[i]!.value === 'block' && tokens[i + 1]?.value === '(') {
@@ -278,11 +299,14 @@ function collectBlockCalls(tokens: readonly { kind: string; value: string }[], i
     );
     if (!targetsSelf) { continue; }
     const first = ranges[0]!;
-    if (first.end - first.start === 1 && tokens[first.start]?.kind === 'string' && tokens[first.start]!.value.length >= 3) {
-      const raw = tokens[first.start]!.value;
+    const firstToken = tokens[first.start];
+    if (first.end - first.start === 1 && firstToken?.kind === 'string' && firstToken.value.length >= 3) {
+      const raw = firstToken.value;
       const quote = raw[0];
       if ((quote === "'" || quote === '"') && raw[raw.length - 1] === quote && !(quote === '"' && raw.includes('#{'))) {
-        into.add(raw.slice(1, -1));
+        const blockName = raw.slice(1, -1);
+        into.add(blockName);
+        rangesInto.push({ name: blockName, range: { start: firstToken.start + 1, end: firstToken.end - 1 } });
         continue;
       }
     }
@@ -291,11 +315,12 @@ function collectBlockCalls(tokens: readonly { kind: string; value: string }[], i
   return dynamic;
 }
 
-function closed(frame: Extract<Frame, { kind: 'block' }>, end: number): TwigBlock {
+function closed(frame: Extract<Frame, { kind: 'block' }>, end: number, endNameRange?: OffsetRange): TwigBlock {
   const { name, nameRange, depth, embed, component, start } = frame;
   return {
     name,
     nameRange,
+    ...(endNameRange === undefined ? {} : { endNameRange }),
     depth,
     range: { start, end },
     ...(embed === undefined ? {} : { embed }),

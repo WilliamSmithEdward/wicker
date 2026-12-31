@@ -61,6 +61,10 @@ export interface RouteCall {
   readonly arguments?: OffsetRange;
   /** The keys the hash names; absent when the argument is not a literal hash, so nothing is known. */
   readonly keys?: readonly string[];
+  /** Character offset right after the route name argument (after its closing quote), for inserting a parameter map. */
+  readonly firstArgEnd?: number;
+  /** True when the route name argument was passed as a named parameter (`name: '...'` / `route: '...'`). */
+  readonly firstArgNamed?: boolean;
 }
 const kebab = (name: string): string => name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
 export const stimulusHtmlName = kebab;
@@ -213,7 +217,12 @@ function scanTwigHelperCalls(
     const resolvedName = helperKind === 'controller' ? normalizeStimulusControllerName(name) : name;
     const ref: FrontendReference = { kind: helperKind, name: resolvedName, range: firstRange };
     references.push(ref);
-    if (helperKind === 'route') { routeReferences.push(ref); routeCalls.push(routeCall(name, firstRange, args[1], references)); i = end; continue; }
+    if (helperKind === 'route') {
+      routeReferences.push(ref);
+      routeCalls.push(routeCall(name, firstRange, args[1], references, first.end, headIsNamed));
+      i = end;
+      continue;
+    }
     if (helper === 'asset' || helper === 'importmap') { i = end; continue; }
     recordStimulusHelperArguments(helper, resolvedName, args, source, references, bindings);
   }
@@ -384,17 +393,21 @@ function scanHtmlTags(
  * passes nothing. An unclosed hash is still being typed and counts to its end.
  */
 function routeCall(name: string, nameRange: OffsetRange, argument: readonly TwigExpressionToken[] | undefined,
-  references: FrontendReference[]): RouteCall {
+  references: FrontendReference[], firstArgEnd?: number, firstArgNamed?: boolean): RouteCall {
+  const extra = {
+    ...(firstArgEnd === undefined ? {} : { firstArgEnd }),
+    ...(firstArgNamed ? { firstArgNamed: true } : {}),
+  };
   const open = argument?.[0];
-  if (argument === undefined || open === undefined) { return { name, nameRange, keys: [] }; }
-  if (open.value !== '{') { return { name, nameRange }; }
+  if (argument === undefined || open === undefined) { return { name, nameRange, keys: [], ...extra }; }
+  if (open.value !== '{') { return { name, nameRange, ...extra }; }
   let depth = 0, close: number | undefined;
   for (let index = 0; index < argument.length; index++) {
     const value = argument[index]!.value;
     if (value === '{' || value === '[' || value === '(') { depth++; }
     else if ((value === '}' || value === ']' || value === ')') && --depth === 0) { close = index; break; }
   }
-  if (close !== undefined && close !== argument.length - 1) { return { name, nameRange }; }
+  if (close !== undefined && close !== argument.length - 1) { return { name, nameRange, ...extra }; }
   const keys: string[] = [];
   for (const entry of splitTwigTokens(argument.slice(1, close), ',')) {
     const key = entry[0];
@@ -405,7 +418,7 @@ function routeCall(name: string, nameRange: OffsetRange, argument: readonly Twig
       range: key.kind === 'string' ? { start: key.start + 1, end: key.end - 1 } : { start: key.start, end: key.end } });
   }
   const last = argument[close ?? argument.length - 1]!;
-  return { name, nameRange, keys, arguments: { start: open.end, end: close === undefined ? last.end : last.start } };
+  return { name, nameRange, keys, arguments: { start: open.end, end: close === undefined ? last.end : last.start }, ...extra };
 }
 
 function helperArguments(args: readonly (readonly TwigExpressionToken[])[], helper: string): readonly (readonly TwigExpressionToken[])[] {

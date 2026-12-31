@@ -34,11 +34,17 @@ function scan(source: string): readonly PhpRouteCall[] {
     if (close === undefined) { break; }
     const args = splitTopLevel(tokens.slice(at + 2, close));
     const first = selectArg(args, 0, 'route');
-    const name = first?.[0];
-    if (first?.length !== 1 || name?.kind !== 'string' || name.value === undefined) { at = close; continue; }
+    const name = first?.tokens[0];
+    if (first?.tokens.length !== 1 || name?.kind !== 'string' || name.value === undefined) { at = close; continue; }
     const second = selectArg(args, 1, 'parameters');
     const nameRange = { start: name.contentStart ?? name.start, end: name.contentEnd ?? name.end };
-    calls.push({ name: name.value, nameRange, ...passed(second) });
+    calls.push({
+      name: name.value,
+      nameRange,
+      firstArgEnd: name.end,
+      ...(first.named ? { firstArgNamed: true } : {}),
+      ...passed(second?.tokens),
+    });
     at = close;
   }
   return calls;
@@ -49,13 +55,13 @@ function selectArg(
   args: readonly (readonly PhpToken[])[],
   position: number,
   acceptedName: string,
-): readonly PhpToken[] | undefined {
+): { readonly tokens: readonly PhpToken[]; readonly named: boolean } | undefined {
   let positionalIndex = 0;
   let positionalMatch: readonly PhpToken[] | undefined;
   for (const arg of args) {
     if (arg[0]?.kind === 'identifier' && arg[1]?.text === ':') {
       if (arg[0].text.toLowerCase() === acceptedName) {
-        return arg.slice(2);
+        return { tokens: arg.slice(2), named: true };
       }
       continue;
     }
@@ -64,7 +70,7 @@ function selectArg(
     }
     positionalIndex++;
   }
-  return positionalMatch;
+  return positionalMatch === undefined ? undefined : { tokens: positionalMatch, named: false };
 }
 
 /** The keys a second argument passes, when it is a literal array whose every entry is a literal key. */

@@ -11,6 +11,7 @@ import './twigBlocks.test.js';
 import './liveComponents.test.js';
 import './twigComponents.test.js';
 import './frontend.test.js';
+import './dxFeatures.test.js';
 import './mcp.test.js';
 import './console.test.js';
 import type { WickerApi } from '../extension.js';

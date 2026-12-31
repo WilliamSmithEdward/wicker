@@ -318,12 +318,52 @@
     "colors": [
       {
         "id": "wicker.stimulusMember",
-        "description": "Stimulus members a controller declares: value, target and outlet names.",
+        "description": "Legacy fallback color for Stimulus members in controllers.",
         "defaults": {
           "dark": "#4EC9B0",
           "light": "#267F99",
           "highContrast": "#4EC9B0",
           "highContrastLight": "#267F99"
+        }
+      },
+      {
+        "id": "wicker.stimulusTarget",
+        "description": "Stimulus targets in JS/TS controllers (static targets, this.*Target, this.*Targets, this.has*Target, and target callbacks).",
+        "defaults": {
+          "dark": "#4EC9B0",
+          "light": "#0B7285",
+          "highContrast": "#4EC9B0",
+          "highContrastLight": "#0B7285"
+        }
+      },
+      {
+        "id": "wicker.stimulusValue",
+        "description": "Stimulus values in JS/TS controllers (static values, this.*Value, this.has*Value, and *ValueChanged callbacks).",
+        "defaults": {
+          "dark": "#F2B866",
+          "light": "#B35900",
+          "highContrast": "#FFD166",
+          "highContrastLight": "#9A4800"
+        }
+      },
+      {
+        "id": "wicker.stimulusClass",
+        "description": "Stimulus logical CSS classes in JS/TS controllers (static classes, this.*Class, this.*Classes, and this.has*Class).",
+        "defaults": {
+          "dark": "#D69CE3",
+          "light": "#8E24AA",
+          "highContrast": "#E2A9F3",
+          "highContrastLight": "#6A1B9A"
+        }
+      },
+      {
+        "id": "wicker.stimulusOutlet",
+        "description": "Stimulus outlets in JS/TS controllers (static outlets, this.*Outlet, this.*Outlets, this.has*Outlet, and outlet callbacks).",
+        "defaults": {
+          "dark": "#56C2FF",
+          "light": "#005FB8",
+          "highContrast": "#67C7FF",
+          "highContrastLight": "#004A99"
         }
       },
       {
@@ -411,6 +451,17 @@
           ],
           "default": "warning",
           "markdownDescription": "How to report, in a Live Component's template, a `data-model` naming no `#[LiveProp]` or one that is not writable, and a `live_action()` or `data-live-action-param` naming no `#[LiveAction]`. Each is refused at runtime without a word. Suspended while the component list is being rebuilt."
+        },
+        "wicker.diagnostics.componentProblems": {
+          "type": "string",
+          "enum": [
+            "error",
+            "warning",
+            "information",
+            "off"
+          ],
+          "default": "warning",
+          "markdownDescription": "How to report Twig Component problems: unknown `<twig:...>` / `component()` names, anonymous component invocations missing a required `{% props %}` argument without a default, and `<twig:block>` or `{% component %} {% block %}` slots targeting a block the component does not define."
         },
         "wicker.diagnostics.unknownStimulusMember": {
           "type": "string",

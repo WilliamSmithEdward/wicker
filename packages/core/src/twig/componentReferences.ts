@@ -1,8 +1,8 @@
 import type { OffsetRange } from '../php/templateReferences.js';
 
-import { literalTwigString } from './contextSyntax.js';
+import { literalTwigString, splitTwigTokens, twigContextMap } from './contextSyntax.js';
 import { scanTwigCallables } from './callables.js';
-import { tokenizeTwigExpression } from './expressionLexer.js';
+import { tokenizeTwigExpression, type TwigExpressionToken } from './expressionLexer.js';
 import { lexTwigRegions } from './twigLexer.js';
 
 export interface ComponentReference {
@@ -14,21 +14,102 @@ export interface ComponentReference {
   readonly hasValue?: boolean;
 }
 
+export interface ComponentPropUsage {
+  readonly name: string;
+  readonly range: OffsetRange;
+  readonly valuePreview?: string;
+}
+
 export interface ComponentUsage {
   readonly name: string;
   readonly range: OffsetRange;
   readonly closing?: boolean;
+  readonly props?: readonly ComponentPropUsage[];
+}
+
+export interface ComponentSlotUsage {
+  readonly component: string;
+  readonly name: string;
+  readonly range: OffsetRange;
+}
+
+export interface ComponentScanResult {
+  readonly usages: readonly ComponentUsage[];
+  readonly slots: readonly ComponentSlotUsage[];
+}
+
+const MAX_VALUE_PREVIEW = 40;
+
+function trimPreview(raw: string): string | undefined {
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (collapsed.length === 0) { return undefined; }
+  return collapsed.length <= MAX_VALUE_PREVIEW ? collapsed : `${collapsed.slice(0, MAX_VALUE_PREVIEW - 1)}…`;
+}
+
+/** Extracts literal prop keys (and short literal value previews) from a Twig mapping token slice. */
+function propsFromTwigMap(source: string, mapTokens: readonly TwigExpressionToken[]): readonly ComponentPropUsage[] {
+  const parsed = twigContextMap(mapTokens);
+  if (!parsed || parsed.keys.length === 0) { return []; }
+  const result: ComponentPropUsage[] = [];
+  for (const key of parsed.keys) {
+    // Capture a short literal preview right after the key's `:` when simple.
+    let preview: string | undefined;
+    const colon = mapTokens.findIndex((tok) => tok.start >= key.range.end && tok.value === ':');
+    const val = colon >= 0 ? mapTokens[colon + 1] : undefined;
+    const afterVal = colon >= 0 ? mapTokens[colon + 2] : undefined;
+    if (val !== undefined && (afterVal === undefined || afterVal.value === ',' || afterVal.value === '}')) {
+      preview = trimPreview(source.slice(val.start, val.end));
+    }
+    result.push({ name: key.name, range: key.range, ...(preview === undefined ? {} : { valuePreview: preview }) });
+  }
+  return result;
+}
+
+/** Extracts props passed to `component('Name', { ... })` (positional 2nd arg or `props:` named arg). */
+function propsFromComponentCall(
+  source: string,
+  tokens: readonly TwigExpressionToken[],
+  openParenIndex: number,
+): readonly ComponentPropUsage[] {
+  let depth = 0;
+  let close = -1;
+  for (let i = openParenIndex; i < tokens.length; i++) {
+    const val = tokens[i]!.value;
+    if (val === '(' || val === '[' || val === '{') { depth++; }
+    else if (val === ')' || val === ']' || val === '}') {
+      depth--;
+      if (depth === 0 && val === ')') { close = i; break; }
+    }
+  }
+  if (close === -1) { return []; }
+  const args = splitTwigTokens(tokens.slice(openParenIndex + 1, close), ',');
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg[0]?.kind === 'name' && [':', '='].includes(arg[1]?.value ?? '')) {
+      if (arg[0].value === 'props') {
+        return propsFromTwigMap(source, arg.slice(2));
+      }
+    } else if (i === 1) {
+      return propsFromTwigMap(source, arg);
+    }
+  }
+  return [];
 }
 
 /**
- * Scans every literal Twig component reference in a template:
- * `<twig:Name>`, `component('Name')`, and `{% component 'Name' %}`.
+ * Scans every literal Twig component usage (`<twig:Name>`, `component('Name')`,
+ * `{% component 'Name' %}`), the props passed at each call site, and any slot
+ * overrides (`<twig:block name="...">` inside `<twig:Name>`, or `{% block %}`
+ * directly inside `{% component 'Name' %}`).
  */
-export function scanComponentReferences(source: string): readonly ComponentUsage[] {
-  if (source.length > 512 * 1024) { return []; }
+export function scanComponentDetails(source: string): ComponentScanResult {
+  if (source.length > 512 * 1024) { return { usages: [], slots: [] }; }
   const usages: ComponentUsage[] = [];
+  const slots: ComponentSlotUsage[] = [];
   const regions = lexTwigRegions(source);
   const masked: string[] = [];
+  const twigComponentStack: string[] = [];
+  let embedDepth = 0;
   let verbatim = false;
   let functionCallStarts: Set<number> | undefined;
 
@@ -40,6 +121,20 @@ export function scanComponentReferences(source: string): readonly ComponentUsage
     if (tag === 'endverbatim') { verbatim = false; masked.push(' '.repeat(text.length)); continue; }
     if (verbatim) { masked.push(' '.repeat(text.length)); continue; }
     if (tag === 'verbatim') { verbatim = true; masked.push(' '.repeat(text.length)); continue; }
+
+    if (tag === 'embed') { embedDepth++; }
+    else if (tag === 'endembed') { embedDepth = Math.max(0, embedDepth - 1); }
+    else if (tag === 'endcomponent') { twigComponentStack.pop(); }
+    else if (tag === 'block' && twigComponentStack.length > 0 && embedDepth === 0) {
+      const blockName = tokens[1];
+      if (blockName?.kind === 'name') {
+        slots.push({
+          component: twigComponentStack[twigComponentStack.length - 1]!,
+          name: blockName.value,
+          range: { start: blockName.start, end: blockName.end },
+        });
+      }
+    }
 
     for (let at = 0; at < tokens.length; at++) {
       if (tokens[at]?.value !== 'component') { continue; }
@@ -65,13 +160,29 @@ export function scanComponentReferences(source: string): readonly ComponentUsage
       }
       const name = literalTwigString(token);
       if (name !== undefined && name.length > 0 && !name.includes('#{')) {
-        usages.push({ name, range: { start: token.start + 1, end: token.end - 1 } });
+        let props: readonly ComponentPropUsage[] = [];
+        if (functionCall) {
+          props = propsFromComponentCall(source, tokens, at + 1);
+        } else {
+          twigComponentStack.push(name);
+          if (tokens[nameAt + 1]?.value === 'with') {
+            let tail = tokens.slice(nameAt + 2);
+            if (tail.at(-1)?.value === 'only') { tail = tail.slice(0, -1); }
+            props = propsFromTwigMap(source, tail);
+          }
+        }
+        usages.push({
+          name,
+          range: { start: token.start + 1, end: token.end - 1 },
+          ...(props.length > 0 ? { props } : {}),
+        });
       }
     }
     masked.push(region.kind === 'text' ? text : ' '.repeat(text.length));
   }
 
   const html = masked.join('');
+  const htmlComponentStack: string[] = [];
   for (let at = 0; at < html.length; at++) {
     if (html.startsWith('<!--', at)) {
       const end = html.indexOf('-->', at + 4);
@@ -86,23 +197,100 @@ export function scanComponentReferences(source: string): readonly ComponentUsage
     while (/[\w:.-]/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
     const tag = html.slice(tagStart, cursor);
     if (tag.length === 0) { continue; }
-    if (tag.startsWith('twig:') && !['twig:block', 'twig:component'].includes(tag)) {
+
+    const isComponentTag = tag.startsWith('twig:') && !['twig:block', 'twig:component'].includes(tag);
+    const isBlockTag = tag === 'twig:block';
+    const props: ComponentPropUsage[] = [];
+    let blockSlot: { name: string; range: OffsetRange } | undefined;
+    let selfClosing = false;
+
+    while (cursor < html.length && html[cursor] !== '>' && html[cursor] !== '<') {
+      while (/\s/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+      if (html[cursor] === '/' && html[cursor + 1] === '>') {
+        selfClosing = true;
+        cursor++;
+        break;
+      }
+      if (html[cursor] === '>' || html[cursor] === '<' || cursor >= html.length) { break; }
+      const dynamicBind = html[cursor] === ':';
+      if (dynamicBind) {
+        cursor++;
+        if (cursor >= html.length || html[cursor] === '>' || html[cursor] === '<') { break; }
+      }
+      const attrStart = cursor;
+      while (/[\w:.-]/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+      if (cursor === attrStart) { cursor++; continue; }
+      const attrName = html.slice(attrStart, cursor);
+      const attrRange: OffsetRange = { start: attrStart, end: cursor };
+
+      while (/\s/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+      let rawValue: string | undefined;
+      let valueInnerRange: OffsetRange | undefined;
+      if (html[cursor] === '=') {
+        cursor++;
+        while (/\s/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+        const quote = html[cursor];
+        if (quote === '"' || quote === "'") {
+          const innerStart = cursor + 1;
+          cursor++;
+          while (cursor < html.length && html[cursor] !== quote) { cursor++; }
+          const innerEnd = cursor;
+          rawValue = source.slice(innerStart, innerEnd);
+          valueInnerRange = { start: innerStart, end: innerEnd };
+          if (cursor < html.length) { cursor++; }
+        } else {
+          const valStart = cursor;
+          while (cursor < html.length && !/[\s/>]/.test(html[cursor]!)) { cursor++; }
+          rawValue = source.slice(valStart, cursor);
+          valueInnerRange = { start: valStart, end: cursor };
+        }
+      }
+
+      if (isComponentTag && !closing) {
+        const preview = rawValue !== undefined ? trimPreview(dynamicBind ? `:${rawValue}` : rawValue) : undefined;
+        props.push({ name: attrName, range: attrRange, ...(preview === undefined ? {} : { valuePreview: preview }) });
+      } else if (isBlockTag && !closing && attrName === 'name' && rawValue !== undefined && valueInnerRange !== undefined) {
+        const trimmed = rawValue.trim();
+        if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(trimmed)) {
+          const lead = rawValue.indexOf(trimmed);
+          blockSlot = {
+            name: trimmed,
+            range: { start: valueInnerRange.start + lead, end: valueInnerRange.start + lead + trimmed.length },
+          };
+        }
+      }
+    }
+
+    if (isComponentTag) {
       const name = tag.slice(5);
       if (name.length > 0) {
-        usages.push({ name, range: { start: tagStart + 5, end: cursor }, ...(closing ? { closing: true } : {}) });
+        usages.push({
+          name,
+          range: { start: tagStart + 5, end: tagStart + tag.length },
+          ...(closing ? { closing: true } : props.length > 0 ? { props } : {}),
+        });
+        if (closing) {
+          for (let i = htmlComponentStack.length - 1; i >= 0; i--) {
+            if (htmlComponentStack[i] === name) {
+              htmlComponentStack.splice(i);
+              break;
+            }
+          }
+        } else if (!selfClosing) {
+          htmlComponentStack.push(name);
+        }
       }
+    } else if (isBlockTag && !closing && blockSlot !== undefined && htmlComponentStack.length > 0) {
+      slots.push({
+        component: htmlComponentStack[htmlComponentStack.length - 1]!,
+        name: blockSlot.name,
+        range: blockSlot.range,
+      });
     }
-    while (cursor < html.length && html[cursor] !== '>' && html[cursor] !== '<') {
-      const ch = html[cursor]!;
-      if (ch === '"' || ch === "'") {
-        cursor++;
-        while (cursor < html.length && html[cursor] !== ch) { cursor++; }
-      }
-      cursor++;
-    }
+
     at = html[cursor] === '<' ? cursor - 1 : cursor;
     const lowerTag = tag.toLowerCase();
-    if (!closing && (lowerTag === 'script' || lowerTag === 'style')) {
+    if (!closing && !selfClosing && (lowerTag === 'script' || lowerTag === 'style')) {
       const pattern = lowerTag === 'script' ? /<\/script\b/gi : /<\/style\b/gi;
       pattern.lastIndex = Math.max(0, at);
       const endMatch = pattern.exec(html);
@@ -110,7 +298,118 @@ export function scanComponentReferences(source: string): readonly ComponentUsage
     }
   }
   usages.sort((a, b) => a.range.start - b.range.start);
-  return usages;
+  slots.sort((a, b) => a.range.start - b.range.start);
+  return { usages, slots };
+}
+
+/**
+ * Scans every literal Twig component reference in a template:
+ * `<twig:Name>`, `component('Name')`, and `{% component 'Name' %}`.
+ */
+export function scanComponentReferences(source: string): readonly ComponentUsage[] {
+  return scanComponentDetails(source).usages;
+}
+
+/**
+ * Returns the `<twig:block name="...">` slot under `offset` (including empty
+ * or partially typed names for completion), paired with its enclosing
+ * `<twig:Component>` name.
+ */
+export function componentSlotReferenceAt(source: string, offset: number): ComponentSlotUsage | undefined {
+  if (source.length > 512 * 1024) { return undefined; }
+  const regions = lexTwigRegions(source);
+  const masked: string[] = [];
+  let verbatim = false;
+  for (const region of regions) {
+    const text = source.slice(region.start, region.end);
+    const tokens = region.kind === 'statement' ? tokenizeTwigExpression(source, region.innerStart, region.innerEnd) : [];
+    const tag = tokens[0]?.value;
+    if (offset >= region.start && offset < region.end && (verbatim || region.kind !== 'text')) { return undefined; }
+    if (tag === 'endverbatim') { verbatim = false; masked.push(' '.repeat(text.length)); continue; }
+    if (verbatim) { masked.push(' '.repeat(text.length)); continue; }
+    if (tag === 'verbatim') { verbatim = true; masked.push(' '.repeat(text.length)); continue; }
+    masked.push(region.kind === 'text' ? text : ' '.repeat(text.length));
+  }
+  const html = masked.join('');
+  const stack: string[] = [];
+  for (let at = 0; at < html.length; at++) {
+    if (html.startsWith('<!--', at)) {
+      const end = html.indexOf('-->', at + 4);
+      at = end < 0 ? html.length : end + 2;
+      continue;
+    }
+    if (html[at] !== '<') { continue; }
+    let cursor = at + 1;
+    const closing = html[cursor] === '/';
+    if (closing) { cursor++; }
+    const tagStart = cursor;
+    while (/[\w:.-]/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+    const tag = html.slice(tagStart, cursor);
+    if (tag.length === 0) { continue; }
+    const isComponentTag = tag.startsWith('twig:') && !['twig:block', 'twig:component'].includes(tag);
+    const isBlockTag = tag === 'twig:block';
+    let selfClosing = false;
+
+    while (cursor < html.length && html[cursor] !== '>' && html[cursor] !== '<') {
+      while (/\s/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+      if (html[cursor] === '/' && html[cursor + 1] === '>') { selfClosing = true; cursor++; break; }
+      if (html[cursor] === '>' || html[cursor] === '<' || cursor >= html.length) { break; }
+      if (html[cursor] === ':') { cursor++; }
+      const attrStart = cursor;
+      while (/[\w:.-]/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+      if (cursor === attrStart) { cursor++; continue; }
+      const attrName = html.slice(attrStart, cursor);
+      while (/\s/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+      if (html[cursor] !== '=') { continue; }
+      cursor++;
+      while (/\s/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+      const quote = html[cursor];
+      if (quote === '"' || quote === "'") {
+        const innerStart = cursor + 1;
+        cursor++;
+        while (cursor < html.length && html[cursor] !== quote) { cursor++; }
+        const innerEnd = cursor;
+        if (isBlockTag && !closing && attrName === 'name' && stack.length > 0 && offset >= innerStart && offset <= innerEnd) {
+          const val = source.slice(innerStart, innerEnd);
+          if (/^[a-zA-Z0-9_]*$/.test(val)) {
+            return { component: stack[stack.length - 1]!, name: val, range: { start: innerStart, end: innerEnd } };
+          }
+        }
+        if (cursor < html.length) { cursor++; }
+      } else {
+        const valStart = cursor;
+        while (cursor < html.length && !/[\s/>]/.test(html[cursor]!)) { cursor++; }
+        if (isBlockTag && !closing && attrName === 'name' && stack.length > 0 && offset >= valStart && offset <= cursor) {
+          const val = source.slice(valStart, cursor);
+          if (/^[a-zA-Z0-9_]*$/.test(val)) {
+            return { component: stack[stack.length - 1]!, name: val, range: { start: valStart, end: cursor } };
+          }
+        }
+      }
+    }
+
+    if (isComponentTag) {
+      const name = tag.slice(5);
+      if (name.length > 0) {
+        if (closing) {
+          for (let i = stack.length - 1; i >= 0; i--) {
+            if (stack[i] === name) { stack.splice(i); break; }
+          }
+        } else if (!selfClosing) {
+          stack.push(name);
+        }
+      }
+    }
+    at = html[cursor] === '<' ? cursor - 1 : cursor;
+    const lowerTag = tag.toLowerCase();
+    if (!closing && !selfClosing && (lowerTag === 'script' || lowerTag === 'style')) {
+      const pattern = lowerTag === 'script' ? /<\/script\b/gi : /<\/style\b/gi;
+      pattern.lastIndex = Math.max(0, at);
+      const endMatch = pattern.exec(html);
+      at = endMatch === null ? html.length : endMatch.index - 1;
+    }
+  }
+  return undefined;
 }
 
 /** HTML-like component tags plus literal component() and component tag names. */

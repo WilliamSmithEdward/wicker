@@ -1,17 +1,36 @@
 import * as vscode from 'vscode';
 
-import { anonymousComponentProps, classToProjectPaths, componentClassSource, componentReferenceAt, joinProjectPath,
-  type ComponentProp, type ComponentReference, type OffsetRange, type TwigComponent } from '@wicker/core';
+import {
+  anonymousComponentProps,
+  classToProjectPaths,
+  componentClassSource,
+  componentReferenceAt,
+  joinProjectPath,
+  type ComponentProp,
+  type ComponentReference,
+  type OffsetRange,
+  type TwigComponent,
+} from '@wicker/core';
 
-import type { ProjectSession, SessionManager } from './session.js';
-import { readDocumentText, readSourceText } from './frontendProject.js';
+import { frontendIndex, readDocumentText, readSourceText } from './frontendProject.js';
 import { fileLink, hoverMarkdown, inlineCode } from './hoverFormat.js';
+import { enginePathOf } from './paths.js';
 import { rangeInSource, rangeOf } from './ranges.js';
+import type { ProjectSession, SessionManager } from './session.js';
+import {
+  componentsForClass,
+  componentsForTemplate,
+  componentUsagesOf,
+  deduplicateLocations,
+  locationsForIndexedRanges,
+} from './templateUsages.js';
+import { counted } from './text.js';
 
 interface Source { readonly uri: vscode.Uri; readonly text: string; readonly path: string }
 interface PropSource extends Source { readonly props: readonly ComponentProp[]; readonly range: OffsetRange }
 
-export class TwigComponentProvider implements vscode.CompletionItemProvider, vscode.DefinitionProvider, vscode.HoverProvider {
+export class TwigComponentProvider
+implements vscode.CompletionItemProvider, vscode.DefinitionProvider, vscode.HoverProvider, vscode.ReferenceProvider {
   constructor(private readonly sessions: SessionManager) {}
 
   async provideCompletionItems(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<vscode.CompletionItem[] | undefined> {
@@ -71,6 +90,10 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
   }
 
   async provideHover(document: vscode.TextDocument, position: vscode.Position, token?: vscode.CancellationToken): Promise<vscode.Hover | undefined> {
+    const declarationHover = this.declaredPropHover(document, position);
+    if (declarationHover !== undefined) { return declarationHover; }
+    if (document.languageId === 'php' || document.uri.path.endsWith('.php')) { return undefined; }
+
     const found = await this.locate(document, position, token);
     if (found === undefined || token?.isCancellationRequested) { return undefined; }
     const { session, reference, component, version, source } = found;
@@ -81,6 +104,136 @@ export class TwigComponentProvider implements vscode.CompletionItemProvider, vsc
       content.appendMarkdown(`\n\n**Props found in source:** ${source.props.map((entry) => inlineCode(entry.name)).join(', ')}`);
     }
     return new vscode.Hover(content, rangeOf(document, reference.range));
+  }
+
+  async provideReferences(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    context: vscode.ReferenceContext,
+    token?: vscode.CancellationToken,
+  ): Promise<vscode.Location[] | undefined> {
+    if (token?.isCancellationRequested) { return undefined; }
+    const session = this.sessions.sessionFor(document);
+    const path = session?.relativePathOf(enginePathOf(document.uri));
+    const text = session === undefined ? undefined : readDocumentText(document);
+    if (!session || path === undefined || text === undefined) { return undefined; }
+
+    // 1. Declared prop inside a component PHP class or anonymous Twig `{% props %}`.
+    const declared = this.declaredPropAt(session, path, text, document.offsetAt(position));
+    if (declared !== undefined) {
+      const locations: vscode.Location[] = [];
+      if (context.includeDeclaration) {
+        locations.push(new vscode.Location(document.uri, rangeOf(document, declared.prop.range)));
+      }
+      locations.push(...this.propUseLocations(session, declared.components, declared.prop.name));
+      return deduplicateLocations(locations);
+    }
+
+    if (path.endsWith('.php')) { return undefined; }
+
+    // 2. Call-site `<twig:Name>`, `component('Name')`, or `<twig:Name prop="...">`.
+    const found = await this.locate(document, position, token);
+    if (found === undefined || token?.isCancellationRequested || !this.current(document, found.version, found.session, found.component)) {
+      return undefined;
+    }
+    const index = frontendIndex(this.sessions, session);
+    if (found.reference.kind === 'name') {
+      const uses = componentUsagesOf(this.sessions, session, found.component.name);
+      return deduplicateLocations(locationsForIndexedRanges(session, index, uses));
+    }
+    if (found.reference.kind === 'prop' && found.reference.prop) {
+      const locations: vscode.Location[] = [];
+      if (context.includeDeclaration && found.source) {
+        const prop = found.source.props.find((entry) => entry.name === found.reference.prop);
+        if (prop) {
+          locations.push(new vscode.Location(found.source.uri, rangeInSource(found.source.text, prop.range)));
+        }
+      }
+      locations.push(...this.propUseLocations(session, [found.component], found.reference.prop));
+      return deduplicateLocations(locations);
+    }
+    return undefined;
+  }
+
+  /** Hover summary when cursor sits on a declared prop in `{% props %}` or a component PHP class. */
+  private declaredPropHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
+    const session = this.sessions.sessionFor(document);
+    const path = session?.relativePathOf(enginePathOf(document.uri));
+    const text = session === undefined ? undefined : readDocumentText(document);
+    if (!session || path === undefined || text === undefined) { return undefined; }
+    const declared = this.declaredPropAt(session, path, text, document.offsetAt(position));
+    if (declared === undefined) { return undefined; }
+
+    const uses = declared.components.flatMap((component) =>
+      componentUsagesOf(this.sessions, session, component.name).flatMap((use) =>
+        use.props.filter((entry) => entry.name === declared.prop.name)
+          .map((entry) => ({ projectPath: use.projectPath, valuePreview: entry.valuePreview })),
+      ),
+    );
+    const uniqueFiles = new Set(uses.map((u) => u.projectPath)).size;
+    const sampleValues = [...new Set(uses.map((u) => u.valuePreview).filter((v): v is string => v !== undefined))].slice(0, 6);
+    const names = declared.components.map((c) => inlineCode(`<twig:${c.name}>`)).join(', ');
+    const kind = declared.prop.kind === 'props' ? 'Twig props declaration' : declared.prop.kind;
+
+    const content = hoverMarkdown();
+    content.appendMarkdown(`$(symbol-property) **Component prop** · ${inlineCode(declared.prop.name)} *(${kind})*\n\n---\n\n`);
+    content.appendMarkdown(`**Component:** ${names}\n\n`);
+    if (uses.length > 0) {
+      content.appendMarkdown(`Passed in ${counted(uses.length, 'usage')} across ${counted(uniqueFiles, 'template')}.`);
+      if (sampleValues.length > 0) {
+        content.appendMarkdown(`\n\n**Observed values:** ${sampleValues.map((value) => inlineCode(value)).join(', ')}`);
+      }
+    } else if (session.discoveryCurrent) {
+      content.appendMarkdown('Not passed explicitly at any indexed component call site.');
+    }
+    return new vscode.Hover(content, rangeOf(document, declared.prop.range));
+  }
+
+  /** Matches a cursor inside `{% props foo %}` in a component template or a prop declaration in a component PHP class. */
+  private declaredPropAt(
+    session: ProjectSession,
+    path: string,
+    source: string,
+    offset: number,
+  ): { readonly components: readonly TwigComponent[]; readonly prop: ComponentProp } | undefined {
+    if (path.endsWith('.twig')) {
+      const components = componentsForTemplate(this.sessions, session, path);
+      if (components.length === 0) { return undefined; }
+      const prop = anonymousComponentProps(source).find((entry) => offset >= entry.range.start && offset <= entry.range.end);
+      return prop === undefined ? undefined : { components, prop };
+    }
+    if (path.endsWith('.php')) {
+      const components = componentsForClass(this.sessions, session, path);
+      if (components.length === 0) { return undefined; }
+      for (const component of components) {
+        if (!component.className) { continue; }
+        const parsed = componentClassSource(source, component.className);
+        const prop = parsed?.props.find((entry) => offset >= entry.range.start && offset <= entry.range.end);
+        if (prop !== undefined) {
+          return { components, prop };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private propUseLocations(
+    session: ProjectSession,
+    components: readonly TwigComponent[],
+    propName: string,
+  ): vscode.Location[] {
+    const index = frontendIndex(this.sessions, session);
+    const entries: { readonly projectPath: string; readonly range: OffsetRange }[] = [];
+    for (const component of components) {
+      for (const use of componentUsagesOf(this.sessions, session, component.name)) {
+        for (const prop of use.props) {
+          if (prop.name === propName) {
+            entries.push({ projectPath: use.projectPath, range: prop.range });
+          }
+        }
+      }
+    }
+    return locationsForIndexedRanges(session, index, entries);
   }
 
   /**
@@ -163,3 +316,4 @@ function propDocumentation(prop: ComponentProp, path: string, session?: ProjectS
   content.appendMarkdown(session ? fileLink(session, path) : inlineCode(path));
   return content;
 }
+

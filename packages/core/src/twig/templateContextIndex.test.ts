@@ -210,4 +210,24 @@ describe('Twig rendering context', () => {
     f.contexts.remove('./templates\\page.twig');
     expect(f.contexts.sourcePaths()).not.toContain('templates/page.twig');
   });
+
+  it('summarizes explicit context keys passed across include, include(), and embed callers', async () => {
+    const f = await fixture({
+      'a.twig': "{% include 'card.twig' with { title: 'A', compact: true } %}",
+      'b.twig': "{{ include('card.twig', { title: 'B', items: [] }) }}",
+      'c.twig': "{% embed 'card.twig' with { title: 'C', footer: 'F' } %}{% endembed %}",
+      'card.twig': '<div>{{ title }}</div>',
+    });
+    expect(f.contexts.directIncomingContextKeys('templates/card.twig', f.templates)).toEqual([
+      { name: 'title', count: 3 },
+      { name: 'compact', count: 1 },
+      { name: 'footer', count: 1 },
+      { name: 'items', count: 1 },
+    ]);
+    expect(f.contexts.directIncomingContextKeys('templates/card.twig', f.templates, (p) => p !== 'templates/c.twig')).toEqual([
+      { name: 'title', count: 2 },
+      { name: 'compact', count: 1 },
+      { name: 'items', count: 1 },
+    ]);
+  });
 });

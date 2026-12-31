@@ -13,6 +13,7 @@ import { commonPrefix, leafName, parentPath, pathLevel, pathSegments } from './p
 import { controllerScripts, templateControllers, templateScripts, type BoundController, type BoundWiring, type RelatedScript } from './relatedScripts.js';
 import { templateStyles, type RelatedStyle } from './relatedStyles.js';
 import { chainChildren, templateEntrypoints, type ChainEntry } from './loadingChain.js';
+import { componentsForTemplate, componentUsagesOf, observedCallerContextKeys } from './templateUsages.js';
 
 const SHOW_BUNDLES_KEY = 'wicker.sidebar.showBundleTemplates';
 type WarningReason = 'namespaces' | 'indexLimit' | 'console';
@@ -23,7 +24,8 @@ type Target = { readonly projectPath: string; readonly range?: OffsetRange };
 type OpenOptions = { readonly beside?: boolean };
 /** The row commands that open a file, which a menu can offer to open beside. */
 const OPENERS = new Set(['vscode.open', 'wicker.openTemplate', 'wicker.openController', 'wicker.openControllerDependency',
-  'wicker.openRelatedScript', 'wicker.openEndpoint', 'wicker.openRenderedBy', 'wicker.openWiring']);
+  'wicker.openRelatedScript', 'wicker.openEndpoint', 'wicker.openRenderedBy', 'wicker.openWiring',
+  'wicker.openComponentUse', 'wicker.openIncluding']);
 type ControllerIdentity = { readonly root: vscode.Uri; readonly projectPath: string; readonly className: string };
 type ControllerNode = ControllerIdentity & (
   | { readonly kind: 'controller' }
@@ -57,6 +59,8 @@ export type SidebarNode =
   | { readonly kind: 'stimulusUse'; readonly root: vscode.Uri; readonly name: string; readonly projectPath: string }
   | { readonly kind: 'component'; readonly root: vscode.Uri; readonly name: string }
   | { readonly kind: 'componentPart'; readonly root: vscode.Uri; readonly name: string; readonly part: 'template' | 'class' }
+  | { readonly kind: 'componentUsedBy'; readonly root: vscode.Uri; readonly name: string; readonly templateName?: string }
+  | { readonly kind: 'componentUse'; readonly root: vscode.Uri; readonly name: string; readonly projectPath: string; readonly offset: number; readonly templateName?: string }
   | { readonly kind: 'stimulusGroup'; readonly root: vscode.Uri; readonly parent: ScriptOwner }
   | { readonly kind: 'boundController'; readonly root: vscode.Uri; readonly name: string; readonly parent: ScriptOwner }
   | { readonly kind: 'wiring'; readonly root: vscode.Uri; readonly name: string; readonly parent: ScriptOwner;
@@ -206,10 +210,22 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
     if (node.kind === 'component') {
       const component = componentsInProject(session).find((entry) => entry.name === node.name);
       if (component === undefined) { return []; }
+      const uses = componentUsagesOf(this.sessions, session, component.name);
       return [
         ...(session.lookup(component.template) ? [{ kind: 'componentPart' as const, root: node.root, name: node.name, part: 'template' as const }] : []),
         ...(componentClassPath(this.sessions, session, component) ? [{ kind: 'componentPart' as const, root: node.root, name: node.name, part: 'class' as const }] : []),
+        ...(uses.length > 0 ? [{ kind: 'componentUsedBy' as const, root: node.root, name: node.name }] : []),
       ];
+    }
+    if (node.kind === 'componentUsedBy') {
+      return componentUsagesOf(this.sessions, session, node.name).map((use) => ({
+        kind: 'componentUse' as const,
+        root: node.root,
+        name: node.name,
+        projectPath: use.projectPath,
+        offset: use.range.start,
+        ...(node.templateName === undefined ? {} : { templateName: node.templateName }),
+      }));
     }
     if (node.kind === 'stimulusController') {
       return templatesBinding(this.sessions, session, node.name).map((projectPath) => ({
@@ -379,6 +395,19 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
     if (node.kind === 'extending') { return { kind: 'extendedBy', root: node.root, name: node.name }; }
     if (node.kind === 'including') { return { kind: 'includedBy', root: node.root, name: node.name }; }
     if (node.kind === 'componentPart') { return { kind: 'component', root: node.root, name: node.name }; }
+    if (node.kind === 'componentUsedBy') {
+      return node.templateName === undefined
+        ? { kind: 'component', root: node.root, name: node.name }
+        : { kind: 'template', root: node.root, name: node.templateName };
+    }
+    if (node.kind === 'componentUse') {
+      return {
+        kind: 'componentUsedBy',
+        root: node.root,
+        name: node.name,
+        ...(node.templateName === undefined ? {} : { templateName: node.templateName }),
+      };
+    }
     if (node.kind === 'stimulusUse') { return { kind: 'stimulusController', root: node.root, name: node.name }; }
     if (node.kind === 'component' || node.kind === 'stimulusController') {
       return { kind: 'section', root: node.root, section: node.kind === 'component' ? 'components' : 'stimulus' };
@@ -525,17 +554,46 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<SidebarNode>
    * anonymous component has no class at all. The row holding both is the only
    * place the pairing is written down.
    */
-  private describeComponent(node: Extract<SidebarNode, { kind: 'component' | 'componentPart' }>,
-    session: ProjectSession): vscode.TreeItem {
+  private describeComponent(
+    node: Extract<SidebarNode, { kind: 'component' | 'componentPart' | 'componentUsedBy' | 'componentUse' }>,
+    session: ProjectSession,
+  ): vscode.TreeItem {
+    if (node.kind === 'componentUsedBy') {
+      const uses = componentUsagesOf(this.sessions, session, node.name);
+      const uniqueFiles = new Set(uses.map((u) => u.projectPath)).size;
+      const label = node.templateName === undefined ? 'Used by' : `Used as <twig:${node.name}>`;
+      const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Collapsed);
+      item.description = String(uses.length);
+      item.iconPath = sidebarIcon('included');
+      item.tooltip = `Templates invoking <twig:${node.name}> (${counted(uses.length, 'usage')} across ${counted(uniqueFiles, 'template')}).`;
+      return item;
+    }
+    if (node.kind === 'componentUse') {
+      const uri = session.uriOf(node.projectPath);
+      const item = new vscode.TreeItem(basename(node.projectPath));
+      item.description = dirname(node.projectPath);
+      item.iconPath = sidebarIcon('template');
+      item.tooltip = `${node.projectPath}\n\nInvokes <twig:${node.name}>.`;
+      item.resourceUri = uri;
+      item.command = { command: 'wicker.openComponentUse', title: 'Open component usage', arguments: [node] };
+      return item;
+    }
     const component = componentsInProject(session).find((entry) => entry.name === node.name);
     if (component === undefined) { return new vscode.TreeItem(node.name); }
     if (node.kind === 'component') {
+      const uses = componentUsagesOf(this.sessions, session, component.name);
+      const uniqueFiles = new Set(uses.map((u) => u.projectPath)).size;
       const item = new vscode.TreeItem(`<twig:${component.name}>`, vscode.TreeItemCollapsibleState.Collapsed);
       item.iconPath = sidebarIcon('component');
-      if (component.live) { item.description = 'Live'; }
-      else if (component.className === undefined) { item.description = 'Anonymous'; }
+      const kindTag = component.live ? 'Live' : component.className === undefined ? 'Anonymous' : undefined;
+      const usageTag = uniqueFiles > 0 ? counted(uniqueFiles, 'template') : undefined;
+      const desc = [kindTag, usageTag].filter(Boolean).join(' · ');
+      if (desc.length > 0) { item.description = desc; }
       item.tooltip = `${component.template}\n${component.className ?? 'No class; props come from the template.'}${
-        component.live ? '\n\nLive component: it re-renders over HTTP.' : ''}`;
+        component.live ? '\n\nLive component: it re-renders over HTTP.' : ''}${
+        uses.length > 0
+          ? `\n\nUsed in ${counted(uniqueFiles, 'template')} (${counted(uses.length, 'usage')}).`
+          : '\n\nNo indexed templates invoke this component.'}`;
       return item;
     }
     const template = node.part === 'template' ? session.lookup(component.template) : undefined;
@@ -626,7 +684,9 @@ Open the render call that names ${node.name}.`;
       item.description = REFERENCE_VERBS[node.via];
       item.iconPath = sidebarIcon('template');
       item.tooltip = `${node.projectPath}\n\n${REFERENCE_VERBS[node.via]} ${node.name}.`;
-      return opens(item, session.uriOf(node.projectPath), 'Open template');
+      item.resourceUri = session.uriOf(node.projectPath);
+      item.command = { command: 'wicker.openIncluding', title: 'Open template reference', arguments: [node] };
+      return item;
     }
     if (node.kind === 'stimulusGroup') {
       const item = new vscode.TreeItem('Stimulus', vscode.TreeItemCollapsibleState.Collapsed);
@@ -639,7 +699,7 @@ Open the render call that names ${node.name}.`;
     if (node.kind === 'boundController' || node.kind === 'wiring') {
       return this.describeWiring(node, session);
     }
-    if (node.kind === 'component' || node.kind === 'componentPart') {
+    if (node.kind === 'component' || node.kind === 'componentPart' || node.kind === 'componentUsedBy' || node.kind === 'componentUse') {
       return this.describeComponent(node, session);
     }
     if (node.kind === 'stimulusController' || node.kind === 'stimulusUse') {
@@ -974,6 +1034,12 @@ Extends ${node.name}.`;
       if (shadowed.length > 0) {
         item.tooltip += `\nOverrides: ${shadowed.map((entry) => entry.projectPath).join(', ')}`;
       }
+      const callerKeys = observedCallerContextKeys(this.sessions, session, template.projectPath);
+      if (callerKeys.length > 0) {
+        const shown = callerKeys.slice(0, 10).map((entry) => entry.name);
+        const more = callerKeys.length > shown.length ? `, +${callerKeys.length - shown.length} more` : '';
+        item.tooltip += `\nCallers pass: ${shown.join(', ')}${more}`;
+      }
       item.command = {
         command: 'wicker.openTemplate', title: 'Open template', arguments: [node.root, node.name],
       };
@@ -1060,6 +1126,8 @@ export class WickerSidebar implements vscode.Disposable {
       vscode.commands.registerCommand('wicker.openEndpoint', (node: SidebarNode, options?: OpenOptions) => this.openEndpoint(node, options)),
       vscode.commands.registerCommand('wicker.openRenderedBy', (node: SidebarNode, options?: OpenOptions) => this.openRenderedBy(node, options)),
       vscode.commands.registerCommand('wicker.openWiring', (node: SidebarNode, options?: OpenOptions) => this.openWiring(node, options)),
+      vscode.commands.registerCommand('wicker.openComponentUse', (node: SidebarNode, options?: OpenOptions) => this.openComponentUse(node, options)),
+      vscode.commands.registerCommand('wicker.openIncluding', (node: SidebarNode, options?: OpenOptions) => this.openIncluding(node, options)),
       vscode.commands.registerCommand('wicker.openToSide', (node: SidebarNode) => this.openToSide(node)),
       vscode.commands.registerCommand('wicker.revealInExplorer', (node: SidebarNode) => this.revealInExplorer(node)),
       vscode.commands.registerCommand('wicker.copyTemplateName', (node: SidebarNode) => this.copyTemplateName(node)),
@@ -1134,6 +1202,24 @@ export class WickerSidebar implements vscode.Disposable {
     return this.reveal(node.root, (session) => {
       const wire = wiringFor(this.sessions, session, node);
       return wire && { projectPath: wire.projectPath, range: { start: wire.offset, end: wire.offset } };
+    }, options);
+  }
+
+  private openComponentUse(node: SidebarNode, options?: OpenOptions): Promise<void> {
+    if (node?.kind !== 'componentUse') { return Promise.resolve(); }
+    return this.reveal(node.root, (session) => {
+      const found = componentUsagesOf(this.sessions, session, node.name)
+        .find((entry) => entry.projectPath === node.projectPath && entry.range.start === node.offset);
+      return found && { projectPath: found.projectPath, range: found.range };
+    }, options);
+  }
+
+  private openIncluding(node: SidebarNode, options?: OpenOptions): Promise<void> {
+    if (node?.kind !== 'including') { return Promise.resolve(); }
+    return this.reveal(node.root, (session) => {
+      const found = frontendIndex(this.sessions, session).incomingUses(node.name)
+        .find((entry) => entry.projectPath === node.projectPath && entry.kind === node.via);
+      return found ? { projectPath: found.projectPath, range: found.range } : { projectPath: node.projectPath };
     }, options);
   }
 
@@ -1361,6 +1447,8 @@ function nodeIdParts(node: SidebarNode): unknown[] {
     node.kind === 'stimulusController' || node.kind === 'component' ? [node.name] :
     node.kind === 'stimulusUse' ? [node.name, node.projectPath] :
     node.kind === 'componentPart' ? [node.name, node.part] :
+    node.kind === 'componentUsedBy' ? [node.name, node.templateName ?? ''] :
+    node.kind === 'componentUse' ? [node.name, node.templateName ?? '', node.projectPath, node.offset] :
     node.kind === 'stimulusGroup' ? [nodeIdParts(node.parent), 'stimulusGroup'] :
     node.kind === 'boundController' ? [nodeIdParts(node.parent), 'boundController', node.name] :
     node.kind === 'wiring' ? [nodeIdParts(node.parent), 'wiring', node.name, node.wiringKind, node.member,
@@ -1457,6 +1545,14 @@ function incomingTemplateRows(sessions: SessionManager, session: ProjectSession,
     kind: 'renderedBy' as const, root: node.root, name,
     projectPath: site.projectPath, label: site.label, offset: site.offset,
   }));
+  const template = session.lookup(name);
+  if (template !== undefined) {
+    for (const component of componentsForTemplate(sessions, session, template.projectPath)) {
+      if (componentUsagesOf(sessions, session, component.name).length > 0) {
+        rows.push({ kind: 'componentUsedBy', root: node.root, name: component.name, templateName: name });
+      }
+    }
+  }
   if (extendingTemplates(sessions, session, name).length > 0) {
     rows.push({ kind: 'extendedBy', root: node.root, name });
   }

@@ -1055,20 +1055,16 @@ export function createWickerMcpConfig(
               }
             }
           } else if (kind === 'component') {
-            for (const file of fIndex.all()) {
+            for (const usage of fIndex.componentUsedBy(name)) {
               if (truncated) { break; }
-              if (!file.projectPath.endsWith('.twig') || !sessions.owns(session, file.projectPath)) { continue; }
-              const usages = scanComponentReferences(file.source).filter((u) => !u.closing && u.name === name);
-              if (usages.length === 0) { continue; }
-              const li = await lineIndexFor(file.projectPath);
-              for (const usage of usages) {
-                if (!pushRef({
-                  project,
-                  role: 'component-usage',
-                  projectPath: file.projectPath,
-                  ...(li === undefined ? {} : { line: li.positionAt(usage.range.start).line + 1 }),
-                })) { break; }
-              }
+              if (!sessions.owns(session, usage.projectPath)) { continue; }
+              const li = await lineIndexFor(usage.projectPath);
+              if (!pushRef({
+                project,
+                role: 'component-usage',
+                projectPath: usage.projectPath,
+                ...(li === undefined ? {} : { line: li.positionAt(usage.range.start).line + 1 }),
+              })) { break; }
             }
           } else if (kind === 'stimulus') {
             const controllers = stimulusControllers(sessions, session);

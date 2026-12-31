@@ -27,7 +27,7 @@ export { resolveOutletReference, controllerForReference, outletAccessAt, outletU
 export { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes, stimulusControllerOutletEdit, stimulusHtmlName, type FrontendReference, type FrontendScan } from './frontend/references.js';
 export { routesFromDebug, routeForUrl, endpointActions, type SymfonyRoute, type EndpointAction, type ResponseField } from './frontend/routes.js';
 export { FrontendIndex, fetchValueReferences, type FrontendFile, type EndpointUse,
-  type IncomingReference } from './frontend/index.js';
+  type IncomingReference, type IncomingUse, type ComponentUse, type ComponentSlotUse } from './frontend/index.js';
 export { responseAccessAt, type ResponseAccess } from './frontend/responseAccess.js';
 
 export {
@@ -104,7 +104,17 @@ export { twigBlocks, twigEmbeds, twigBlockCalls, hasDynamicBlockCall, hasSelfFor
 export { liveComponentSource, liveReferences, type LiveComponentSource, type LiveMember, type LiveReference } from './twig/liveComponents.js';
 export { componentsFromDebug, componentClassSource, anonymousComponentProps,
   type TwigComponent, type ComponentProp } from './twig/components.js';
-export { componentReferenceAt, scanComponentReferences, type ComponentReference, type ComponentUsage } from './twig/componentReferences.js';
+export {
+  componentReferenceAt,
+  componentSlotReferenceAt,
+  scanComponentDetails,
+  scanComponentReferences,
+  type ComponentPropUsage,
+  type ComponentReference,
+  type ComponentScanResult,
+  type ComponentSlotUsage,
+  type ComponentUsage,
+} from './twig/componentReferences.js';
 export {
   twigCallablesFromDebug,
   callableGroup,

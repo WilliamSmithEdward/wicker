@@ -622,6 +622,8 @@ function detachScan(scan: FrontendScan): FrontendScan {
       nameRange: { start: call.nameRange.start, end: call.nameRange.end },
       ...(call.arguments === undefined ? {} : { arguments: { start: call.arguments.start, end: call.arguments.end } }),
       ...(call.keys === undefined ? {} : { keys: call.keys.map(detachString) }),
+      ...(call.firstArgEnd === undefined ? {} : { firstArgEnd: call.firstArgEnd }),
+      ...(call.firstArgNamed ? { firstArgNamed: true } : {}),
     })),
   };
 }

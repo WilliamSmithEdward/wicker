@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { joinProjectPath, parseTemplateName } from '@wicker/core';
 
+import { componentDiagnostics } from './componentDiagnostics.js';
 import { MAX_ANALYZED_BYTES, readSourceText } from './frontendProject.js';
 import { missingImportDiagnostics } from './importDiagnostics.js';
 import { liveComponentDiagnostics } from './liveComponents.js';
@@ -45,6 +46,7 @@ export function collectDiagnosticsForDocument(
     ...twigCallableDiagnostics(session, document),
     ...routeDiagnostics(sessions, session, document),
     ...twigBlockDiagnostics(sessions, session, document),
+    ...componentDiagnostics(sessions, session, document),
     ...liveComponentDiagnostics(sessions, session, document),
     ...stimulusMemberDiagnostics(sessions, session, document),
   ];

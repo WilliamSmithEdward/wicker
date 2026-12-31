@@ -27,6 +27,21 @@ export interface ComponentUsage {
   readonly range: OffsetRange;
   readonly closing?: boolean;
   readonly props?: readonly ComponentPropUsage[];
+  /** Invocation syntax for opening calls. */
+  readonly syntax?: 'html' | 'call' | 'tag';
+  /**
+   * True when every prop supplied at this call site is statically visible
+   * (no dynamic Twig spread inside `<twig:Name ...>` and no non-literal/incomplete props hash).
+   */
+  readonly propsComplete?: boolean;
+  /** Offset right before `>` or `/>` for HTML `<twig:Name ...>`, for inserting missing props. */
+  readonly tagInsertOffset?: number;
+  /** Inner `{ ... }` offset bounds for `component('Name', { ... })` or `{% component 'Name' with { ... } %}`. */
+  readonly propsMapRange?: OffsetRange;
+  /** Offset right after the closing quote of `'Name'` in `component('Name')` / `{% component 'Name' %}`. */
+  readonly nameTokenEnd?: number;
+  /** True when `component(name: 'Name')` passed the component name via a named argument. */
+  readonly nameArgNamed?: boolean;
 }
 
 export interface ComponentSlotUsage {
@@ -48,10 +63,21 @@ function trimPreview(raw: string): string | undefined {
   return collapsed.length <= MAX_VALUE_PREVIEW ? collapsed : `${collapsed.slice(0, MAX_VALUE_PREVIEW - 1)}…`;
 }
 
+interface ParsedTwigProps {
+  readonly props: readonly ComponentPropUsage[];
+  readonly complete: boolean;
+  readonly mapRange?: OffsetRange;
+}
+
 /** Extracts literal prop keys (and short literal value previews) from a Twig mapping token slice. */
-function propsFromTwigMap(source: string, mapTokens: readonly TwigExpressionToken[]): readonly ComponentPropUsage[] {
+function propsFromTwigMap(source: string, mapTokens: readonly TwigExpressionToken[]): ParsedTwigProps {
   const parsed = twigContextMap(mapTokens);
-  if (!parsed || parsed.keys.length === 0) { return []; }
+  const mapRange = mapTokens[0]?.value === '{' && mapTokens.at(-1)?.value === '}'
+    ? { start: mapTokens[0].end, end: mapTokens.at(-1)!.start }
+    : undefined;
+  if (parsed.keys.length === 0) {
+    return { props: [], complete: parsed.complete, ...(mapRange === undefined ? {} : { mapRange }) };
+  }
   const result: ComponentPropUsage[] = [];
   for (const key of parsed.keys) {
     // Capture a short literal preview right after the key's `:` when simple.
@@ -64,7 +90,7 @@ function propsFromTwigMap(source: string, mapTokens: readonly TwigExpressionToke
     }
     result.push({ name: key.name, range: key.range, ...(preview === undefined ? {} : { valuePreview: preview }) });
   }
-  return result;
+  return { props: result, complete: parsed.complete, ...(mapRange === undefined ? {} : { mapRange }) };
 }
 
 /** Locates the token slice for the props mapping argument of `component('Name', { ... })` (positional 2nd arg or `props:` named arg). */
@@ -104,9 +130,9 @@ function propsFromComponentCall(
   source: string,
   tokens: readonly TwigExpressionToken[],
   openParenIndex: number,
-): readonly ComponentPropUsage[] {
+): ParsedTwigProps {
   const slice = componentCallPropsSlice(tokens, openParenIndex);
-  return slice === undefined ? [] : propsFromTwigMap(source, slice);
+  return slice === undefined ? { props: [], complete: true } : propsFromTwigMap(source, slice);
 }
 
 /**
@@ -258,7 +284,11 @@ export function scanComponentDetails(source: string): ComponentScanResult {
       const functionCall = tokens[at + 1]?.value === '(' && !['.', '?.', '|'].includes(tokens[at - 1]?.value ?? '');
       let nameAt = at + (functionCall ? 2 : 1);
       if (!functionCall && !(at === 0 && tag === 'component')) { continue; }
-      if (functionCall && tokens[nameAt]?.value === 'name' && [':', '='].includes(tokens[nameAt + 1]?.value ?? '')) { nameAt += 2; }
+      let nameArgNamed = false;
+      if (functionCall && tokens[nameAt]?.value === 'name' && [':', '='].includes(tokens[nameAt + 1]?.value ?? '')) {
+        nameAt += 2;
+        nameArgNamed = true;
+      }
       const token = tokens[nameAt];
       if (token?.kind !== 'string' || !['"', "'"].includes(token.value[0] ?? '')) { continue; }
       const next = tokens[nameAt + 1]?.value;
@@ -277,20 +307,25 @@ export function scanComponentDetails(source: string): ComponentScanResult {
       }
       const name = literalTwigString(token);
       if (name !== undefined && name.length > 0 && !name.includes('#{')) {
-        let props: readonly ComponentPropUsage[] = [];
+        let parsedProps: ParsedTwigProps = { props: [], complete: true };
         if (functionCall) {
-          props = propsFromComponentCall(source, tokens, at + 1);
+          parsedProps = propsFromComponentCall(source, tokens, at + 1);
         } else {
           twigFrames.push({ kind: 'component', name });
           pushedComponentFrame = true;
           if (tokens[nameAt + 1]?.value === 'with') {
-            props = propsFromTwigMap(source, stripTrailingOnly(tokens.slice(nameAt + 2)));
+            parsedProps = propsFromTwigMap(source, stripTrailingOnly(tokens.slice(nameAt + 2)));
           }
         }
         usages.push({
           name,
           range: { start: token.start + 1, end: token.end - 1 },
-          ...(props.length > 0 ? { props } : {}),
+          syntax: functionCall ? 'call' : 'tag',
+          propsComplete: parsedProps.complete,
+          nameTokenEnd: token.end,
+          ...(nameArgNamed ? { nameArgNamed: true } : {}),
+          ...(parsedProps.mapRange === undefined ? {} : { propsMapRange: parsedProps.mapRange }),
+          ...(parsedProps.props.length > 0 ? { props: parsedProps.props } : {}),
         });
       }
     }
@@ -323,25 +358,44 @@ export function scanComponentDetails(source: string): ComponentScanResult {
     const props: ComponentPropUsage[] = [];
     let blockSlot: { name: string; range: OffsetRange } | undefined;
     let selfClosing = false;
+    let hasDynamicTwigInTag = false;
+    let tagInsertOffset = cursor;
+
+    const checkMaskedDynamic = (from: number, to: number): void => {
+      if (!isComponentTag || closing || hasDynamicTwigInTag) { return; }
+      for (let k = from; k + 1 < to; k++) {
+        if (source[k] === '{' && (source[k + 1] === '{' || source[k + 1] === '%')) {
+          hasDynamicTwigInTag = true;
+          return;
+        }
+      }
+    };
 
     while (cursor < html.length && html[cursor] !== '>' && html[cursor] !== '<') {
+      const wsStart = cursor;
       while (/\s/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
+      checkMaskedDynamic(wsStart, cursor);
       if (html[cursor] === '/' && html[cursor + 1] === '>') {
         selfClosing = true;
         cursor++;
         break;
       }
-      if (html[cursor] === '>' || html[cursor] === '<' || cursor >= html.length) { break; }
+      if (html[cursor] === '>' || html[cursor] === '<' || cursor >= html.length) {
+        break;
+      }
       const dynamicBind = html[cursor] === ':';
       if (dynamicBind) {
         cursor++;
-        if (cursor >= html.length || html[cursor] === '>' || html[cursor] === '<') { break; }
+        if (cursor >= html.length || html[cursor] === '>' || html[cursor] === '<') {
+          break;
+        }
       }
       const attrStart = cursor;
       while (/[\w:.-]/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
       if (cursor === attrStart) { cursor++; continue; }
       const attrName = html.slice(attrStart, cursor);
       const attrRange: OffsetRange = { start: attrStart, end: cursor };
+      tagInsertOffset = cursor;
 
       while (/\s/.test(html[cursor] ?? '') && cursor < html.length) { cursor++; }
       let rawValue: string | undefined;
@@ -364,6 +418,7 @@ export function scanComponentDetails(source: string): ComponentScanResult {
           rawValue = source.slice(valStart, cursor);
           valueInnerRange = { start: valStart, end: cursor };
         }
+        tagInsertOffset = cursor;
       }
 
       if (isComponentTag && !closing) {
@@ -380,14 +435,20 @@ export function scanComponentDetails(source: string): ComponentScanResult {
         }
       }
     }
-
     if (isComponentTag) {
       const name = tag.slice(5);
       if (name.length > 0) {
         usages.push({
           name,
           range: { start: tagStart + 5, end: tagStart + tag.length },
-          ...(closing ? { closing: true } : props.length > 0 ? { props } : {}),
+          ...(closing
+            ? { closing: true }
+            : {
+                syntax: 'html' as const,
+                propsComplete: !hasDynamicTwigInTag,
+                tagInsertOffset,
+                ...(props.length > 0 ? { props } : {}),
+              }),
         });
         if (closing) {
           for (let i = htmlComponentStack.length - 1; i >= 0; i--) {

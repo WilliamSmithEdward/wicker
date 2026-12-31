@@ -6,6 +6,7 @@ import {
   hasSelfFormTheme,
   lexTwigRegions,
   scanTwigTemplateReferences,
+  twigBlockCallRanges,
   twigBlockCalls,
   twigBlocks,
   twigComponentTags,
@@ -28,14 +29,14 @@ import { severityFromSettings } from './severity.js';
 import { componentsForTemplate, deduplicateLocations, locationsForIndexedRanges } from './templateUsages.js';
 
 /** A block definition, and the template it is written in. */
-interface Definition { readonly template: IndexedTemplate; readonly source: string; readonly block: TwigBlock }
+export interface BlockDefinition { readonly template: IndexedTemplate; readonly source: string; readonly block: TwigBlock }
 
 /** What a template inherits from: a literal name, one named at runtime, or nothing. */
-interface Parent { readonly name?: string; readonly dynamic: boolean }
+export interface TemplateParent { readonly name?: string; readonly dynamic: boolean }
 
 /** The chain above a template, and whether it could be read to its end. */
-interface Chain {
-  readonly definitions: readonly Definition[];
+export interface BlockChain {
+  readonly definitions: readonly BlockDefinition[];
   /** Block names queried by `block('name')` in an ancestor without a stub `{% block %}`. */
   readonly referenced: ReadonlySet<string>;
   readonly hasDynamicBlockCall: boolean;
@@ -77,8 +78,10 @@ interface Located {
   readonly template: IndexedTemplate | undefined;
   readonly block: TwigBlock;
   readonly origin: vscode.Range;
+  /** True when the cursor sits on a literal `block('name')` call rather than a `{% block %}` declaration. */
+  readonly isCall?: boolean;
   /** Where the ancestor walk starts: the layout this template extends, or the template an embed names. */
-  readonly root: Parent;
+  readonly root: TemplateParent;
 }
 
 /**
@@ -110,8 +113,20 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
       }];
     }
     const at = this.locate(document, position);
-    const target = at && this.above(at)[0];
-    if (!at || !target) { return undefined; }
+    if (!at) { return undefined; }
+    if (at.isCall) {
+      const local = twigBlocks(at.source).find((entry) => entry.embed === undefined && entry.component === undefined && entry.name === at.block.name);
+      if (local !== undefined) {
+        return [{
+          originSelectionRange: at.origin,
+          targetUri: document.uri,
+          targetRange: rangeOf(document, local.range),
+          targetSelectionRange: rangeOf(document, local.nameRange),
+        }];
+      }
+    }
+    const target = this.above(at)[0];
+    if (!target) { return undefined; }
     return [{ originSelectionRange: at.origin, targetUri: at.session.uriFor(target.template),
       targetRange: rangeInSource(target.source, target.block.range), targetSelectionRange: rangeInSource(target.source, target.block.nameRange) }];
   }
@@ -140,8 +155,21 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     const below = this.below(at);
     const slotOverrides = this.componentSlotsBelow(at);
     const content = hoverMarkdown();
-    content.appendMarkdown(`$(symbol-namespace) **Twig block** · ${inlineCode(`{% block ${at.block.name} %}`)}\n\n---\n\n`);
-    if (nearest) {
+    content.appendMarkdown(
+      at.isCall
+        ? `$(symbol-namespace) **Twig block call** · ${inlineCode(`block('${at.block.name}')`)}\n\n---\n\n`
+        : `$(symbol-namespace) **Twig block** · ${inlineCode(`{% block ${at.block.name} %}`)}\n\n---\n\n`,
+    );
+    if (at.isCall) {
+      const local = twigBlocks(at.source).find((entry) => entry.embed === undefined && entry.component === undefined && entry.name === at.block.name);
+      if (local !== undefined) {
+        content.appendMarkdown(`Renders or checks ${inlineCode(`{% block ${at.block.name} %}`)} defined in this template.`);
+      } else if (nearest) {
+        content.appendMarkdown(`Renders or checks ${inlineCode(`{% block ${at.block.name} %}`)} from ${fileLink(at.session, nearest.template.projectPath, nearest.template.name)}.`);
+      } else {
+        content.appendMarkdown(`Queries optional block ${inlineCode(at.block.name)} on this template chain.`);
+      }
+    } else if (nearest) {
       content.appendMarkdown(`Overrides ${inlineCode(`{% block ${at.block.name} %}`)} in ${fileLink(at.session, nearest.template.projectPath, nearest.template.name)}.`);
     } else if (at.root.dynamic) {
       content.appendMarkdown(`Extends a template named at runtime, so what ${inlineCode(`{% block ${at.block.name} %}`)} overrides cannot be known.`);
@@ -189,7 +217,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     const at = this.locate(document, position);
     if (!at) { return undefined; }
     const lineIndices = new Map<string, LineIndex>();
-    const rangeFor = (entry: Definition): vscode.Range => {
+    const rangeFor = (entry: BlockDefinition): vscode.Range => {
       let index = lineIndices.get(entry.template.projectPath);
       if (index === undefined) {
         index = new LineIndex(entry.source);
@@ -217,7 +245,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
   provideCompletionItems(document: vscode.TextDocument, position: vscode.Position): vscode.CompletionItem[] | undefined {
     const slot = this.locateSlot(document, position);
     if (slot !== undefined) {
-      const offered = new Map<string, Definition>();
+      const offered = new Map<string, BlockDefinition>();
       for (const entry of slot.definitions) {
         if (!offered.has(entry.block.name)) { offered.set(entry.block.name, entry); }
       }
@@ -252,7 +280,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
       .filter((block) => block.embed === embed?.template && block.component === compTag?.component
         && !(offset >= block.nameRange.start && offset <= block.nameRange.end))
       .map((block) => block.name));
-    const offered = new Map<string, Definition>();
+    const offered = new Map<string, BlockDefinition>();
     for (const entry of ancestorsOf(this.sessions, session, root).definitions) {
       if (!defined.has(entry.block.name) && !offered.has(entry.block.name)) { offered.set(entry.block.name, entry); }
     }
@@ -272,7 +300,7 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     readonly component: string;
     readonly name: string;
     readonly origin: vscode.Range;
-    readonly definitions: readonly Definition[];
+    readonly definitions: readonly BlockDefinition[];
   } | undefined {
     const session = this.sessions.sessionFor(document);
     const path = session?.relativePathOf(enginePathOf(document.uri));
@@ -336,8 +364,29 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
     if (source === undefined) { return undefined; }
     const offset = document.offsetAt(position);
     const blocks = twigBlocks(source);
-    let block = blocks.find((entry) => offset >= entry.nameRange.start && offset <= entry.nameRange.end);
-    let origin = block && rangeOf(document, block.nameRange);
+    let block = blocks.find((entry) =>
+      (offset >= entry.nameRange.start && offset <= entry.nameRange.end) ||
+      (entry.endNameRange !== undefined && offset >= entry.endNameRange.start && offset <= entry.endNameRange.end));
+    let origin = block && rangeOf(
+      document,
+      block.endNameRange !== undefined && offset >= block.endNameRange.start && offset <= block.endNameRange.end
+        ? block.endNameRange
+        : block.nameRange,
+    );
+    let isCall = false;
+    if (block === undefined) {
+      const call = twigBlockCallRanges(source).find((entry) => offset >= entry.range.start && offset <= entry.range.end);
+      if (call !== undefined) {
+        isCall = true;
+        origin = rangeOf(document, call.range);
+        block = blocks.find((entry) => entry.embed === undefined && entry.component === undefined && entry.name === call.name) ?? {
+          name: call.name,
+          nameRange: call.range,
+          range: call.range,
+          depth: 0,
+        };
+      }
+    }
     if (block === undefined) {
       // `{{ parent() }}` names no block; it means the innermost one around it.
       const word = document.getWordRangeAtPosition(position, /parent(?=\s*\()/);
@@ -353,20 +402,20 @@ export class TwigBlockProvider implements vscode.DefinitionProvider, vscode.Hove
       : block.component !== undefined
         ? componentTagParent(session, block.component)
         : parentOf(source);
-    return { session, source, template, block, origin, root };
+    return { session, source, template, block, origin, ...(isCall ? { isCall: true } : {}), root };
   }
 
   /** Definitions of the block above this one, nearest first. */
-  private above(at: Located): Definition[] {
+  private above(at: Located): BlockDefinition[] {
     return ancestorsOf(this.sessions, at.session, at.root).definitions.filter((entry) => entry.block.name === at.block.name);
   }
 
   /** Definitions of the block in the templates extending this one, however deep. */
-  private below(at: Located): Definition[] {
+  private below(at: Located): BlockDefinition[] {
     if (at.template === undefined || at.block.embed !== undefined || at.block.component !== undefined) { return []; }
     const session = at.session;
     const index = frontendIndex(this.sessions, session);
-    const found: Definition[] = [];
+    const found: BlockDefinition[] = [];
     const visited = new Set<string>([at.template.projectPath]);
     const queue = [at.template];
     for (let current = queue.shift(); current !== undefined; current = queue.shift()) {
@@ -452,6 +501,11 @@ export function twigBlockDiagnostics(sessions: SessionManager, session: ProjectS
   });
 }
 
+/** Resolves the full block inheritance chain starting at `templateName` (including its own blocks and `{% use %}` traits). */
+export function blockChainFor(sessions: SessionManager, session: ProjectSession, templateName: string): BlockChain {
+  return ancestorsOf(sessions, session, { name: templateName, dynamic: false });
+}
+
 /**
  * Every block the chain above a template declares, nearest template first.
  *
@@ -460,9 +514,9 @@ export function twigBlockDiagnostics(sessions: SessionManager, session: ProjectS
  * that extends nothing; it stops short at a template it cannot find, one
  * that names its parent at runtime, or a cycle.
  */
-function ancestorsOf(sessions: SessionManager, session: ProjectSession, root: Parent): Chain {
+export function ancestorsOf(sessions: SessionManager, session: ProjectSession, root: TemplateParent): BlockChain {
   const index = frontendIndex(sessions, session);
-  const definitions: Definition[] = [];
+  const definitions: BlockDefinition[] = [];
   const referenced = new Set<string>();
   const visited = new Set<string>();
   let complete = true;
@@ -513,19 +567,19 @@ function ancestorsOf(sessions: SessionManager, session: ProjectSession, root: Pa
 }
 
 /** What a template extends: nothing, a literal name, or one named at runtime. */
-function parentOf(source: string): Parent {
+export function parentOf(source: string): TemplateParent {
   const found = scanTwigTemplateReferences(source).find((reference) => reference.kind === 'extends');
   if (found === undefined) { return { dynamic: dynamicExtends(source) }; }
   return found.isCandidateList ? { dynamic: true } : { name: found.templateName, dynamic: false };
 }
 
 /** An embed's blocks are read against the template it names, as a child's are against its layout. */
-function embedParent(template: string): Parent {
+function embedParent(template: string): TemplateParent {
   return template === '' ? { dynamic: true } : { name: template, dynamic: false };
 }
 
 /** A `{% component 'Name' %}` tag's blocks are read against that component's template chain. */
-function componentTagParent(session: ProjectSession, componentName: string): Parent {
+function componentTagParent(session: ProjectSession, componentName: string): TemplateParent {
   if (componentName === '') { return { dynamic: true }; }
   const component = session.components.components.find((entry) => entry.name === componentName);
   return component === undefined ? { dynamic: true } : { name: component.template, dynamic: false };

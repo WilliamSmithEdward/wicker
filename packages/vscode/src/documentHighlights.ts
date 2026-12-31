@@ -3,13 +3,25 @@ import {
   controllerForReference,
   lexTwigRegions,
   normalizeStimulusControllerName,
+  outletUseRanges,
   resolveOutletReference,
   scanComponentDetails,
+  scanTwigMacros,
+  stimulusCallbackOwners,
+  stimulusGeneratedMembers,
   stimulusHtmlName,
+  stimulusIdentifier,
+  stimulusOutletStem,
+  stimulusMemberUseRanges,
+  stimulusSource,
   tokenizeTwigExpression,
+  twigBlockCallRanges,
+  twigBlocks,
+  twigMacroContextAt,
   type FrontendReference,
   type OffsetRange,
   type StimulusController,
+  type StimulusMember,
 } from '@wicker/core';
 import * as vscode from 'vscode';
 
@@ -89,7 +101,18 @@ export class TwigDocumentHighlightProvider implements vscode.DocumentHighlightPr
       return propHighlights;
     }
 
-    // 4. Stimulus controllers, Stimulus members, routes, and assets.
+    // 4. Twig blocks (`{% block %}`, `{% endblock name %}`, `block('name')`) and Twig macros.
+    const blockHighlights = highlightTwigBlocks(document, source, offset);
+    if (blockHighlights !== undefined) {
+      return blockHighlights;
+    }
+
+    const macroHighlights = highlightTwigMacros(document, source, offset);
+    if (macroHighlights !== undefined) {
+      return macroHighlights;
+    }
+
+    // 5. Stimulus controllers, Stimulus members, routes, and assets.
     const scan = scanOf(session, projectPath, source, true);
     const controllers = stimulusControllers(this.sessions, session);
     const ref = scan.references.filter((r) => offset >= r.range.start && offset <= r.range.end).at(-1);
@@ -298,4 +321,226 @@ function highlightDeclaredProps(
     highlights.push(new vscode.DocumentHighlight(rangeOf(document, range), vscode.DocumentHighlightKind.Read));
   }
   return highlights.length > 0 ? highlights : undefined;
+}
+
+/**
+ * Highlights matching `{% block name %}`, `{% endblock name %}`, and literal
+ * `block('name')` occurrences in the same Twig template.
+ */
+function highlightTwigBlocks(
+  document: vscode.TextDocument,
+  source: string,
+  offset: number,
+): vscode.DocumentHighlight[] | undefined {
+  const blocks = twigBlocks(source);
+  const calls = twigBlockCallRanges(source);
+
+  let targetName: string | undefined;
+  let targetEmbed: string | undefined;
+  let targetComponent: string | undefined;
+
+  for (const block of blocks) {
+    if (contains(block.nameRange, offset) || (block.endNameRange !== undefined && contains(block.endNameRange, offset))) {
+      targetName = block.name;
+      targetEmbed = block.embed;
+      targetComponent = block.component;
+      break;
+    }
+  }
+  if (targetName === undefined) {
+    const call = calls.find((entry) => contains(entry.range, offset));
+    if (call === undefined) { return undefined; }
+    targetName = call.name;
+  }
+
+  const highlights: vscode.DocumentHighlight[] = [];
+  for (const block of blocks) {
+    if (block.name !== targetName || block.embed !== targetEmbed || block.component !== targetComponent) { continue; }
+    highlights.push(new vscode.DocumentHighlight(rangeOf(document, block.nameRange), vscode.DocumentHighlightKind.Write));
+    if (block.endNameRange !== undefined) {
+      highlights.push(new vscode.DocumentHighlight(rangeOf(document, block.endNameRange), vscode.DocumentHighlightKind.Write));
+    }
+  }
+  if (targetEmbed === undefined && targetComponent === undefined) {
+    for (const call of calls) {
+      if (call.name === targetName) {
+        highlights.push(new vscode.DocumentHighlight(rangeOf(document, call.range), vscode.DocumentHighlightKind.Read));
+      }
+    }
+  }
+  return highlights.length > 0 ? highlights : undefined;
+}
+
+/**
+ * Highlights co-linked Twig macro declarations, namespace/direct imports, and
+ * call sites within the same template.
+ */
+function highlightTwigMacros(
+  document: vscode.TextDocument,
+  source: string,
+  offset: number,
+): vscode.DocumentHighlight[] | undefined {
+  const ctx = twigMacroContextAt(source, offset);
+  if (ctx === undefined || ctx.kind === 'from-complete') { return undefined; }
+  const scanned = scanTwigMacros(source);
+
+  if (ctx.kind === 'import-alias') {
+    const highlights: vscode.DocumentHighlight[] = [
+      new vscode.DocumentHighlight(rangeOf(document, ctx.import.aliasRange), vscode.DocumentHighlightKind.Write),
+    ];
+    for (const call of scanned.calls) {
+      if (call.kind === 'qualified' && call.alias === ctx.import.alias && call.aliasRange !== undefined) {
+        highlights.push(new vscode.DocumentHighlight(rangeOf(document, call.aliasRange), vscode.DocumentHighlightKind.Read));
+      }
+    }
+    return highlights;
+  }
+
+  const isSameSource = (
+    a: { readonly self: boolean; readonly template?: string },
+    b: { readonly self: boolean; readonly template?: string },
+  ): boolean => a.self === b.self && a.template === b.template;
+
+  let sourceSpec: { readonly self: boolean; readonly template?: string };
+  let macroName: string;
+  if (ctx.kind === 'declaration') {
+    sourceSpec = { self: true };
+    macroName = ctx.macro.name;
+  } else if (ctx.kind === 'qualified-call') {
+    if (ctx.macroName.length === 0) { return undefined; }
+    sourceSpec = { self: ctx.import.self, ...(ctx.import.template === undefined ? {} : { template: ctx.import.template }) };
+    macroName = ctx.macroName;
+  } else if (ctx.kind === 'direct-call') {
+    sourceSpec = { self: ctx.binding.self, ...(ctx.binding.template === undefined ? {} : { template: ctx.binding.template }) };
+    macroName = ctx.binding.importedName;
+  } else {
+    sourceSpec = { self: ctx.binding.self, ...(ctx.binding.template === undefined ? {} : { template: ctx.binding.template }) };
+    macroName = ctx.binding.importedName;
+  }
+
+  const seen = new Set<string>();
+  const highlights: vscode.DocumentHighlight[] = [];
+  const push = (range: OffsetRange, kind: vscode.DocumentHighlightKind): void => {
+    const key = `${range.start}:${range.end}`;
+    if (seen.has(key)) { return; }
+    seen.add(key);
+    highlights.push(new vscode.DocumentHighlight(rangeOf(document, range), kind));
+  };
+
+  if (sourceSpec.self) {
+    for (const decl of scanned.declarations) {
+      if (decl.name === macroName) { push(decl.nameRange, vscode.DocumentHighlightKind.Write); }
+    }
+  }
+  for (const imp of scanned.directImports) {
+    if (imp.importedName === macroName && isSameSource(imp, sourceSpec)) {
+      push(imp.importedNameRange, vscode.DocumentHighlightKind.Write);
+      if (imp.localNameRange.start !== imp.importedNameRange.start) {
+        push(imp.localNameRange, vscode.DocumentHighlightKind.Write);
+      }
+    }
+  }
+  for (const call of scanned.calls) {
+    if (call.kind === 'qualified' && call.name === macroName && call.namespaceImport !== undefined && isSameSource(call.namespaceImport, sourceSpec)) {
+      push(call.nameRange, vscode.DocumentHighlightKind.Read);
+    } else if (call.kind === 'direct' && call.directImport !== undefined && call.directImport.importedName === macroName && isSameSource(call.directImport, sourceSpec)) {
+      push(call.nameRange, vscode.DocumentHighlightKind.Read);
+    }
+  }
+  return highlights.length > 0 ? highlights : undefined;
+}
+
+/**
+ * Highlights a Stimulus member's `static` declaration alongside every generated
+ * `this.*` property access and lifecycle callback in the same JS/TS controller.
+ *
+ * Returns `undefined` anywhere outside Stimulus members so TypeScript's own
+ * document highlights remain undisturbed for normal JS/TS identifiers.
+ */
+export class StimulusDocumentHighlightProvider implements vscode.DocumentHighlightProvider {
+  constructor(private readonly sessions: SessionManager) {}
+
+  provideDocumentHighlights(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+  ): vscode.DocumentHighlight[] | undefined {
+    if (!/\.[jt]s$/.test(document.uri.path)) { return undefined; }
+    const session = this.sessions.sessionFor(document);
+    const projectPath = session?.relativePathOf(enginePathOf(document.uri));
+    if (session === undefined || projectPath === undefined) { return undefined; }
+    const isController = stimulusIdentifier(projectPath) !== undefined ||
+      session.frontend.controllers.some((entry) => entry.projectPath === projectPath);
+    if (!isController) { return undefined; }
+
+    const source = readDocumentText(document);
+    if (source === undefined) { return undefined; }
+    const offset = document.offsetAt(position);
+    const info = stimulusSource(source);
+
+    let matched: { readonly kind: 'target' | 'value' | 'class' | 'outlet'; readonly member: StimulusMember } | undefined;
+
+    const groups: readonly ['target' | 'value' | 'class' | 'outlet', readonly StimulusMember[]][] = [
+      ['target', info.targets],
+      ['value', info.values],
+      ['class', info.classes],
+      ['outlet', info.outlets],
+    ];
+    for (const [kind, members] of groups) {
+      const hit = members.find((m) => contains(m.range, offset));
+      if (hit !== undefined) {
+        matched = { kind, member: hit };
+        break;
+      }
+    }
+
+    if (matched === undefined) {
+      const generated = stimulusGeneratedMembers(info);
+      const access = info.accesses.find((a) => a.receiver === undefined && contains(a.range, offset));
+      if (access !== undefined) {
+        const gen = generated.find((entry) => entry.name === access.name);
+        if (gen !== undefined) {
+          matched = { kind: gen.kind, member: gen.declaration };
+        }
+      }
+    }
+
+    if (matched === undefined) {
+      const owner = stimulusCallbackOwners(info).find((entry) => contains(entry.callback.range, offset));
+      if (owner !== undefined) {
+        matched = { kind: owner.kind, member: owner.declaration };
+      }
+    }
+
+    if (matched === undefined) {
+      const outletCb = info.outletCallbacks.find((cb) => contains(cb.range, offset));
+      if (outletCb !== undefined) {
+        const outlet = info.outlets.find((o) =>
+          [`${stimulusOutletStem(o.name)}OutletConnected`, `${stimulusOutletStem(o.name)}OutletDisconnected`].includes(outletCb.name));
+        if (outlet !== undefined) {
+          matched = { kind: 'outlet', member: outlet };
+        }
+      }
+    }
+
+    if (matched === undefined) { return undefined; }
+
+    const uses = matched.kind === 'outlet'
+      ? outletUseRanges(info, matched.member.name)
+      : stimulusMemberUseRanges(info, matched.kind, matched.member.name);
+    const seen = new Set<string>([`${matched.member.range.start}:${matched.member.range.end}`]);
+    const highlights: vscode.DocumentHighlight[] = [
+      new vscode.DocumentHighlight(rangeOf(document, matched.member.range), vscode.DocumentHighlightKind.Write),
+    ];
+    for (const range of uses) {
+      const key = `${range.start}:${range.end}`;
+      if (seen.has(key)) { continue; }
+      seen.add(key);
+      highlights.push(new vscode.DocumentHighlight(rangeOf(document, range), vscode.DocumentHighlightKind.Read));
+    }
+    return highlights;
+  }
+}
+
+function contains(range: OffsetRange, offset: number): boolean {
+  return offset >= range.start && offset <= range.end;
 }

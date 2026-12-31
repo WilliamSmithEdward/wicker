@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { parseTemplateName } from '@wicker/core';
 
 import { CreateTemplateActionProvider } from './codeActions.js';
+import { ComponentActionProvider } from './componentActions.js';
 import {
   articleFor,
   clearCache,
@@ -13,11 +14,13 @@ import {
 } from './references.js';
 import { Deferred } from './debounce.js';
 import { collectDiagnosticsForDocument, isCheckableDocument } from './diagnostics.js';
-import { TwigDocumentHighlightProvider } from './documentHighlights.js';
+import { StimulusDocumentHighlightProvider, TwigDocumentHighlightProvider } from './documentHighlights.js';
 import { explainConnection, type WickerExplainProviders } from './explainConnection.js';
 import { counted } from './text.js';
 import { describeImportMap } from './importDiagnostics.js';
 import { ImportExtensionActionProvider } from './importActions.js';
+import { WickerRenameProvider } from './renameProvider.js';
+import { RouteParameterActionProvider } from './routeActions.js';
 import { StimulusMemberActionProvider, connectOutlet } from './stimulusActions.js';
 import { StimulusCodeLensProvider } from './stimulusCodeLens.js';
 import { UnusedStimulusActionProvider } from './stimulusUnusedActions.js';
@@ -31,13 +34,15 @@ import {
   TemplateNameDecorator,
   TemplateSemanticTokensProvider,
 } from './semanticTokens.js';
-import { StimulusMemberDecorator } from './stimulusDecorations.js';
+import { StimulusMemberDecorator, type StimulusPaintedRanges } from './stimulusDecorations.js';
 import { SessionManager, type ProjectSession } from './session.js';
 import { WickerSidebar, type SidebarNode } from './sidebar.js';
 import { TwigVariableProvider } from './twigVariables.js';
 import { TwigCallableProvider } from './twigCallables.js';
 import { TwigBlockProvider } from './twigBlocks.js';
 import { TwigComponentProvider } from './twigComponents.js';
+import { TwigMacroProvider } from './twigMacros.js';
+import { TwigDocumentSymbolProvider } from './twigSymbols.js';
 import { FrontendProvider } from './frontendProvider.js';
 import { fileLink, hoverMarkdown, inlineCode } from './hoverFormat.js';
 import { WickerMcpProvider } from './mcpProvider.js';
@@ -66,10 +71,11 @@ const FRONTEND_SELECTOR: vscode.DocumentFilter[] = [
 ];
 const FRONTEND_AND_PHP: vscode.DocumentFilter[] = [...FRONTEND_SELECTOR, { language: 'php' }];
 
-/** What the running extension exposes. Tests read the sidebar and the template names painted in PHP through it. */
+/** What the running extension exposes. Tests read the sidebar and the decorated ranges through it. */
 export interface WickerApi {
   readonly sidebar: { readonly selection: readonly SidebarNode[] };
   readonly templateNames: { paintedIn(uri: vscode.Uri): readonly vscode.Range[] };
+  readonly stimulusMembers: { paintedIn(uri: vscode.Uri): StimulusPaintedRanges };
   readonly mcp: { ensureRunning(): Promise<{ readonly url: string; readonly token: string }> };
 }
 
@@ -133,7 +139,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
 
   const explainProviders = registerProviders(context, sessions, renderedBy, stimulusCodeLens, inlayHints, semanticTokens);
   registerCommands(context, sessions, renderedBy, output, state, refreshAllDiagnostics, explainProviders);
-  registerEventListeners(context, sessions, output, diagnostics, semanticTokens, templateNames, state, refreshDiagnostics, refreshAllDiagnostics, repaint);
+  registerEventListeners(context, sessions, output, diagnostics, semanticTokens, templateNames, stimulusMembers, state, refreshDiagnostics, refreshAllDiagnostics, repaint);
 
   // The first index is built only now, with everything above registered:
   // on a large or remote project the read takes long enough that a command
@@ -151,7 +157,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
     ),
   );
   if (state.disposed) {
-    return { sidebar, templateNames, mcp };
+    return { sidebar, templateNames, stimulusMembers, mcp };
   }
   sidebar.finishLoading();
   refreshAllDiagnostics();
@@ -162,7 +168,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Wicker
   // confirmation that follows; a status bar spinning through both, for a
   // minute on a machine where Symfony boots slowly, read as a hang.
   await sessions.askAll();
-  return { sidebar, templateNames, mcp };
+  return { sidebar, templateNames, stimulusMembers, mcp };
 }
 
 function registerProviders(
@@ -177,8 +183,11 @@ function registerProviders(
   const twigCallables = new TwigCallableProvider(sessions);
   const twigComponents = new TwigComponentProvider(sessions);
   const twigBlocks = new TwigBlockProvider(sessions);
+  const twigMacros = new TwigMacroProvider(sessions);
+  const twigSymbols = new TwigDocumentSymbolProvider(sessions);
   const liveComponents = new LiveComponentProvider(sessions);
   const frontend = new FrontendProvider(sessions);
+  const rename = new WickerRenameProvider(sessions);
 
   const locate = (
     document: vscode.TextDocument,
@@ -236,6 +245,12 @@ function registerProviders(
     vscode.languages.registerDefinitionProvider(TWIG_SELECTOR, twigBlocks),
     vscode.languages.registerHoverProvider(TWIG_SELECTOR, twigBlocks),
     vscode.languages.registerReferenceProvider(TWIG_SELECTOR, twigBlocks),
+    vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, twigMacros, '.', ' ', ','),
+    vscode.languages.registerDefinitionProvider(TWIG_SELECTOR, twigMacros),
+    vscode.languages.registerHoverProvider(TWIG_SELECTOR, twigMacros),
+    vscode.languages.registerReferenceProvider(TWIG_SELECTOR, twigMacros),
+    vscode.languages.registerDocumentSymbolProvider(TWIG_SELECTOR, twigSymbols),
+    vscode.languages.registerRenameProvider([...TWIG_SELECTOR, ...SCRIPT_SELECTOR], rename),
     vscode.languages.registerCompletionItemProvider(TWIG_SELECTOR, liveComponents, '"', "'", '|'),
     vscode.languages.registerHoverProvider(TWIG_SELECTOR, liveComponents),
     vscode.languages.registerDefinitionProvider(TWIG_SELECTOR, liveComponents),
@@ -270,7 +285,10 @@ function registerProviders(
     // the one semantic tokens slot VS Code gives a document.
     vscode.languages.registerDocumentSemanticTokensProvider(TWIG_SELECTOR, semanticTokens, SEMANTIC_TOKENS_LEGEND),
     vscode.languages.registerDocumentHighlightProvider(TWIG_SELECTOR, new TwigDocumentHighlightProvider(sessions)),
+    vscode.languages.registerDocumentHighlightProvider(SCRIPT_SELECTOR, new StimulusDocumentHighlightProvider(sessions)),
     vscode.languages.registerCodeActionsProvider(SELECTOR, new CreateTemplateActionProvider(sessions), CreateTemplateActionProvider.metadata),
+    vscode.languages.registerCodeActionsProvider(SELECTOR, new RouteParameterActionProvider(sessions), RouteParameterActionProvider.metadata),
+    vscode.languages.registerCodeActionsProvider(TWIG_SELECTOR, new ComponentActionProvider(sessions), ComponentActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(TWIG_SELECTOR, new StimulusMemberActionProvider(sessions), StimulusMemberActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new ImportExtensionActionProvider(sessions), ImportExtensionActionProvider.metadata),
     vscode.languages.registerCodeActionsProvider(SCRIPT_SELECTOR, new UnusedStimulusActionProvider(sessions), UnusedStimulusActionProvider.metadata),
@@ -284,6 +302,7 @@ function registerProviders(
       { selector: TWIG_SELECTOR, provider: twigCallables },
       { selector: SELECTOR, provider: twigComponents },
       { selector: TWIG_SELECTOR, provider: twigBlocks },
+      { selector: TWIG_SELECTOR, provider: twigMacros },
       { selector: TWIG_SELECTOR, provider: liveComponents },
     ],
     definitions: [
@@ -291,6 +310,7 @@ function registerProviders(
       { selector: FRONTEND_AND_PHP, provider: frontend },
       { selector: TWIG_SELECTOR, provider: twigComponents },
       { selector: TWIG_SELECTOR, provider: twigBlocks },
+      { selector: TWIG_SELECTOR, provider: twigMacros },
       { selector: TWIG_SELECTOR, provider: liveComponents },
     ],
   };
@@ -412,6 +432,7 @@ function registerEventListeners(
   diagnostics: vscode.DiagnosticCollection,
   semanticTokens: TemplateSemanticTokensProvider,
   templateNames: TemplateNameDecorator,
+  stimulusMembers: StimulusMemberDecorator,
   state: { readonly disposed: boolean },
   refreshDiagnostics: (document: vscode.TextDocument) => void,
   refreshAllDiagnostics: () => void,
@@ -477,6 +498,7 @@ function registerEventListeners(
       for (const uri of event.files) {
         afterTyping.cancel(uri.toString());
         templateNames.forget(uri);
+        stimulusMembers.forget(uri);
         forgetDocument(uri);
         diagnostics.delete(uri);
       }
@@ -485,6 +507,7 @@ function registerEventListeners(
       for (const { oldUri } of event.files) {
         afterTyping.cancel(oldUri.toString());
         templateNames.forget(oldUri);
+        stimulusMembers.forget(oldUri);
         forgetDocument(oldUri);
         diagnostics.delete(oldUri);
       }
@@ -492,6 +515,7 @@ function registerEventListeners(
     vscode.workspace.onDidCloseTextDocument((document) => {
       afterTyping.cancel(document.uri.toString());
       templateNames.forget(document.uri);
+      stimulusMembers.forget(document.uri);
       forgetDocument(document.uri);
       diagnostics.delete(document.uri);
     }),

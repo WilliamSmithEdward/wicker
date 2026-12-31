@@ -24,7 +24,7 @@ export { importSpecifiers, resolveRelativeImport, type ImportSpecifier } from '.
 export { parseActionDescriptor, ACTION_OPTIONS, COMMON_EVENTS, DEFAULT_EVENTS, EVENT_TARGETS, KEY_FILTERS, type ActionDescriptor } from './frontend/actionDescriptor.js';
 export { resolveOutletReference, controllerForReference, outletAccessAt, outletUseRanges,
   type OutletAccess } from './frontend/outlets.js';
-export { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes, stimulusControllerOutletEdit, stimulusHtmlName, type FrontendReference, type FrontendScan } from './frontend/references.js';
+export { normalizeStimulusControllerName, scanFrontend, scanPhpStimulusAttributes, stimulusControllerOutletEdit, stimulusHtmlName, type FrontendReference, type FrontendScan, type RouteCall } from './frontend/references.js';
 export { routesFromDebug, routeForUrl, endpointActions, type SymfonyRoute, type EndpointAction, type ResponseField } from './frontend/routes.js';
 export { FrontendIndex, fetchValueReferences, type FrontendFile, type EndpointUse,
   type IncomingReference, type IncomingUse, type ComponentUse, type ComponentSlotUse } from './frontend/index.js';
@@ -101,7 +101,20 @@ export {
 } from './twig/templateName.js';
 export { lexTwigRegions, readStringLiterals, type TwigRegion } from './twig/twigLexer.js';
 export { tokenizeTwigExpression, type TwigExpressionToken } from './twig/expressionLexer.js';
-export { twigBlocks, twigEmbeds, twigComponentTags, twigBlockCalls, hasDynamicBlockCall, hasSelfFormTheme, twigUseClauses, type TwigBlock, type TwigEmbed, type TwigComponentTag, type TwigUseClause } from './twig/blocks.js';
+export { twigBlocks, twigEmbeds, twigComponentTags, twigBlockCalls, twigBlockCallRanges, hasDynamicBlockCall, hasSelfFormTheme, twigUseClauses, type TwigBlock, type TwigBlockCall, type TwigEmbed, type TwigComponentTag, type TwigUseClause } from './twig/blocks.js';
+export { twigDocumentSymbols, type TwigSymbol, type TwigSymbolKind } from './twig/symbols.js';
+export {
+  scanTwigMacros,
+  twigMacroContextAt,
+  type TwigDirectMacroImport,
+  type TwigFromClause,
+  type TwigMacroCall,
+  type TwigMacroContext,
+  type TwigMacroDeclaration,
+  type TwigMacroParam,
+  type TwigMacroScan,
+  type TwigNamespaceImport,
+} from './twig/macros.js';
 export { liveComponentSource, liveReferences, type LiveComponentSource, type LiveMember, type LiveReference } from './twig/liveComponents.js';
 export { componentsFromDebug, componentClassSource, anonymousComponentProps,
   type TwigComponent, type ComponentProp } from './twig/components.js';

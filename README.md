@@ -30,9 +30,21 @@ In the editor today:
 - Twig filter and function completion from the project's console discovery,
   with hover, official reference links for standard names and unknown-name warnings
 - Twig Component name, prop and slot (`<twig:block name="...">` and `{% component %}`
-  `{% block %}`) completion, hover, navigation and Find All References across
-  registered PHP classes, anonymous `{% props %}` (with required/default metadata)
-  and Twig templates
+  `{% block %}`) completion, hover, navigation, Find All References, diagnostics
+  (missing required anonymous `{% props %}`, unknown components, unknown slots)
+  and Quick Fixes across registered PHP classes, anonymous templates and Twig
+  call sites
+- Twig Outline & Breadcrumbs (`Ctrl+Shift+O`) across `{% props %}`, `{% types %}`,
+  `{% block %}`, `{% macro %}`, `{% set %}`, `{% embed %}`, `{% component %}`
+  and `<twig:...>` elements
+- Twig macro (`{% macro %}`, `{% import ... as %}`, `{% from ... import %}` and
+  `_self`) completion, Go to Definition, parameter-signature Hover, Find All
+  References, document highlights and resolved `wickerMacro` semantic colouring
+- Cross-file safe Rename (`F2`) for Twig blocks/component slots and Stimulus
+  targets, values and classes (with safety checks declining dynamic inheritance,
+  vendor ancestors and custom base classes)
+- Quick Fixes for missing required route parameters in both Twig (`path()` /
+  `url()`) and PHP (`redirectToRoute()` / `generateUrl()`)
 - Diagnostics for a template that resolves to nothing, distinguishing a missing
   file from an unregistered namespace, and staying silent on a name built at
   runtime
@@ -40,11 +52,15 @@ In the editor today:
   is unregistered and there is nowhere correct to put it
 - Resolved links coloured distinctly in Twig templates via semantic tokens
   (`wickerTemplate`, `wickerStimulusController`, `wickerStimulusMember`,
-  `wickerRoute`, `wickerComponent`, `wickerAsset`), while unresolved names keep
-  the plain string colour; placing the cursor on a Stimulus controller, Twig
-  component, `<twig:block>` slot or `{% props %}` declaration highlights all of
-  its co-linked references in the file, and resolved PHP template names use the
-  `wicker.templateName` colour without replacing PHP's own semantic colouring
+  `wickerRoute`, `wickerComponent`, `wickerAsset`, `wickerMacro`), while
+  unresolved names keep the plain string colour; inside Stimulus JS/TS
+  controllers, targets (`wicker.stimulusTarget`), values
+  (`wicker.stimulusValue`), classes (`wicker.stimulusClass`) and outlets
+  (`wicker.stimulusOutlet`) are coloured distinctly across `static`
+  declarations, `this.*` accesses and lifecycle callbacks without replacing
+  JS/TS semantic tokens, with co-linked document highlights in both JS/TS and
+  Twig; resolved PHP template names use `wicker.templateName` without replacing
+  PHP's own semantic colouring
 - Twig syntax highlighting, with HTML, JavaScript and CSS embedded
 - Top-of-file CodeLens anchors with native inline Peek References across
   reusable Symfony files: PHP `Rendered by` links, `<twig:Name> · Used in N
@@ -377,18 +393,33 @@ Template text and graph traversal have bounded limits. There are no inferred
 value types or unknown-variable diagnostics. Turning off `wicker.enable`
 disables all variable assistance.
 
-### Twig blocks
+### Twig blocks, Outline and macros
 
 A block overrides the nearest ancestor's block of the same name, and neither
-file says so. Go to Definition on a block name, or on `parent()` inside the
-block, opens the block it overrides. Find All References lists every
-definition up and down the inheritance chain, and hover names the ancestor a
-block overrides and the templates overriding it. After `{% block`, completion
-offers the names the ancestors declare and this template has not overridden.
-A top-level block that no ancestor defines is reported, because Twig renders
-nothing for it and says nothing; `wicker.diagnostics.unknownBlock` turns that
-down or off. Blocks inside `{% embed %}` are read against the embedded
-template, `{% use %}` counts, and a layout named at runtime is left alone.
+file says so. Go to Definition on a block name (`{% block %}`,
+`{% endblock name %}` or `block('name')`), or on `parent()` inside the block,
+opens the block it targets. Find All References lists every definition up and
+down the inheritance chain (including `<twig:block>` and `{% component %}`
+slots), hover names the ancestor and overriding templates, document highlights
+link matching block openings, closings and `block()` calls in the file, and
+`F2` safely renames a block across the whole owned hierarchy when inheritance
+is static. After `{% block`, completion offers the names the ancestors declare
+and this template has not overridden. A top-level block that no ancestor
+defines is reported, because Twig renders nothing for it and says nothing;
+`wicker.diagnostics.unknownBlock` turns that down or off. Blocks inside
+`{% embed %}` are read against the embedded template, `{% use %}` counts, and
+a layout named at runtime is left alone.
+
+Twig templates also publish hierarchical Outline and Breadcrumbs symbols
+(`Ctrl+Shift+O`) covering `{% props %}`, `{% types %}`, `{% block %}`,
+`{% macro %}`, `{% set %}`, `{% embed %}`, `{% component %}` and `<twig:...>`
+elements.
+
+For Twig macros (`{% macro %}`, `{% import ... as %}`, `{% from ... import %}`
+and `_self`), Wicker offers completion on `alias.` and after `import`, Go to
+Definition, parameter-signature Hover, `Shift+F12` Find All References across
+owned templates, in-file document highlights and resolved `wickerMacro`
+semantic colouring.
 
 ### Twig filters and functions
 
@@ -437,13 +468,21 @@ dependency changes, plus template creation/deletion, refresh registrations.
 Console execution must be enabled and the workspace trusted. In Restricted
 Mode, and in a virtual workspace, the console is not run and everything else
 still works. When discovery is unavailable, component assistance stays quiet;
-the project's diagnostics report explains why. No unknown-component or
-unknown-prop warnings are added.
+the project's diagnostics report explains why.
 
-This first component step covers literal names and directly declared props.
-Inherited/trait props, dynamic component names, prop type checking, custom
-property hooks and Live Component behavior are not inferred. Classes outside
-the application's Composer PSR-4 mappings still link to their indexed template.
+Under `wicker.diagnostics.componentProblems` (default `warning`), Wicker
+reports missing required `{% props %}` on static anonymous component calls,
+unknown component names when fresh `debug:twig-component` discovery is
+available, and unknown `<twig:block name="...">` or `{% component %} {% block %}`
+slots when the component's template chain is complete. Quick fixes insert the
+missing required props, scaffold `templates/components/<Name>.html.twig`
+(pre-populated with passed props), or append the missing `{% block %}` to an
+owned component template.
+
+This component coverage handles literal names, directly declared props and
+slots. Inherited/trait PHP props, dynamic component names, prop type checking
+and custom property hooks are not inferred. Classes outside the application's
+Composer PSR-4 mappings still link to their indexed template.
 
 ### Live Components
 
@@ -492,11 +531,16 @@ that exists, and a missing bare specifier matching a local mapped asset offers
 to register itself in `importmap.php`. On a `data-controller` attribute or a
 `stimulus_controller()` call, a refactoring connects the controller to another
 through an outlet, declaring it in the controller and binding it in the
-template in one edit. Stimulus controllers also show mount-count CodeLens links
-above the class, offer JS/TS declaration snippets (`stimulus-*`), and support
-`Wicker: Go to Stimulus Controller...`, `Wicker: Go to Twig Component...`,
-inlay hints (`wicker.inlayHints.enabled`), and `Wicker: Explain this connection`
-from the Command Palette or editor context menu.
+template in one edit. Inside JS/TS controllers, Stimulus targets, values,
+classes and outlets are coloured distinctly (`wicker.stimulusTarget`,
+`wicker.stimulusValue`, `wicker.stimulusClass`, `wicker.stimulusOutlet`) across
+`static` declarations, `this.*` property accesses and lifecycle callbacks,
+co-highlighted on cursor placement, and safely renameable (`F2`) across JS/TS,
+Twig and PHP FormTypes. Stimulus controllers also show mount-count CodeLens
+links above the class, offer JS/TS declaration snippets (`stimulus-*`), and
+support `Wicker: Go to Stimulus Controller...`, `Wicker: Go to Twig
+Component...`, inlay hints (`wicker.inlayHints.enabled`), and `Wicker: Explain
+this connection` from the Command Palette or editor context menu.
 
 JavaScript imports are checked the way the browser resolves them: a relative
 path has to be a mapped asset written with its extension, and a bare specifier
@@ -516,9 +560,11 @@ Inside the call, complete the route's parameters; hover lists each placeholder
 with its requirement and default, and hover on a key says what it fills. A
 call that names an unregistered route, or leaves out a placeholder its route
 requires, is reported; `wicker.diagnostics.missingRouteParameter` turns that
-down or off. A key the route does not declare is not an error, since Symfony
-appends it as a query string. `redirectToRoute()` and `generateUrl()` in PHP
-get the same completion, hover and checks, the route name included.
+down or off, and a quick fix inserts the missing required parameters into a new
+or existing Twig hash or PHP array. A key the route does not declare is not an
+error, since Symfony appends it as a query string. `redirectToRoute()` and
+`generateUrl()` in PHP get the same completion, hover, checks and quick fixes,
+the route name included.
 In JavaScript, Ctrl-click an unambiguous root-relative `fetch()` URL, or a
 Stimulus URL value supplied by a Twig helper/data attribute, to follow the
 request. When the action renders Twig, Go to Definition also offers its

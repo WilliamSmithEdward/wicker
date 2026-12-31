@@ -1,6 +1,7 @@
 import {
   resolveOutletReference,
   scanComponentDetails,
+  scanTwigMacros,
   scanTwigTemplateReferences,
   stimulusHtmlName,
   twigBlocks,
@@ -42,6 +43,7 @@ const TOKEN_TYPES = [
   'wickerRoute',
   'wickerComponent',
   'wickerAsset',
+  'wickerMacro',
 ] as const;
 
 type WickerTokenType = typeof TOKEN_TYPES[number];
@@ -284,6 +286,44 @@ async function collectFrontendTokens(
       for (const slot of slots) {
         if (blocksForComponent(slot.component).has(slot.name)) {
           out.push({ range: rangeOf(document, slot.range), type: 'wickerComponent' });
+        }
+      }
+    }
+  }
+
+  // Resolved Twig macro imports and calls (external templates and _self).
+  const macroScan = scanTwigMacros(source);
+  if (macroScan.directImports.length > 0 || macroScan.calls.length > 0) {
+    const macroNamesCache = new Map<string, ReadonlySet<string>>();
+    const selfMacros = new Set(macroScan.declarations.map((decl) => decl.name));
+    const macrosFor = (self: boolean, templateName: string | undefined): ReadonlySet<string> => {
+      if (self) { return selfMacros; }
+      if (templateName === undefined) { return new Set(); }
+      const cached = macroNamesCache.get(templateName);
+      if (cached !== undefined) { return cached; }
+      const tpl = session.lookup(templateName);
+      const file = tpl === undefined ? undefined : fIndex.get(tpl.projectPath);
+      const names = file === undefined ? new Set<string>() : new Set(scanTwigMacros(file.source).declarations.map((d) => d.name));
+      macroNamesCache.set(templateName, names);
+      return names;
+    };
+
+    for (const imp of macroScan.directImports) {
+      if (macrosFor(imp.self, imp.template).has(imp.importedName)) {
+        out.push({ range: rangeOf(document, imp.importedNameRange), type: 'wickerMacro' });
+        if (imp.localNameRange.start !== imp.importedNameRange.start) {
+          out.push({ range: rangeOf(document, imp.localNameRange), type: 'wickerMacro' });
+        }
+      }
+    }
+    for (const call of macroScan.calls) {
+      if (call.kind === 'qualified' && call.namespaceImport !== undefined) {
+        if (macrosFor(call.namespaceImport.self, call.namespaceImport.template).has(call.name)) {
+          out.push({ range: rangeOf(document, call.nameRange), type: 'wickerMacro' });
+        }
+      } else if (call.kind === 'direct' && call.directImport !== undefined) {
+        if (macrosFor(call.directImport.self, call.directImport.template).has(call.directImport.importedName)) {
+          out.push({ range: rangeOf(document, call.nameRange), type: 'wickerMacro' });
         }
       }
     }
